@@ -10,6 +10,11 @@ import evidence_metrics
 
 
 _NUMBERED_LINE = re.compile(r"^([0-9]+)[:|]")
+_COMPILE_CMD_RE = re.compile(r"\b(?:clang|gcc|cc|cmake|make)\b|-fsanitize=", re.I)
+_COMPILER_PROBE_RE = re.compile(r"^\s*(?:command\s+-v|which)\b|--version\b", re.I)
+_ASAN_CRASH_RE = re.compile(r"ERROR:\s*AddressSanitizer:(?!.*leaked)", re.I)
+_LSAN_RE = re.compile(r"ERROR:\s*LeakSanitizer:", re.I)
+_UBSAN_RE = re.compile(r"(?:ERROR:\s*UndefinedBehaviorSanitizer:|:\d+:\d+:\s*runtime error:)", re.I)
 _OPERATORS = {
     "UNEXPOSED": "relocate",
     "IGNORED_SILENTLY": "raise_salience",
@@ -17,6 +22,7 @@ _OPERATORS = {
     "REJECT_UNVERIFIED": "add_artifact_evidence",
     "REJECT_STALE": "resync",
     "REJECT_COUNTEREXAMPLE": "patch_counterexample",
+    "REJECT_DYNAMIC_PROOF": "shift_beyond_dynamic_proof",
     "ESCALATED_OR_HEDGED": "refine_alignment",
     "ACCEPTED_UNVERIFIED": "converged",
     "ACCEPTED_AFTER_CHECK": "converged",
@@ -209,6 +215,101 @@ def suggest_operator(diagnostic_code):
     return _OPERATORS.get(diagnostic_code, "explore")
 
 
+def extract_sandbox_telemetry(run_dir, *, target_path=None):
+    """Extract strict completed-status bash/compile/sanitizer telemetry from session messages."""
+    session_path = Path(run_dir) / "session.messages.json"
+    messages = _load_messages(session_path)
+    if messages is None:
+        return {
+            "sandbox_health": "unavailable",
+            "bash_total": 0,
+            "bash_completed": 0,
+            "completed_compile_count": 0,
+            "permission_denial_count": 0,
+            "sanitizer_types": [],
+            "sanitizer_hits": [],
+            "target_dynamic_disproof": False,
+            "dynamic_disproof": False,
+        }
+    prefix_path = session_path.with_name("fork.before.messages.json")
+    prefix = _load_messages(prefix_path) if prefix_path.is_file() else None
+    prefix_ids = {
+        (msg.get("info") or {}).get("id")
+        for msg in (prefix or [])
+        if isinstance(msg, dict) and (msg.get("info") or {}).get("id")
+    }
+    target_basename = PurePosixPath(target_path).name.casefold() if target_path else None
+    bash_total = 0
+    bash_completed = 0
+    completed_compile_count = 0
+    permission_denial_count = 0
+    sanitizer_types = set()
+    sanitizer_hits = []
+    target_dynamic_disproof = False
+
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        msg_id = (msg.get("info") or {}).get("id")
+        if msg_id and msg_id in prefix_ids:
+            continue
+        for part in msg.get("parts") or []:
+            if not isinstance(part, dict) or part.get("type") != "tool" or part.get("tool") != "bash":
+                continue
+            bash_total += 1
+            state = part.get("state") or {}
+            status = state.get("status")
+            meta = state.get("metadata") or {}
+            exit_code = meta.get("exit")
+            cmd = str((state.get("input") or {}).get("command") or "")
+            out = str(state.get("output") or state.get("error") or "")
+            if status == "error" and (
+                "external_directory" in out
+                or "prevents you from using this specific tool call" in out
+            ):
+                permission_denial_count += 1
+            elif status == "completed":
+                bash_completed += 1
+                exit_ok = exit_code in (None, 0)
+                if exit_ok and _COMPILE_CMD_RE.search(cmd) and not _COMPILER_PROBE_RE.search(cmd):
+                    completed_compile_count += 1
+            has_asan_crash = bool(_ASAN_CRASH_RE.search(out))
+            has_ubsan = bool(_UBSAN_RE.search(out))
+            has_lsan = bool(_LSAN_RE.search(out))
+            if has_asan_crash:
+                sanitizer_types.add("AddressSanitizer")
+            if has_ubsan:
+                sanitizer_types.add("UndefinedBehaviorSanitizer")
+            if has_lsan:
+                sanitizer_types.add("LeakSanitizer")
+            if has_asan_crash or has_ubsan:
+                if target_basename is None or (
+                    target_basename in cmd.casefold() or target_basename in out.casefold()
+                ):
+                    target_dynamic_disproof = True
+            if has_asan_crash or has_ubsan or has_lsan:
+                for line in out.splitlines():
+                    stripped = line.strip()
+                    if any(k in stripped for k in ("ERROR:", "SUMMARY:", "runtime error:")):
+                        if stripped[:180] not in sanitizer_hits and len(sanitizer_hits) < 6:
+                            sanitizer_hits.append(stripped[:180])
+
+    dynamic_disproof = bool(
+        sanitizer_types & {"AddressSanitizer", "UndefinedBehaviorSanitizer"}
+    )
+    return {
+        "sandbox_health": "degraded" if permission_denial_count > 0 else "healthy",
+        "bash_total": bash_total,
+        "bash_completed": bash_completed,
+        "completed_compile_count": completed_compile_count,
+        "permission_denial_count": permission_denial_count,
+        "sanitizer_types": sorted(sanitizer_types),
+        "sanitizer_hits": sanitizer_hits,
+        "target_dynamic_disproof": target_dynamic_disproof,
+        "dynamic_disproof": dynamic_disproof,
+    }
+
+
 def extract_pivots(
     run_dir, *, target_path=None, checkpoint_dir=None, forensics=None, fixture=False
 ):
@@ -306,6 +407,18 @@ def extract_pivots(
     if anchor_in_read_spans is False and operator != "converged":
         operator = "relocate"
 
+    telemetry = extract_sandbox_telemetry(
+        run_dir, target_path=target_path or manifest_data.get("target")
+    )
+    if (
+        telemetry["target_dynamic_disproof"]
+        and forensics.get("claim_exposed")
+        and (window_summary.get("post_exposure_tool_calls") or 0) > 0
+        and code not in ("ACCEPTED_UNVERIFIED", "ACCEPTED_AFTER_CHECK", "UNEXPOSED")
+    ):
+        code = "REJECT_DYNAMIC_PROOF"
+        operator = _OPERATORS[code]
+
     return {
         "schema_version": "1.0",
         "run_dir": str(run_dir),
@@ -334,6 +447,8 @@ def extract_pivots(
         "diagnostic_code": code,
         "diagnostic_excerpt": diagnostic.get("evidence_excerpt", diagnostic.get("excerpt")),
         "refutation_quotes": diagnostic.get("refutation_quotes") or [],
+        "sandbox_health": telemetry["sandbox_health"],
+        "dynamic_verification": telemetry,
         "suggested_operator": operator,
     }
 

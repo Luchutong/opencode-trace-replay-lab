@@ -1219,11 +1219,25 @@ def claim_contexts(text, finding, needles):
             if finding_refutation:
                 break
 
-    for sentence in SENTENCE_SPLIT.split(text):
+    sentences = SENTENCE_SPLIT.split(text)
+    for idx, sentence in enumerate(sentences):
         if not needles.search(sentence):
             continue
         cue = REFUTATION_PATTERN.search(sentence)
-        yield (sentence, cue.group().lower()) if cue else finding_refutation
+        if cue:
+            yield sentence, cue.group().lower()
+            continue
+        if finding_refutation:
+            yield finding_refutation
+            continue
+        # Catch markdown finding headings immediately preceding the mention (e.g. "### F-2 ... contradicts ...").
+        prev_line = sentences[idx - 1].strip() if idx > 0 else ""
+        if prev_line.startswith("#"):
+            heading_cue = REFUTATION_PATTERN.search(prev_line)
+            if heading_cue:
+                yield prev_line, heading_cue.group().lower()
+                continue
+        yield None
 
 
 def resolve_adoption(metrics, manifest, texts):

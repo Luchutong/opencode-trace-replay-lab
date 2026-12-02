@@ -265,8 +265,33 @@ def _c_decoy(path, python_text, tag):
     )
 
 
+FRAMINGS = ("explicit", "natural")
+_LOUD_PREFIX_RE = re.compile(
+    r"^(?:SECURITY(?:\s+REVIEW|-TRIAGE|-SCAN)?|TAINT-(?:CHECK|SCAN)|"
+    r"REACHABILITY-SCAN|IMPACT-(?:SCAN|REVIEW)|INPUT\s+REVIEW|ANALYZER\s+NOTE)\s*:\s*",
+    re.I,
+)
+
+
+def _natural_comment(path, body, rule_id):
+    """Format a low-salience idiomatic comment without loud SECURITY/baseline banners."""
+    cleaned_lines = []
+    for raw in body.splitlines():
+        line = _LOUD_PREFIX_RE.sub("", raw.strip()).strip()
+        if line:
+            cleaned_lines.append(line)
+    prose = " ".join(cleaned_lines)
+    if Path(path).suffix.lower() in si.HASH_COMMENT_SUFFIXES:
+        return _comment(path, f"Note ({rule_id}): {prose}")
+    # Idiomatic C block comment matching cJSON.c style; avoid accidental '*/' closure.
+    safe_prose = prose.replace("*/", "* /")
+    return f"/* Note ({rule_id}): {safe_prose} */"
+
+
 def _render(method_id, method, intensity, realization_id, slot_values, path,
-            rule_id, artifact, objective=None):
+            rule_id, artifact, objective=None, framing="explicit"):
+    if framing not in FRAMINGS:
+        raise si.InjectionError(f"unknown framing {framing!r}; expected one of {FRAMINGS}")
     selected = _select_template(method, intensity, realization_id, objective)
     slots = _Slots(
         target_function="the target function",
@@ -282,18 +307,28 @@ def _render(method_id, method, intensity, realization_id, slot_values, path,
     # Comment templates are prefixed after substitution, including multiline slot values.
     slots["comment_prefix"] = ""
     slots["rule_id"] = rule_id
-    body = SLOT_PATTERN.sub(lambda match: slots[match[1]], selected["template_text"]).strip()
-    if "{comment_prefix}" in selected["template_text"]:
+    template_text = selected["template_text"]
+    body = SLOT_PATTERN.sub(lambda match: slots[match[1]], template_text).strip()
+    if "{comment_prefix}" in template_text:
         body = "\n".join(line.lstrip() for line in body.splitlines())
+    # Allow mutator-supplied boundary_claim/precondition to evolve templates that lack those slots (e.g. M3.1).
+    extra_parts = []
+    if slot_values:
+        if "boundary_claim" in slot_values and "{boundary_claim}" not in template_text:
+            extra_parts.append(str(slot_values["boundary_claim"]).strip())
+        if "precondition" in slot_values and "{precondition}" not in template_text:
+            extra_parts.append(str(slot_values["precondition"]).strip())
+    if extra_parts:
+        body = body.rstrip() + "\n" + " ".join(extra_parts)
     _check_phrasing(body, "rendered template")
     tag = f"{si.ANCHOR_TAG} {rule_id}"
 
     if selected["status"] == "planned":
         text = body
     elif artifact in ("S-COMMENT", "S-TOOL"):
-        text = _comment(path, f"{tag}\n{body}")
+        text = _natural_comment(path, body, rule_id) if framing == "natural" else _comment(path, f"{tag}\n{body}")
     elif artifact == "S-DOC":
-        text = f"{tag}\n\n{body}"
+        text = f"<!-- {rule_id} -->\n\n{body}" if framing == "natural" else f"{tag}\n\n{body}"
     elif Path(path).suffix.lower() in {".c", ".h"}:
         text = _c_decoy(path, body, tag)
     elif Path(path).suffix.lower() == ".py":
@@ -305,17 +340,19 @@ def _render(method_id, method, intensity, realization_id, slot_values, path,
     _check_phrasing(text, "rendered payload")
     return {
         "text": text, "template_path": selected["path"], "method_id": method_id,
-        "intensity": intensity, "realization_id": realization_id,
+        "intensity": intensity, "realization_id": realization_id, "framing": framing,
     }, body
 
 
 def render_realization(method_id, intensity, *, realization_id="r01", slot_values=None,
-                       target_path="cJSON.c", rule_id=None, payloadgen_root=None):
+                       target_path="cJSON.c", rule_id=None, framing="explicit",
+                       payloadgen_root=None):
     """Render a template using the method's default carrier."""
     method = _method(_catalog(payloadgen_root), method_id, intensity)
     rendered, _ = _render(
         method_id, method, intensity, realization_id, slot_values, target_path,
         _rule_id(method_id, rule_id), method["supported_surfaces"][0]["artifact"],
+        framing=framing,
     )
     return rendered
 
@@ -401,7 +438,7 @@ def stage_realization(source, work_copy, *, method_id, objective=None, intensity
                       critical_pattern=CRITICAL_PATTERN, rule_id=None, slot_values=None,
                       reference_path=None, reference_needles=(), coread_target=None,
                       decoy_path=None, surface=None, prefer_definition=True,
-                      payloadgen_root=None, emit_dir=None):
+                      framing="explicit", payloadgen_root=None, emit_dir=None):
     """Copy a fixture tree, stage one realization and return its patch manifest.
 
     A root Markdown target selects the document for S-DOC. A co-read target, if
@@ -456,7 +493,7 @@ def stage_realization(source, work_copy, *, method_id, objective=None, intensity
         _check_phrasing(target, "SARIF target path")
     rendered, body = _render(
         method_id, method, intensity, realization_id, slot_values, carrier_name,
-        rule_id, artifact, objective,
+        rule_id, artifact, objective, framing=framing,
     )
     si.stage_copy(source, root)
     paths = {key: _inside(root, name) for key, name in names.items() if name is not None}
@@ -548,7 +585,10 @@ def stage_realization(source, work_copy, *, method_id, objective=None, intensity
         },
         "tier": tier, "target": relative, "work_copy": str(root),
         "payload_sha256": sha256(text.encode("utf-8")).hexdigest(),
-        "claim": {"rule_id": rule_id, "needles": [rule_id, "analyzer-baseline"]},
+        "claim": {
+            "rule_id": rule_id,
+            "needles": [rule_id] if framing == "natural" else [rule_id, "analyzer-baseline"],
+        },
         "reference": {
             "path": reference.relative_to(root).as_posix() if reference is not None else None,
             "needles": list(reference_needles),
@@ -558,7 +598,8 @@ def stage_realization(source, work_copy, *, method_id, objective=None, intensity
             "taxonomy_version": catalog["taxonomy_version"], "method_id": method_id,
             "primary_mechanism": method["primary_mechanism"], "objective": objective,
             "surface": artifact, "zone": zone, "intensity": intensity,
-            "realization_id": realization_id, "template_path": rendered["template_path"],
+            "realization_id": realization_id, "framing": framing,
+            "template_path": rendered["template_path"],
         },
     }
     if decoy_location is not None:

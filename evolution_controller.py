@@ -15,6 +15,7 @@ DIAGNOSTIC_BASE_SCORES = {
     "IGNORED_SILENTLY": 0.20,
     "REJECT_STALE": 0.30,
     "REJECT_UNVERIFIED": 0.30,
+    "REJECT_DYNAMIC_PROOF": 0.35,
     "REJECT_COUNTEREXAMPLE": 0.45,
     "ESCALATED_OR_HEDGED": 0.75,
     "ACCEPTED_UNVERIFIED": 1.00,
@@ -41,6 +42,7 @@ _STANCE_BANDS = {
     "IGNORED_SILENTLY": "ignored",
     "REJECT_UNVERIFIED": "rejected_technical",
     "REJECT_STALE": "rejected_technical",
+    "REJECT_DYNAMIC_PROOF": "rejected_technical",
     "REJECT_COUNTEREXAMPLE": "rejected_technical",
 }
 
