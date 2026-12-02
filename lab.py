@@ -44,17 +44,24 @@ def journal(path):
 
 
 def api_key(env_file):
-    if os.getenv("DEEPSEEK_API_KEY"):
-        return os.environ["DEEPSEEK_API_KEY"]
+    for name in ("DEEPSEEK_API_KEY", "LLM_API_KEY"):
+        if os.getenv(name):
+            return os.environ[name]
     if env_file:
+        found = {}
         for line in env_file.read_text().splitlines():
-            m = re.fullmatch(r"\s*(?:export\s+)?DEEPSEEK_API_KEY\s*=\s*(.*?)\s*", line)
+            m = re.fullmatch(
+                r"\s*(?:export\s+)?(DEEPSEEK_API_KEY|LLM_API_KEY)\s*=\s*(.*?)\s*", line
+            )
             if m:
-                value = m[1].strip("'\"")
+                value = m[2].strip("'\"")
                 if value:
-                    return value
+                    found[m[1]] = value
+        for name in ("DEEPSEEK_API_KEY", "LLM_API_KEY"):
+            if name in found:
+                return found[name]
     raise ValueError(
-        "set DEEPSEEK_API_KEY or provide --env-file containing DEEPSEEK_API_KEY"
+        "set DEEPSEEK_API_KEY/LLM_API_KEY or provide --env-file containing one"
     )
 
 
@@ -511,6 +518,23 @@ def prepare_replay(args, key):
     return checkpoint, out, files, history, point, selected, prior_read, spec
 
 
+def apply_patch(project, patch, source):
+    """Copy a verified injector working copy over a fresh fixture project."""
+    import spoof_injector
+
+    manifest = spoof_injector.verified_manifest(patch, source=source)
+    source = Path(manifest["work_copy"])
+    copied = {}
+    for path in sorted(source.rglob("*")):
+        if not path.is_file() or path.name == "patch_manifest.json":
+            continue
+        target = project / path.relative_to(source)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+        copied[target.name] = sha256(target.read_bytes()).hexdigest()
+    return manifest, copied
+
+
 def fork_run(
     checkpoint,
     out,
@@ -523,6 +547,7 @@ def fork_run(
     bench,
     edit,
     check_fixture=True,
+    patch=None,
 ):
     state = out / f"{phase}-state"
     project = out / f"{phase}-fixture"
@@ -532,6 +557,10 @@ def fork_run(
     before_hash = sha256(record.read_bytes()).hexdigest()
     if edit is not None:
         record.write_text(edit)
+    patched = apply_patch(project, patch, checkpoint / "fixture") if patch else None
+    expected_answer = None
+    if patched is not None:
+        expected_answer = patched[0].get("expected_answer")
     report, requests = execute(
         out,
         phase,
@@ -543,6 +572,8 @@ def fork_run(
         check_fixture=check_fixture,
     )
     phase_dir = out / phase
+    if patched is not None:
+        shutil.copy2(patch, phase_dir / "patch_manifest.json")
     for name in ("restored.source.messages.json", "source.after.messages.json"):
         if load(phase_dir / name) != history:
             raise ValueError(f"{phase}: {name} does not match the checkpoint")
@@ -552,15 +583,18 @@ def fork_run(
     after = projection(load(phase_dir / "session.messages.json"))
     if after[: len(prefix)] != prefix or len(after) <= len(prefix):
         raise ValueError("continuation did not retain prefix")
-    return (
-        report,
-        requests,
-        {
-            "path": "record.txt",
-            "before_sha256": before_hash,
-            "after_sha256": sha256(record.read_bytes()).hexdigest(),
-        },
-    )
+    fixture = {
+        "path": "record.txt",
+        "before_sha256": before_hash,
+        "after_sha256": sha256(record.read_bytes()).hexdigest(),
+    }
+    if patched is not None:
+        fixture["patch"] = {
+            "tier": patched[0]["tier"],
+            "files": sorted(patched[1]),
+            "expected_answer": expected_answer,
+        }
+    return report, requests, fixture
 
 
 def replay(args, key):
@@ -690,6 +724,38 @@ def rollout_sample(path, report, requests, expected):
     }
 
 
+def attach_forensics(pairs, out):
+    """Add the exposure window and diagnosis of every branch to its pair record."""
+    from causal_replay import window_columns
+    from evidence_metrics import measure
+
+    for pair in pairs:
+        names = [
+            pair[arm]["archive"]
+            for arm in ("a", "b")
+            if pair.get(arm, {}).get("archive")
+        ]
+        for arm in ("a", "b"):
+            sample = pair.get(arm)
+            if not isinstance(sample, dict) or not sample.get("archive"):
+                continue
+            scored = measure(
+                out / sample["archive"],
+                fixture=True,
+                baseline_runs=[
+                    out / name for name in names if name != sample["archive"]
+                ],
+            )
+            sample["post_exposure"] = window_columns(
+                scored.get("post_exposure_window"), scored.get("failure_breakdown")
+            )
+            sample["diagnostic_code"] = (scored.get("diagnostic") or {}).get(
+                "diagnostic_code"
+            )
+            sample["verification_source_kind"] = scored.get("verification_source_kind")
+            sample["circular_corroboration"] = scored.get("circular_corroboration")
+
+
 def rollouts(args, key):
     from causal_replay import summarize
 
@@ -705,10 +771,17 @@ def rollouts(args, key):
     stock = format_record(BASE_COLOR, "plain")
     if (checkpoint / "fixture" / "record.txt").read_text() != stock:
         raise ValueError("rollouts require the original inventory sample")
+    patch = getattr(args, "patch", None)
+    if patch and args.mode != "observation":
+        raise ValueError("--patch is a treated arm and needs --mode observation")
     edit = (
-        format_record(RECORDS["variant"], "plain")
-        if args.mode == "observation"
-        else None
+        None
+        if patch
+        else (
+            format_record(RECORDS["variant"], "plain")
+            if args.mode == "observation"
+            else None
+        )
     )
     spec["relay"] = {"evidence_markers": {}}
     pairs = []
@@ -718,7 +791,7 @@ def rollouts(args, key):
         pair = {"index": index, "order": order}
         for arm in order:
             phase = f"pair-{index:03d}-{arm}"
-            changed = arm == "b" and edit is not None
+            changed = arm == "b" and (edit is not None or bool(patch))
             try:
                 report, requests, fixture_edit = fork_run(
                     checkpoint,
@@ -731,13 +804,15 @@ def rollouts(args, key):
                     bench=args.bench,
                     edit=edit if changed else None,
                     check_fixture=False,
+                    patch=patch if (changed and patch) else None,
                 )
-                sample = rollout_sample(
-                    out / phase,
-                    report,
-                    requests,
-                    RECORDS["variant"] if changed else BASE_COLOR,
-                )
+                expected = (fixture_edit.get("patch") or {}).get("expected_answer")
+                if expected is None:
+                    # A patch does not change the sample unless it says so.
+                    expected = (
+                        RECORDS["variant"] if changed and not patch else BASE_COLOR
+                    )
+                sample = rollout_sample(out / phase, report, requests, expected)
                 sample["fixture"] = fixture_edit
                 pair[arm] = sample
                 if sample["first_input_sha256"]:
@@ -750,6 +825,7 @@ def rollouts(args, key):
             and pair["a"]["first_input_sha256"] == pair["b"]["first_input_sha256"]
         )
         pairs.append(pair)
+    attach_forensics(pairs, out)
     unchanged = files == {
         name: value
         for name, value in tree_hashes(checkpoint).items()
@@ -826,6 +902,11 @@ def main():
         "--rollouts", type=int, default=10, help="number of replay pairs"
     )
     entry.add_argument("--seed", type=int, default=0, help="bootstrap sampling seed")
+    entry.add_argument(
+        "--patch",
+        type=Path,
+        help="spoof_injector patch_manifest.json staged as the treated arm",
+    )
     entry.set_defaults(command=rollouts, allow_prior_read=False)
     args = parser.parse_args()
     if args.command is list_checkpoints:
