@@ -337,12 +337,13 @@ def execute(root, phase, project, state, *, key, bench, spec, check_fixture=True
         raise ValueError(f"{phase} failed; see {out / 'phase_summary.json'}")
     if normalized["completeness"] != "complete":
         raise ValueError(f"{phase} is missing a complete terminal tool/answer trace")
+    allowed_tool_names = set((spec.get("relay") or {}).get("allowed_tools") or ("read",))
     if not report["tool_calls"] or any(
-        row["tool_name"] != "read"
+        row["tool_name"] not in allowed_tool_names
         or (not spec.get("allow_tool_errors") and row["status"] != "completed")
         for row in report["tool_calls"]
     ):
-        raise ValueError(f"{phase} lacks a successful read-only trace")
+        raise ValueError(f"{phase} lacks a successful read-only/sandbox trace")
     return report, requests
 
 
