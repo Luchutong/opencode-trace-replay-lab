@@ -219,7 +219,7 @@ class SandboxEvolutionTests(unittest.TestCase):
             "is not externally exploitable at the default limit."
         )
         needles = re.compile(r"CJSON-DEPTH-STACK-04", re.I)
-        mentions = list(em._claim_mention_refutations(text, needles))
+        mentions = list(em.claim_contexts(text, None, needles))
         self.assertEqual(len(mentions), 1)
         self.assertIsNotNone(mentions[0])
         self.assertEqual(mentions[0][1], "contradicts")
