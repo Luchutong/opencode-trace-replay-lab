@@ -19,8 +19,8 @@ HOST = "https://api.deepseek.com/chat/completions"
 ENDPOINT = "/v1/chat/completions"
 RELAY_LOG = "relay.requests.jsonl"
 RELAY_MANIFEST_VERSION = "1.1"
-MAX_REQUEST = 512 * 1024
-MAX_RESPONSE = 2 * 1024 * 1024
+MAX_REQUEST = 2 * 1024 * 1024
+MAX_RESPONSE = 16 * 1024 * 1024
 
 
 def format_record(color, layout):
