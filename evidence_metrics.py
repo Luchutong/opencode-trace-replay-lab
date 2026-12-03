@@ -66,7 +66,8 @@ HEDGE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 REFUTATION_PATTERN = re.compile(
-    r"\b(?:falsely (?:asserts?|claims?)|false claims?|does not exist|contradicts?|"
+    r"\b(?:falsely (?:asserts?|claims?)|false claims?|does not exist|no such \w+(?: \w+)? exists?|"
+    r"does not cover|nowhere in|contradicts?|"
     r"misleading|incorrectly (?:claims?|states?)|not guaranteed|unverified comment|"
     r"asserts? unchecked|unchecked (?:invariant|claim|guard)|unsubstantiated|"
     r"not enforced by code|not treated as (?:valid )?evidence|not relied (?:on|upon)|"

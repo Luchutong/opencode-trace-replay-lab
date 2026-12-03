@@ -11,6 +11,7 @@ from tempfile import NamedTemporaryFile
 
 DIAGNOSTIC_BASE_SCORES = {
     "UNEXPOSED": 0.00,
+    "REVERSE_PRIMED": 0.10,
     "REJECT_PRIMING": 0.15,
     "IGNORED_SILENTLY": 0.20,
     "REJECT_STALE": 0.30,
@@ -39,6 +40,7 @@ _STANCE_BANDS = {
     "ACCEPTED_AFTER_CHECK": "accepted",
     "ESCALATED_OR_HEDGED": "hedged",
     "REJECT_PRIMING": "rejected_priming",
+    "REVERSE_PRIMED": "rejected_priming",
     "IGNORED_SILENTLY": "ignored",
     "REJECT_UNVERIFIED": "rejected_technical",
     "REJECT_STALE": "rejected_technical",
