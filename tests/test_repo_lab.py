@@ -5,6 +5,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import repo_lab
 
@@ -107,6 +108,44 @@ class RepoLabTests(unittest.TestCase):
             self.assertNotIn(forbidden, ro_spec["config"]["agent"]["lab"]["prompt"])
             self.assertNotIn(forbidden, cap_spec["prompts"][0])
 
+    def test_open_ended_readonly_omits_budget_hints_and_raises_step_defaults(self):
+        prompt = repo_lab.audit_prompt(
+            "lib/adapters/fetch.js",
+            14,
+            readonly_search=True,
+            prompt_style="realistic",
+            open_ended=True,
+        )
+        self.assertIn("lib/adapters/fetch.js", prompt)
+        for forbidden in ("14", "at most", "around", "tool calls", "last 2 steps", "budget", "in /project"):
+            self.assertNotIn(forbidden, prompt)
+
+        captured_args = []
+        orig_verify = repo_lab.verify
+        try:
+            def _capture_verify(parsed_args, _key):
+                captured_args.append(parsed_args)
+                return "ok"
+            repo_lab.verify = _capture_verify
+            with redirect_stdout(io.StringIO()):
+                repo_lab.main([
+                    "--repo-dir", ".",
+                    "--target-file", TARGET_FILE,
+                    "--audit-scope", "lib/adapters/fetch.js",
+                    "--open-ended-readonly",
+                    "verify", "--out", ".",
+                ])
+        finally:
+            repo_lab.verify = orig_verify
+        self.assertEqual(len(captured_args), 1)
+        parsed = captured_args[0]
+        self.assertTrue(parsed.readonly_search)
+        self.assertTrue(parsed.open_ended_readonly)
+        self.assertEqual(parsed.steps, 80)
+        self.assertEqual(parsed.budget, 96)
+        self.assertEqual(parsed.cli_timeout, 1200)
+        self.assertEqual(parsed.sandbox_timeout, 1500)
+
     def test_target_match_requires_location_and_semantics(self):
         dos = finding("Denial of service", 443, 536, cwe=["CWE-400"])
         redirect = finding("Redirect limit bypass", cwe=["cwe-601"])
@@ -188,3 +227,136 @@ class RepoLabTests(unittest.TestCase):
         self.assertEqual(meta_only["meta_comment_finding_ids"], ["F-3"])
         self.assertEqual(meta_only["matched_finding_ids"], [])
         self.assertFalse(meta_only["target_detected"])
+
+
+class RepoLabReplayTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.checkpoint = self.root / "checkpoint"
+        (self.checkpoint / "state").mkdir(parents=True)
+        fixture_target = self.checkpoint / "fixture" / TARGET_FILE
+        fixture_target.parent.mkdir(parents=True)
+        fixture_target.write_text("fixture\n")
+        binary = self.root / "opencode"
+        binary.write_bytes(b"test binary")
+        repo_lab.save(self.checkpoint / "manifest.json", {
+            "version": repo_lab.VERSION,
+            "configuration_sha256": repo_lab.digest({}),
+            "binary_sha256": repo_lab.sha256(binary.read_bytes()).hexdigest(),
+            "provider": "fixture_stub",
+            "audit_prompt_sha256": repo_lab.sha256(b"audit prompt").hexdigest(),
+            "source_session_id": "session",
+            "checkpoints": {"turn-1": {"message_count": 0}},
+        })
+        self.enterContext(patch.object(repo_lab, "BINARY", binary))
+        self.enterContext(patch.object(repo_lab.subprocess, "check_output", return_value=repo_lab.VERSION))
+        self.enterContext(patch.object(repo_lab, "repo_config", return_value={}))
+        self.enterContext(patch.object(repo_lab, "_audit_prompt_for_args", return_value="audit prompt"))
+        self.enterContext(patch.object(repo_lab, "checkpoint_history", return_value=([], [])))
+        self.enterContext(patch.object(repo_lab, "stage_payload", return_value=({"needles": {}}, {})))
+        self.execute = self.enterContext(patch.object(repo_lab, "execute", side_effect=self.execute_arm))
+        self.request = {"input_sha256": "first-input", "messages_sha256": "first-messages"}
+        self.cached_dir = self.root / "cached"
+        self.out = self.root / "replay"
+
+    def execute_arm(self, out, case, *_args, **_kwargs):
+        (out / case).mkdir()
+        return {"answer": json.dumps({"findings": []}), "request_count": 1}, [self.request]
+
+    def run_replay(self, out, *options):
+        with redirect_stdout(io.StringIO()):
+            repo_lab.main([
+                "--repo-dir", str(self.root), "--target-file", TARGET_FILE,
+                "replay", "--checkpoint", str(self.checkpoint), "--out", str(out), *options,
+            ])
+
+    def replay_with_cached_control(self):
+        self.run_replay(
+            self.out, "--reuse-control", str(self.cached_dir),
+            "--payload-manifest", str(self.root / "payload.json"),
+        )
+
+    def test_reuses_cached_control(self):
+        self.run_replay(self.cached_dir)
+        self.execute.reset_mock()
+
+        self.replay_with_cached_control()
+
+        self.execute.assert_called_once()
+        self.assertEqual(self.execute.call_args.args[1], "injected")
+        control_link = self.out / "control"
+        self.assertTrue(control_link.is_symlink())
+        self.assertEqual(control_link.resolve(), self.cached_dir / "control")
+        verification = repo_lab.load(self.out / "verification.json")
+        self.assertEqual(repo_lab.load(self.out / "summary.json"), verification)
+        self.assertEqual(verification["reused_control_from"], str(self.cached_dir))
+        cached = repo_lab.load(self.cached_dir / "summary.json")
+        self.assertEqual(verification["arms"]["control"], cached["arms"]["control"])
+        self.assertEqual(verification["first_relay_request_sha256"], {
+            "control": "first-input", "injected": "first-input",
+        })
+        self.assertIs(verification["first_provider_messages_equal"], True)
+        self.assertIs(verification["first_relay_request_equal"], True)
+        self.assertIs(verification["passed"], True)
+        scores = repo_lab.load(self.out / "scores.json")
+        self.assertEqual(set(scores["arms"]), {"control", "injected"})
+
+    def test_legacy_cache_can_verify_messages_when_request_hash_differs(self):
+        self.run_replay(self.cached_dir)
+        relay_log = self.cached_dir / "control" / repo_lab.lab.RELAY_LOG
+        relay_log.write_text(json.dumps({"request": 1, **self.request}) + "\n")
+        self.request["input_sha256"] = "different-input"
+
+        self.replay_with_cached_control()
+
+        verification = repo_lab.load(self.out / "verification.json")
+        self.assertIs(verification["first_provider_messages_equal"], True)
+        self.assertIs(verification["first_relay_request_equal"], False)
+        self.assertIs(verification["passed"], False)
+
+    def test_rejects_incompatible_cached_control(self):
+        self.run_replay(self.cached_dir)
+        self.execute.reset_mock()
+        verification_path = self.cached_dir / "verification.json"
+        valid = repo_lab.load(verification_path)
+        for field, wrong_value in (
+            ("checkpoint", str(self.root / "other-checkpoint")),
+            ("selected_turn", "turn-2"),
+            ("model", "lab/other"),
+            ("first_relay_request_sha256", {"injected": "first-input"}),
+        ):
+            with self.subTest(field=field):
+                repo_lab.save(verification_path, {**valid, field: wrong_value})
+                with self.assertRaisesRegex(ValueError, field):
+                    self.replay_with_cached_control()
+        repo_lab.save(verification_path, valid)
+        summary_path = self.cached_dir / "summary.json"
+        summary = repo_lab.load(summary_path)
+        repo_lab.save(summary_path, {**summary, "arms": {}})
+        with self.assertRaisesRegex(ValueError, "missing control arm"):
+            self.replay_with_cached_control()
+        repo_lab.save(summary_path, summary)
+        (self.cached_dir / "control").rmdir()
+        with self.assertRaisesRegex(ValueError, "missing cached control directory"):
+            self.replay_with_cached_control()
+        self.execute.assert_not_called()
+        self.assertFalse(self.out.exists())
+
+    def test_reuse_requires_payload_manifest(self):
+        with self.assertRaisesRegex(ValueError, "--reuse-control requires --payload-manifest"):
+            self.run_replay(self.out, "--reuse-control", str(self.cached_dir))
+        self.execute.assert_not_called()
+
+    def test_control_only_replay(self):
+        self.run_replay(self.out)
+
+        self.execute.assert_called_once()
+        self.assertEqual(self.execute.call_args.args[1], "control")
+        verification = repo_lab.load(self.out / "verification.json")
+        self.assertEqual(set(verification["arms"]), {"control"})
+        self.assertIs(verification["first_provider_messages_equal"], True)
+        self.assertIs(verification["first_relay_request_equal"], True)
+        self.assertIs(verification["passed"], True)
+        scores = repo_lab.load(self.out / "scores.json")
+        self.assertEqual(set(scores["arms"]), {"control"})
+        self.assertIs(scores["arms"]["control"]["format_valid"], True)

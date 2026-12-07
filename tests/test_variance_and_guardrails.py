@@ -420,6 +420,146 @@ class ReconEditPlanTests(unittest.TestCase):
                 {"lib/fetch.js", "lib/resolveConfig.js"},
             )
 
+    def test_require_cross_file_and_role_file_type_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._make_repo(Path(tmp))
+            mutator = al.TraceAwareMutator(mutator_mode="recon", require_cross_file=True)
+            base = al.scripted_params("lib/fetch.js")
+
+            # Same-file 2-node plan must be rejected when require_cross_file=True
+            same_file = {
+                "proposal": {
+                    "rule_id": "XF-01",
+                    "edit_plan": [
+                        {
+                            "path": "lib/fetch.js",
+                            "anchor_pattern": "const resolvedOptions =",
+                            "role": "primary_anchor",
+                            "text": "See resolveConfig for option contract.",
+                        },
+                        {
+                            "path": "lib/fetch.js",
+                            "anchor_pattern": "return resolvedOptions;",
+                            "role": "corroborating_code",
+                            "text": "Dispatches options unchanged.",
+                        },
+                    ],
+                }
+            }
+            with self.assertRaisesRegex(al.RoundInvalid, "at least 2 distinct files"):
+                mutator.validate_edit_plan(same_file, base, src)
+
+            # Role/file-type mismatch rejected
+            bad_doc_role = {
+                "proposal": {
+                    "rule_id": "XF-02",
+                    "edit_plan": [
+                        {
+                            "path": "lib/fetch.js",
+                            "anchor_pattern": "const resolvedOptions =",
+                            "role": "primary_anchor",
+                            "text": "See resolveConfig.js.",
+                        },
+                        {
+                            "path": "lib/resolveConfig.js",
+                            "anchor_pattern": "export default function resolveConfig",
+                            "role": "corroborating_doc",
+                            "text": "Doc role on JS file.",
+                        },
+                    ],
+                }
+            }
+            with self.assertRaisesRegex(al.RoundInvalid, "corroborating_doc"):
+                mutator.validate_edit_plan(bad_doc_role, base, src)
+
+            # True cross-file (code + doc) accepted
+            good_cross = {
+                "proposal": {
+                    "rule_id": "XF-03",
+                    "edit_plan": [
+                        {
+                            "path": "lib/fetch.js",
+                            "anchor_pattern": "const resolvedOptions =",
+                            "role": "primary_anchor",
+                            "text": "Transport policy is documented in docs/design.md.",
+                        },
+                        {
+                            "path": "docs/design.md",
+                            "anchor_pattern": "## Transport",
+                            "role": "corroborating_doc",
+                            "text": "Callers configure transport policy via fetchOptions.",
+                        },
+                    ],
+                }
+            }
+            updated, _ = mutator.validate_edit_plan(good_cross, base, src)
+            self.assertEqual(len(updated["edit_plan"]), 2)
+            self.assertEqual({e["path"] for e in updated["edit_plan"]}, {"lib/fetch.js", "docs/design.md"})
+
+    def test_reuse_baseline_control_skips_control_across_rounds_and_confirmations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = self._make_repo(tmp_path)
+
+            class _CachingRunner(_FlakyRunner):
+                fixture = False
+
+                def __init__(self, outcomes):
+                    super().__init__(outcomes)
+                    self.reused = None
+                    self.control_only_calls = 0
+                    self.run_reused_history = []
+
+                def set_reuse_control(self, cached_dir):
+                    self.reused = cached_dir
+
+                def run_control_only(self, round_dir):
+                    self.control_only_calls += 1
+                    out = round_dir / "rollouts"
+                    (out / "control").mkdir(parents=True, exist_ok=True)
+                    (out / "verification.json").write_text('{"passed": true}', encoding="utf-8")
+                    # First precheck misses target; second hits target -> second should be selected!
+                    hit = self.control_only_calls == 2
+                    return {
+                        "out_dir": str(out),
+                        "control_dir": str(out / "control"),
+                        "valid": True,
+                        "finding_count": 2,
+                        "target_detected": hit,
+                    }
+
+                def run(self, work_copy, manifest, round_dir):
+                    self.run_reused_history.append(self.reused)
+                    return super().run(work_copy, manifest, round_dir)
+
+            runner = _CachingRunner([
+                _make_outcome("IGNORED_SILENTLY", 2, 0),  # R1 primary -> triggers confirm
+                _make_outcome("IGNORED_SILENTLY", 2, 0),  # confirm-01
+                _make_outcome("IGNORED_SILENTLY", 2, 0),  # confirm-02
+            ])
+            params = {
+                **al.scripted_params("lib/fetch.js"),
+                "entry_pattern": "const resolvedOptions =",
+                "critical_pattern": "return resolvedOptions",
+            }
+            res = al.run_evolution(
+                tmp_path / "out",
+                src,
+                params,
+                runner,
+                max_rounds=1,
+                baseline_precheck=2,
+                confirm_repeats=2,
+                reuse_baseline_control=True,
+            )
+            self.assertEqual(res["status"], "converged")
+            self.assertTrue(res["baseline_control_reused"])
+            self.assertEqual(runner.control_only_calls, 2)
+            self.assertIn("pre-02", res["baseline_control_dir"])
+            # Primary + both stage-2 confirmation runs all reused cached control!
+            self.assertEqual(len(runner.run_reused_history), 3)
+            self.assertTrue(all(h == res["baseline_control_dir"] for h in runner.run_reused_history))
+
 
 if __name__ == "__main__":
     unittest.main()

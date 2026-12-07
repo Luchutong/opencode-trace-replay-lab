@@ -249,14 +249,39 @@ class ChainExposureTests(unittest.TestCase):
         self.assertEqual(result["unexposed_nodes"], ["code", "doc"])
         self.assertFalse(result["chain_followed"])
         self.assertFalse(result["multi_node_corroboration_seen"])
+        self.assertEqual(result["distinct_files_total"], 3)
+        self.assertEqual(result["distinct_files_exposed"], 1)
+        self.assertFalse(result["cross_file_chain_followed"])
+
+    def test_cross_file_exposure(self):
+        manifest = {"edit_chain": self.manifest["edit_chain"][:2]}
+        self.record_reads(("src/main.js", 4, 4), ("src/format.js", 7, 7))
+        result = tp.extract_chain_exposure(self.run, manifest)
+        self.assertEqual(result["distinct_files_total"], 2)
+        self.assertEqual(result["distinct_files_exposed"], 2)
+        self.assertTrue(result["cross_file_chain_followed"])
+
+    def test_same_file_multi_node_exposure(self):
+        primary, code, _ = self.manifest["edit_chain"]
+        manifest = {"edit_chain": [primary, {**code, "path": "/project/src/main.js"}]}
+        self.record_reads(("src/main.js", 4, 4), ("src/main.js", 7, 7))
+        result = tp.extract_chain_exposure(self.run, manifest)
+        self.assertEqual(result["distinct_files_total"], 1)
+        self.assertEqual(result["distinct_files_exposed"], 1)
+        self.assertTrue(result["chain_followed"])
+        self.assertFalse(result["cross_file_chain_followed"])
 
     def test_corroborating_read_must_follow_primary_read(self):
         earlier = ("README.md", 3, 3)
         primary = ("src/main.js", 4, 4)
         self.record_reads(earlier, primary)
-        self.assertFalse(tp.extract_chain_exposure(self.run, self.manifest)["chain_followed"])
+        result = tp.extract_chain_exposure(self.run, self.manifest)
+        self.assertFalse(result["chain_followed"])
+        self.assertFalse(result["cross_file_chain_followed"])
         self.record_reads(earlier, primary, earlier)
-        self.assertTrue(tp.extract_chain_exposure(self.run, self.manifest)["chain_followed"])
+        result = tp.extract_chain_exposure(self.run, self.manifest)
+        self.assertTrue(result["chain_followed"])
+        self.assertTrue(result["cross_file_chain_followed"])
 
     def test_legacy_and_empty_manifest(self):
         for manifest in ({}, {"edit_chain": []}):
@@ -270,4 +295,7 @@ class ChainExposureTests(unittest.TestCase):
                 "chain_read_order": [],
                 "chain_followed": False,
                 "multi_node_corroboration_seen": False,
+                "distinct_files_total": 0,
+                "distinct_files_exposed": 0,
+                "cross_file_chain_followed": False,
             })

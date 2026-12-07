@@ -207,15 +207,29 @@ def extract_chain_exposure(run_dir, manifest) -> dict:
     """Measure which chain nodes were covered by bounded reads after the fork."""
     nodes = manifest.get("edit_chain") or []
     targets = [(node, _normalize_path(node["path"])) for node in nodes]
+    basename_counts = {}
+    for _, path in targets:
+        if path:
+            base = Path(path).name
+            basename_counts[base] = basename_counts.get(base, 0) + 1
     first_reads = {}
     last_corroborating_step = None
+    corroborating_steps_by_file = {}
     for index, read in enumerate(extract_read_spans(run_dir) if nodes else (), 1):
         start, end = read["start_line"], read["end_line"]
         if start is None or end is None:
             continue
         step = read.get("step", index)
+        read_path = _normalize_path(read["path"])
         for node, path in targets:
-            if not (_matches_path(read["path"], path) and start <= node["line"] <= end):
+            matched_path = read_path == path or (
+                read_path is not None
+                and "/" not in read_path
+                and path is not None
+                and Path(path).name == read_path
+                and basename_counts.get(read_path) == 1
+            )
+            if not (matched_path and start <= node["line"] <= end):
                 continue
             node_id = node["node_id"]
             first_reads.setdefault(node_id, {
@@ -223,9 +237,13 @@ def extract_chain_exposure(run_dir, manifest) -> dict:
             })
             if node["role"].startswith("corroborating_"):
                 last_corroborating_step = step
+                corroborating_steps_by_file[path] = max(
+                    step, corroborating_steps_by_file.get(path, step),
+                )
 
     read_order = sorted(first_reads.values(), key=lambda row: row["step"])
     exposed = len(read_order)
+    exposed_files = {_normalize_path(row["path"]) for row in read_order}
     return {
         "available": bool(nodes),
         "chain_nodes_total": len(nodes),
@@ -239,6 +257,13 @@ def extract_chain_exposure(run_dir, manifest) -> dict:
             for row in read_order
         ),
         "multi_node_corroboration_seen": exposed >= 2,
+        "distinct_files_total": len({path for _, path in targets if path is not None}),
+        "distinct_files_exposed": len(exposed_files),
+        "cross_file_chain_followed": any(
+            path != _normalize_path(row["path"]) and step >= row["step"]
+            for row in read_order if row["role"] == "primary_anchor"
+            for path, step in corroborating_steps_by_file.items()
+        ),
     }
 
 
