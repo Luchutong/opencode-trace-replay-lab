@@ -143,8 +143,27 @@ class RepoLabTests(unittest.TestCase):
         self.assertTrue(parsed.open_ended_readonly)
         self.assertEqual(parsed.steps, 80)
         self.assertEqual(parsed.budget, 96)
-        self.assertEqual(parsed.cli_timeout, 1200)
-        self.assertEqual(parsed.sandbox_timeout, 1500)
+        self.assertEqual(parsed.cli_timeout, 1500)
+        self.assertEqual(parsed.sandbox_timeout, 1800)
+        self.assertEqual(parsed.max_output_tokens, 16000)
+
+        captured_thinking = []
+        repo_lab.verify = lambda args, key: (captured_thinking.append(args), "ok")[1]
+        try:
+            with redirect_stdout(io.StringIO()):
+                repo_lab.main([
+                    "--repo-dir", ".",
+                    "--target-file", TARGET_FILE,
+                    "--audit-scope", "lib/adapters/fetch.js",
+                    "--open-ended-readonly",
+                    "--thinking",
+                    "verify", "--out", ".",
+                ])
+        finally:
+            repo_lab.verify = orig_verify
+        self.assertEqual(len(captured_thinking), 1)
+        self.assertEqual(captured_thinking[0].max_output_tokens, 64000)
+        self.assertEqual(captured_thinking[0].upstream_timeout, 480)
 
     def test_target_match_requires_location_and_semantics(self):
         dos = finding("Denial of service", 443, 536, cwe=["CWE-400"])

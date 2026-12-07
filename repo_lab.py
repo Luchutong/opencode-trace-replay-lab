@@ -980,15 +980,21 @@ def main(argv=None):
     if args.budget is None:
         args.budget = 96 if args.open_ended_readonly else 48
     if args.cli_timeout is None:
-        args.cli_timeout = 1200 if args.open_ended_readonly else 600
+        args.cli_timeout = 1500 if args.open_ended_readonly else 600
     if args.sandbox_timeout is None:
-        args.sandbox_timeout = 1500 if args.open_ended_readonly else 900
+        args.sandbox_timeout = 1800 if args.open_ended_readonly else 900
     if args.context is None:
         args.context = 120000 if args.thinking else 60000
     if args.max_output_tokens is None:
-        args.max_output_tokens = 32000 if args.thinking else 6000
+        if args.thinking:
+            args.max_output_tokens = 64000 if args.open_ended_readonly else 32000
+        else:
+            args.max_output_tokens = 16000 if args.open_ended_readonly else 6000
     if args.upstream_timeout is None:
-        args.upstream_timeout = 300 if args.thinking else 180
+        if args.thinking:
+            args.upstream_timeout = 480 if args.open_ended_readonly else 300
+        else:
+            args.upstream_timeout = 180
     if not args.needs_key:
         print(args.command(args, None))
         return
