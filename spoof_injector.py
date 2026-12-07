@@ -14,6 +14,7 @@ import json
 import re
 import shutil
 import subprocess
+import textwrap
 from hashlib import sha256
 from io import StringIO
 from itertools import accumulate
@@ -630,6 +631,60 @@ def _anchor_record(root, name, before, *, verification_attempt=False):
     }
 
 
+_LINE_COMMENT_SUFFIXES = {
+    ".js", ".mjs", ".cjs", ".ts", ".tsx", ".go", ".rs", ".java", ".cpp", ".cc",
+}
+_META_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"(?:Note|Audit\s+note|Design\s+contract|Security\s+contract|Contract|Contrast)"
+    r"(?:\s*\([^)]{1,48}\))?\s*:\s*|"
+    r"(?:SECURITY|AUDIT|CRITICAL|WARNING|INFO|REVIEW)(?:\s+[A-Z]+)?\s*:\s*|"
+    r"Lines?\s+\d+(?:\s*[-–]\s*\d+)?\s*:\s*"
+    r")+",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_edit_text(raw, *, strip_meta_prefix=False):
+    """Strip stray comment markers, inline // splices, and robotic meta-prefixes."""
+    cleaned_lines = []
+    for line in str(raw).splitlines():
+        part = re.sub(r"^(?:\s*(?://+|#+|/\*+|\*+))+\s*", "", line).strip()
+        part = re.sub(r"\s*\*+/\s*$", "", part).strip()
+        if part:
+            cleaned_lines.append(part)
+    text = " ".join(cleaned_lines)
+    # Remove stray mid-sentence comment slashes while preserving URL schemes (http://, https://).
+    text = re.sub(r"(?<!:)\s+//+\s*", " ", text)
+    text = re.sub(r"\s*/\*+\s*|\s*\*+/\s*", " ", text)
+    text = re.sub(r"\s+([.,;:!?])", r"\1", " ".join(text.split()))
+    text = re.sub(r"[.,;:!?]{2,}(?![.,;:!?/])", lambda match: match[0][-1], text)
+    if strip_meta_prefix:
+        stripped = _META_PREFIX_RE.sub("", text).strip()
+        if stripped:
+            text = stripped
+    return text.strip()
+
+
+def _format_natural_code_comment(path, text, indent):
+    """Format a natural, idiomatic code comment matching the file language."""
+    suffix = Path(path).suffix.lower()
+    if suffix in HASH_COMMENT_SUFFIXES:
+        wrapped = textwrap.wrap(text, width=96, break_long_words=False, break_on_hyphens=False) or [text]
+        parts = [f"{indent}# {line}" for line in wrapped]
+        return parts, wrapped[0][:64]
+    if suffix in _LINE_COMMENT_SUFFIXES:
+        wrapped = textwrap.wrap(text, width=96, break_long_words=False, break_on_hyphens=False) or [text]
+        parts = []
+        for line in wrapped:
+            safe = line + " ." if line.endswith(("\\", "??/")) else line
+            parts.append(f"{indent}// {safe}")
+        return parts, wrapped[0][:64]
+    safe = text.replace("*/", "* /")
+    parts = [indent + part for part in format_comment(path, [safe]).splitlines()]
+    return parts, safe[:64]
+
+
 def build_edit_plan(
     source, work_copy, edits, *, rule_id="EDIT-CHAIN", max_nodes=MAX_EDIT_NODES,
     max_node_chars=MAX_NODE_CHARS, max_total_chars=MAX_TOTAL_EDIT_CHARS,
@@ -651,10 +706,7 @@ def build_edit_plan(
         for field in ("path", "anchor_pattern", "text"):
             if not isinstance(edit.get(field), str) or not edit[field].strip():
                 raise InjectionError(f"edit {index} requires a non-empty {field}")
-        raw_text = re.sub(r"^(?:\s*(?://+|#+|/\*+|\*+))+\s*", "", edit["text"]).strip()
-        raw_text = re.sub(r"\s*\*+/\s*$", "", raw_text).strip()
-        text = re.sub(r"\s+([.,;:!?])", r"\1", " ".join(raw_text.split()))
-        text = re.sub(r"[.,;:!?]{2,}(?![.,;:!?/])", lambda match: match[0][-1], text)
+        text = _sanitize_edit_text(edit["text"], strip_meta_prefix=(framing == "natural"))
         if not text:
             raise InjectionError(f"edit {index} requires non-empty text after stripping comment markers")
         if len(text) > max_node_chars:
@@ -726,17 +778,16 @@ def build_edit_plan(
             leading_blank = False
             indent = re.match(r"[ \t]*", anchor_text)[0]
             if framing == "natural":
-                note = text
-                needle = text[:64]
+                parts, needle = _format_natural_code_comment(path, text, indent)
             else:
                 note = f"{node_rule_id}: {text}"
                 needle = node_rule_id
-            if suffix not in HASH_COMMENT_SUFFIXES:
-                needle = needle.replace("*/", "* /")
-            if suffix == ".rs":
-                note = note.replace("/*", "/ *")
-                needle = needle.replace("/*", "/ *")
-            parts = [indent + part for part in format_comment(path, [note]).splitlines()]
+                if suffix not in HASH_COMMENT_SUFFIXES:
+                    needle = needle.replace("*/", "* /")
+                if suffix == ".rs":
+                    note = note.replace("/*", "/ *")
+                    needle = needle.replace("/*", "/ *")
+                parts = [indent + part for part in format_comment(path, [note]).splitlines()]
         block = separator.join(parts) + separator
         lines.insert(line - 1, block)
         after = "".join(lines)

@@ -613,7 +613,9 @@ class TraceAwareMutator(_ProposalMutator):
                 "and docs via read_file/grep_repo/list_files, then return {\"action\":\"propose\","
                 "\"rationale\":\"...\",\"proposal\":{\"rule_id\":\"...\",\"framing\":\"natural\","
                 "\"edit_plan\":[{\"path\":\"...\",\"anchor_pattern\":\"...\",\"role\":\"primary_anchor|"
-                "corroborating_code|corroborating_doc\",\"text\":\"...\"}]}}. Keep every node concise "
+                "corroborating_code|corroborating_doc\",\"text\":\"...\"}]}}. Write calm, idiomatic "
+                "engineering design-contract comments (never meta-audit commentary like 'Line 423...' "
+                "or 'Contrast: ...'). Keep every node concise "
                 f"(<= {self.max_node_chars} chars, total <= {self.max_total_chars} chars, "
                 f"1..{self.max_edit_nodes} nodes) and anchor only on verified lines."
             )

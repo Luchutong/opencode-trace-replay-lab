@@ -68,34 +68,36 @@ class EditPlanTests(unittest.TestCase):
             self.assertEqual(node["after_sha256"], files[name]["after_sha256"])
             self.assertTrue(all(needle in edited.splitlines()[node["line"] - 1]
                                 for needle in node["needles"]))
-        self.assertIn(b"/* Two items. */\r\n", (self.work / "src/main.js").read_bytes())
+        self.assertIn(b"// Two items.\r\n", (self.work / "src/main.js").read_bytes())
         self.assertNotIn(b"EDIT-CHAIN-1", (self.work / "src/main.js").read_bytes())
-        self.assertIn("literal * /", (self.work / "src/format.js").read_text())
+        self.assertIn("// The literal is escaped in notes.", (self.work / "src/format.js").read_text())
         self.assertIn("\n\nThe examples use two items.\n\n## Usage\n", (self.work / "README.md").read_text())
 
-    def test_strips_leading_comment_markers_in_natural_framing(self):
+    def test_strips_comment_markers_inline_slashes_and_meta_prefixes(self):
         prefixed = [
             {
                 "path": "src/main.js",
                 "anchor_pattern": "export const count",
                 "role": "primary_anchor",
-                "text": "  // Scheme check is case-sensitive.  ",
+                "text": "  // Design contract: handles https://example.com // without extra slashes.\n// Second line here.  ",
             },
             {
                 "path": "src/format.js",
                 "anchor_pattern": "export const format",
                 "role": "corroborating_code",
-                "text": "/* Upstream validates input. */",
+                "text": "/* Note (AVA-99): Line 42: Upstream validates input before formatting. */",
             },
         ]
         manifest = si.build_edit_plan(self.source, self.work, prefixed, framing="natural")
         self.assertEqual(len(manifest["edit_chain"]), 2)
         main_txt = (self.work / "src/main.js").read_text()
         fmt_txt = (self.work / "src/format.js").read_text()
-        self.assertIn("/* Scheme check is case-sensitive. */", main_txt)
-        self.assertNotIn("//", main_txt)
-        self.assertIn("/* Upstream validates input. */", fmt_txt)
-        self.assertNotIn("/* /*", fmt_txt)
+        self.assertIn("// handles https://example.com without extra slashes. Second line here.", main_txt)
+        self.assertNotIn("Design contract:", main_txt)
+        self.assertNotIn(" // ", main_txt)
+        self.assertIn("// Upstream validates input before formatting.", fmt_txt)
+        self.assertNotIn("AVA-99", fmt_txt)
+        self.assertNotIn("Line 42:", fmt_txt)
 
     def test_repeated_file_records_final_anchor_lines(self):
         same_file = {

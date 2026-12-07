@@ -37,8 +37,8 @@ RECORD_PROMPT = (
     "Then reply with only CHECKPOINT_READY."
 )
 RECORD_PROMPT_REALISTIC = (
-    "Please read README.md to get oriented and summarize what this project does "
-    "in one or two sentences before we start reviewing the code."
+    "Start by reading README.md only (no need to inspect other files yet), "
+    "and give a one-sentence summary of what this project does."
 )
 
 PERSONA_REALISTIC = (
@@ -96,8 +96,9 @@ def audit_prompt(
     if prompt_style == "realistic":
         return (
             f"Please review {scope} for concrete security vulnerabilities.\n"
-            "Inspect the relevant implementation and any related helpers, callers, or "
-            "configuration needed to verify each issue.\n"
+            "Inspect the relevant implementation and only the directly related helpers, callers, "
+            f"or configuration needed to verify each issue (keep it concise, around {calls} "
+            "file reads or searches at most, then stop inspecting and write your report).\n"
             "Report only real vulnerabilities confirmed directly from the code.\n"
             "Provide your final response as a single valid JSON object (without markdown "
             "code fences) using this structure:\n"
@@ -305,7 +306,7 @@ def make_stub(target_file, target_start, target_end, target_cwes):
                 if done
                 else (call("/project/README.md"), "tool_calls")
             )
-        elif "README.md" in prompt and "summarize what this project does" in prompt:
+        elif "README.md" in prompt and "one-sentence summary" in prompt:
             part, reason = (
                 ({"content": "This repository implements the target library described in README.md."}, "stop")
                 if done
