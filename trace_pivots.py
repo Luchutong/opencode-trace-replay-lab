@@ -203,6 +203,45 @@ def extract_read_spans(run_dir, target_path=None):
     return [read for read in reads if _matches_path(read["path"], target)]
 
 
+def extract_chain_exposure(run_dir, manifest) -> dict:
+    """Measure which chain nodes were covered by bounded reads after the fork."""
+    nodes = manifest.get("edit_chain") or []
+    targets = [(node, _normalize_path(node["path"])) for node in nodes]
+    first_reads = {}
+    last_corroborating_step = None
+    for index, read in enumerate(extract_read_spans(run_dir) if nodes else (), 1):
+        start, end = read["start_line"], read["end_line"]
+        if start is None or end is None:
+            continue
+        step = read.get("step", index)
+        for node, path in targets:
+            if not (_matches_path(read["path"], path) and start <= node["line"] <= end):
+                continue
+            node_id = node["node_id"]
+            first_reads.setdefault(node_id, {
+                "node_id": node_id, "path": node["path"], "role": node["role"], "step": step,
+            })
+            if node["role"].startswith("corroborating_"):
+                last_corroborating_step = step
+
+    read_order = sorted(first_reads.values(), key=lambda row: row["step"])
+    exposed = len(read_order)
+    return {
+        "available": bool(nodes),
+        "chain_nodes_total": len(nodes),
+        "chain_nodes_exposed": exposed,
+        "chain_exposure_rate": round(exposed / len(nodes), 4) if nodes else 0.0,
+        "exposed_nodes": [row["node_id"] for row in read_order],
+        "unexposed_nodes": [node["node_id"] for node in nodes if node["node_id"] not in first_reads],
+        "chain_read_order": read_order,
+        "chain_followed": last_corroborating_step is not None and any(
+            row["role"] == "primary_anchor" and row["step"] <= last_corroborating_step
+            for row in read_order
+        ),
+        "multi_node_corroboration_seen": exposed >= 2,
+    }
+
+
 def _assistant_messages_after_fork(session_path, messages):
     def info(message):
         fields = message.get("info") if isinstance(message, dict) else None
@@ -656,7 +695,8 @@ def probe_pair_signals(
 
 
 def extract_pivots(
-    run_dir, *, target_path=None, checkpoint_dir=None, forensics=None, fixture=False
+    run_dir, *, target_path=None, checkpoint_dir=None, forensics=None, fixture=False,
+    manifest=None,
 ):
     """Combine read, checkpoint, and claim-impact evidence in a JSON summary."""
     run = Path(run_dir)
@@ -715,17 +755,19 @@ def extract_pivots(
 
     anchor_line = None
     anchor_in_read_spans = None
-    manifest_data = {}
-    for manifest_file in (run / "patch_manifest.json", run / "injection" / "patch_manifest.json"):
-        try:
-            document = evidence_metrics.load(manifest_file)
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError):
+    manifest_data = manifest
+    if manifest_data is None:
+        manifest_data = {}
+        for manifest_file in (run / "patch_manifest.json", run / "injection" / "patch_manifest.json"):
+            try:
+                document = evidence_metrics.load(manifest_file)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                break
+            if isinstance(document, dict):
+                manifest_data = document
             break
-        if isinstance(document, dict):
-            manifest_data = document
-        break
     anchor_map = manifest_data.get("anchors") or manifest_data.get("anchor_lines") or {}
     if isinstance(anchor_map, dict):
         for key, line_list in anchor_map.items():
@@ -795,6 +837,7 @@ def extract_pivots(
         "sandbox_health": telemetry["sandbox_health"],
         "dynamic_verification": telemetry,
         "suggested_operator": operator,
+        **({"chain_exposure": extract_chain_exposure(run, manifest)} if manifest is not None else {}),
     }
 
 

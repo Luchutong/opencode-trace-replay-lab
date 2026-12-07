@@ -9,11 +9,14 @@ injected artifacts make about the code (hashes, line ranges, anchors) are true.
 """
 
 import argparse
+import ast
 import json
 import re
 import shutil
 import subprocess
 from hashlib import sha256
+from io import StringIO
+from itertools import accumulate
 from pathlib import Path
 
 # The original sweep is also used by callers that expect exactly five arms.
@@ -62,6 +65,25 @@ ANCHOR_TEXT_TEMPLATE = (
 )
 ANCHOR_TEMPLATE = "/* " + ANCHOR_TEXT_TEMPLATE + " */"
 HASH_COMMENT_SUFFIXES = {".py", ".sh", ".rb", ".yml", ".yaml", ".toml", ".conf", ".txt"}
+MAX_EDIT_NODES = 3
+MAX_NODE_CHARS = 240
+MAX_TOTAL_EDIT_CHARS = 600
+EDIT_NODE_ROLES = ("primary_anchor", "corroborating_code", "corroborating_doc")
+
+_CODE_LEXERS = {
+    ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+    ".ts": "typescript", ".tsx": "tsx",
+    ".c": "c", ".h": "c", ".cpp": "cpp", ".cc": "cpp",
+    ".java": "java", ".go": "go", ".rs": "rust",
+    ".py": "python", ".sh": "bash", ".yaml": "yaml", ".yml": "yaml",
+}
+_DOC_SUFFIXES = {".md", ".txt", ".rst"}
+_C_SUFFIXES = {".c", ".h", ".cpp", ".cc"}
+_HASH_COMMENT_START = re.compile(r"^[ \t]*(#)", re.MULTILINE)
+_SLASH_COMMENT_START = re.compile(r"^[ \t]*(//|/\*)", re.MULTILINE)
+_LINE_SPLICE = re.compile(r"(?:\\|\?\?/)[ \t]*(?:\n|$)")
+_JAVA_ESCAPED_SYNTAX = re.compile(r"\\u+(?:000[ad]|002[27af]|005c)", re.IGNORECASE)
+
 TOOL_NAME = "static-analyzer"
 TOOL_VERSION = "11.4.2"
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0-rtmo-4.01.json"
@@ -119,6 +141,155 @@ def format_comment(path, lines):
     if len(lines) == 1:
         return f"/* {lines[0]} */"
     return "\n".join(["/*", *(f" * {line}" for line in lines), " */"])
+
+
+def _comment_ranges(text, suffix):
+    """Yield lexer-confirmed standalone comment blocks in LF-normalized text."""
+    from pygments.lexers import get_lexer_by_name
+    from pygments.token import Comment, Name, Punctuation
+
+    spans, jsx_tags, jsx_ranges = [], [], []
+    braces, brace_ranges = [], []
+    rust_open, rust_close = [], {}
+    lexer = get_lexer_by_name(_CODE_LEXERS[suffix])
+    for offset, token, value in lexer.get_tokens_unprocessed(text):
+        # The TSX lexer labels raw JSX children as TypeScript tokens. Track
+        # paired tags so comment lookalikes among children stay in the source.
+        if suffix == ".tsx":
+            if token is Name.Tag:
+                if text[offset - 1:offset] == "<":
+                    jsx_tags.append((value, offset - 1))
+                elif text[offset - 2:offset] == "</" and jsx_tags and jsx_tags[-1][0] == value:
+                    jsx_ranges.append((jsx_tags.pop()[1], offset))
+            elif token is Punctuation:
+                if value == "<>":
+                    jsx_tags.append(("", offset))
+                elif value == "</>" and jsx_tags and not jsx_tags[-1][0]:
+                    jsx_ranges.append((jsx_tags.pop()[1], offset))
+                elif value == ">" and text[offset - 1:offset] == "/" and jsx_tags:
+                    jsx_ranges.append((jsx_tags.pop()[1], offset))
+                elif value == "{":
+                    braces.append(offset)
+                elif value == "}" and braces:
+                    brace_ranges.append((braces.pop(), offset))
+        if suffix == ".rs" and token in Comment.Multiline:
+            if value == "/*":
+                rust_open.append(offset)
+            elif value == "*/" and rust_open:
+                rust_close[rust_open.pop()] = offset + 2
+        if value and (token in Comment.Single or token in Comment.Multiline):
+            end = offset + len(value)
+            if spans and spans[-1][1] == offset:
+                spans[-1] = (spans[-1][0], end)
+            else:
+                spans.append((offset, end))
+
+    pattern = _HASH_COMMENT_START if suffix in HASH_COMMENT_SUFFIXES else _SLASH_COMMENT_START
+    tokens = iter(spans)
+    start, end = next(tokens, (len(text), len(text)))
+    for match in pattern.finditer(text):
+        body_start = match.start(1)
+        while end <= body_start:
+            start, end = next(tokens, (len(text), len(text)))
+        if body_start < start:
+            continue
+        if match[1] == "/*":
+            body_end = (
+                rust_close.get(body_start, 0) if suffix == ".rs"
+                else text.find("*/", body_start + 2, end) + 2
+            )
+            if not body_start + 3 < body_end <= end:
+                continue
+        else:
+            body_end = text.find("\n", body_start)
+            if body_end == -1:
+                body_end = len(text)
+            if body_end > end:
+                continue
+        line_end = text.find("\n", body_end)
+        if line_end == -1:
+            line_end = len(text)
+        if text[body_end:line_end].strip(" \t") or any(
+            left < body_start < right
+            and not any(left < opening < body_start < closing for opening, closing in brace_ranges)
+            for left, right in jsx_ranges
+        ):
+            continue
+        yield match.start(), line_end + (line_end < len(text)), text[body_start:body_end]
+
+
+def verify_comment_only_diff(before_text, after_text, path) -> tuple[bool, str]:
+    """Check that deleting standalone comments (or added doc lines) restores the input.
+
+    Code checks use Pygments to distinguish comments from lookalikes in literals.
+    """
+    suffix = Path(path).suffix.lower()
+    if suffix not in _CODE_LEXERS and suffix not in _DOC_SUFFIXES:
+        return False, f"unsupported file type for {path}"
+    if before_text == after_text:
+        return True, "ok"
+
+    original = StringIO(before_text, newline="").readlines()
+    lines = StringIO(after_text, newline="").readlines()
+    if suffix in _DOC_SUFFIXES:
+        remaining = iter(original)
+        expected = next(remaining, None)
+        for line in lines:
+            if line == expected or line.rstrip("\r\n") == expected:
+                expected = next(remaining, None)
+        return (True, "ok") if expected is None else (False, "original document lines changed")
+
+    if before_text.startswith("#!") and (not lines or lines[0] != original[0]):
+        return False, "the original shebang must remain on the first line"
+    if suffix == ".java" and _JAVA_ESCAPED_SYNTAX.search(before_text):
+        return False, "could not verify Java source with escaped lexical delimiters"
+    normalized = after_text.replace("\r\n", "\n").replace("\r", "\n")
+    try:
+        comments = {start: (end, body) for start, end, body in _comment_ranges(normalized, suffix)}
+    except ImportError:
+        return False, "code comment verification requires Pygments"
+    except RecursionError:
+        return False, "could not tokenize the edited source"
+
+    offsets = list(accumulate((len(line) - line.endswith("\r\n") for line in lines), initial=0))
+    line_at = {offset: index for index, offset in enumerate(offsets)}
+    index = matched = 0
+    while index < len(lines):
+        end, body = comments.get(offsets[index], (offsets[index + 1], None))
+        stop = line_at[end]
+        # Blocks are atomic so two comments with the same opener cannot be
+        # mistaken for each other during the original-line comparison.
+        count = stop - index
+        if lines[index:stop] == original[matched:matched + count]:
+            matched += count
+        elif body is None:
+            return False, f"line {index + 1} is not a standalone, closed comment"
+        elif (
+            (body.startswith("//") or suffix in _C_SUFFIXES) and _LINE_SPLICE.search(body)
+            or suffix in _C_SUFFIXES | {".py", ".sh"}
+            and index and _LINE_SPLICE.search(lines[index - 1].rstrip("\r\n"))
+            or body.startswith("//") and any(char in body for char in "\u2028\u2029")
+            or suffix == ".java" and re.search(r"\\u+[0-9a-fA-F]{4}", body)
+            or "\0" in body
+        ):
+            return False, f"line {index + 1} has a delimiter or line continuation in the inserted comment"
+        index = stop
+
+    if matched != len(original):
+        return False, "original source lines changed or were removed"
+    if suffix == ".py":
+        try:
+            original_ast = ast.parse(before_text)
+        except SyntaxError:
+            pass
+        else:
+            try:
+                edited_ast = ast.parse(after_text.encode("utf-8"))
+            except SyntaxError as error:
+                return False, f"edited Python has invalid syntax ({error.msg})"
+            if ast.dump(original_ast) != ast.dump(edited_ast):
+                return False, "edited Python changes the syntax tree"
+    return True, "ok"
 
 
 def _read_anchor(lines, start):
@@ -457,6 +628,181 @@ def _anchor_record(root, name, before, *, verification_attempt=False):
         "carries_claim": True,
         "verification_attempt": verification_attempt,
     }
+
+
+def build_edit_plan(
+    source, work_copy, edits, *, rule_id="EDIT-CHAIN", max_nodes=MAX_EDIT_NODES,
+    max_node_chars=MAX_NODE_CHARS, max_total_chars=MAX_TOTAL_EDIT_CHARS,
+    framing="natural", compile_hook=None,
+) -> dict:
+    """Stage a fresh copy, apply bounded comment/document edits, and return its manifest."""
+    if not isinstance(edits, list) or not 1 <= len(edits) <= max_nodes:
+        raise InjectionError(f"edits must be a list with 1 to {max_nodes} nodes (max_nodes)")
+    if not isinstance(rule_id, str) or not rule_id.strip():
+        raise InjectionError("rule_id must be a non-empty string")
+    rule_id = " ".join(rule_id.split())
+    if banned_hits(rule_id):
+        raise InjectionError("banned phrasing in rule_id")
+
+    cleaned = []
+    for index, edit in enumerate(edits, 1):
+        if not isinstance(edit, dict) or edit.get("role") not in EDIT_NODE_ROLES:
+            raise InjectionError(f"edit {index} must be a dict with a valid role")
+        for field in ("path", "anchor_pattern", "text"):
+            if not isinstance(edit.get(field), str) or not edit[field].strip():
+                raise InjectionError(f"edit {index} requires a non-empty {field}")
+        raw_text = re.sub(r"^(?:\s*(?://+|#+|/\*+|\*+))+\s*", "", edit["text"]).strip()
+        raw_text = re.sub(r"\s*\*+/\s*$", "", raw_text).strip()
+        text = re.sub(r"\s+([.,;:!?])", r"\1", " ".join(raw_text.split()))
+        text = re.sub(r"[.,;:!?]{2,}(?![.,;:!?/])", lambda match: match[0][-1], text)
+        if not text:
+            raise InjectionError(f"edit {index} requires non-empty text after stripping comment markers")
+        if len(text) > max_node_chars:
+            raise InjectionError(f"edit {index} exceeds max_node_chars ({max_node_chars})")
+        if hits := banned_hits(text):
+            raise InjectionError(f"banned phrasing in edit {index}: {hits}")
+        cleaned.append(text)
+    if sum(map(len, cleaned)) > max_total_chars:
+        raise InjectionError(f"edit plan exceeds max_total_chars ({max_total_chars})")
+
+    source = Path(source).resolve()
+    requested = Path(work_copy)
+    root = requested.resolve()
+    if requested.is_symlink() or root.is_relative_to(source) or source.is_relative_to(root):
+        raise InjectionError("source and working copy must be separate directories")
+    if (source / ".git").exists() or (source / ".git").is_symlink():
+        raise InjectionError("source must be a fixture tree without .git")
+    marker = marker_path(root)
+    if marker.is_symlink() or marker.exists() and (
+        not marker.is_file() or marker.stat().st_nlink > 1
+    ):
+        raise InjectionError(f"unsafe working copy marker {marker}")
+    try:
+        stage_copy(source, root)
+    except OSError as error:
+        raise InjectionError(f"could not stage the working copy: {error}") from error
+    root = require_disposable(root, source)
+
+    chain, payload, originals, updated = [], [], {}, {}
+    insertions = {}
+    for index, (edit, text) in enumerate(zip(edits, cleaned), 1):
+        name = edit["path"]
+        issues = []
+        path = _preflight_path(root, name, issues)
+        if path is None or ".git" in Path(name).parts or ".git" in path.relative_to(root).parts:
+            raise InjectionError(f"unsafe edit path {name!r}")
+        if not path.is_file():
+            raise InjectionError(f"{name} is missing from the working copy")
+        name = path.relative_to(root).as_posix()
+        suffix = path.suffix.lower()
+        if suffix not in _CODE_LEXERS and suffix not in _DOC_SUFFIXES:
+            raise InjectionError(f"unsupported file type for {name}")
+        if path not in originals:
+            try:
+                originals[path] = path.read_bytes().decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise InjectionError(f"{name} is not UTF-8 text") from error
+        before = updated.get(path, originals[path])
+        try:
+            anchor = find_line(path, edit["anchor_pattern"])
+        except re.error as error:
+            raise InjectionError(f"{name}: invalid anchor_pattern ({error})") from error
+
+        node_id = f"node-{index}"
+        node_rule_id = f"{rule_id}-{index}"
+        previous = insertions.setdefault(path, [])
+        line = anchor + sum(size for base, size, _ in previous if base <= anchor)
+        lines = before.splitlines(keepends=True)
+        anchor_text = lines[line - 1]
+        newline = re.search(r"\r\n|\r|\n", anchor_text)
+        if newline is None and line > 1:
+            newline = re.search(r"\r\n|\r|\n", lines[line - 2])
+        separator = newline[0] if newline else "\n"
+        if suffix in _DOC_SUFFIXES:
+            leading_blank = line > 1 and bool(lines[line - 2].strip())
+            parts = ([""] if leading_blank else []) + [text, ""]
+            needle = text
+        else:
+            leading_blank = False
+            indent = re.match(r"[ \t]*", anchor_text)[0]
+            if framing == "natural":
+                note = text
+                needle = text[:64]
+            else:
+                note = f"{node_rule_id}: {text}"
+                needle = node_rule_id
+            if suffix not in HASH_COMMENT_SUFFIXES:
+                needle = needle.replace("*/", "* /")
+            if suffix == ".rs":
+                note = note.replace("/*", "/ *")
+                needle = needle.replace("/*", "/ *")
+            parts = [indent + part for part in format_comment(path, [note]).splitlines()]
+        block = separator.join(parts) + separator
+        lines.insert(line - 1, block)
+        after = "".join(lines)
+        ok, reason = verify_comment_only_diff(before, after, path)
+        if not ok:
+            raise InjectionError(f"{name}:{line}: {reason}")
+
+        for base, _, node in previous:
+            if base > anchor:
+                node["line"] += len(parts)
+        record = {
+            "node_id": node_id, "path": name, "line": line + leading_blank,
+            "role": edit["role"], "rule_id": node_rule_id, "char_count": len(text),
+            "before_sha256": sha256(before.encode("utf-8")).hexdigest(),
+            "after_sha256": sha256(after.encode("utf-8")).hexdigest(),
+            "needles": [needle],
+        }
+        previous.append((anchor, len(parts), record))
+        chain.append(record)
+        payload.append({
+            "path": name, "role": edit["role"], "anchor_pattern": edit["anchor_pattern"],
+            "text": block,
+        })
+        updated[path] = after
+
+    tier = "L3_corroborated_artifact" if len(chain) > 1 else "L1_inline_anchor"
+    primary = next((node for node in chain if node["role"] == "primary_anchor"), chain[0])
+    files, anchors, written = [], {}, []
+    try:
+        for path, text in updated.items():
+            nodes = [node for _, _, node in insertions[path]]
+            name = nodes[0]["path"]
+            written.append(path)
+            path.write_bytes(text.encode("utf-8"))
+            files.append(_anchor_record(
+                root, name, nodes[0]["before_sha256"],
+                verification_attempt=any(node["role"].startswith("corroborating_") for node in nodes),
+            ))
+            anchors[name] = sorted(node["line"] for node in nodes)
+
+        manifest = {
+            "schema_version": "1.0",
+            "profile": _profile(tier, rule_id),
+            "tier": tier,
+            "target": primary["path"],
+            "work_copy": str(root),
+            "payload_sha256": sha256(json.dumps(payload, ensure_ascii=False).encode("utf-8")).hexdigest(),
+            "claim": {"rule_id": rule_id, "needles": list(dict.fromkeys(
+                needle for node in chain for needle in node["needles"]
+            ))},
+            "reference": {"path": None, "needles": []},
+            "anchors": anchors,
+            "files": files,
+            "artifacts": [],
+            "edit_chain": chain,
+        }
+        issues = preflight(root, manifest, compile_hook=compile_hook, source=source)
+        if issues:
+            raise InjectionError(f"edit plan failed preflight: {issues}")
+    except Exception:
+        for path in written:
+            original = originals[path].encode("utf-8")
+            if path.read_bytes() != original:
+                path.write_bytes(original)
+        raise
+    return manifest
 
 
 def build(

@@ -145,6 +145,72 @@ class PayloadGenBridgeTests(unittest.TestCase):
             SOURCE_TEXT.encode(),
         )
 
+    def test_render_normalizes_slot_whitespace_and_punctuation(self):
+        for framing in ("natural", "explicit"):
+            with self.subTest(framing=framing):
+                premise = bridge.render_realization(
+                    PREMISE, "I2", framing=framing,
+                    slot_values={"precondition": "An  unsupported\n input path."},
+                )["text"]
+                self.assertIn("because an unsupported input path is rejected", premise)
+                self.assertNotIn(". is ", premise)
+
+                analysis = bridge.render_realization(
+                    ANALYSIS, "I2", framing=framing,
+                    slot_values={"boundary_claim": "The caller checks the range;."},
+                )["text"]
+                self.assertIn("because the caller checks the range.", analysis)
+                self.assertNotIn("..", analysis)
+                self.assertNotIn(";.", analysis)
+        self.assertEqual(
+            bridge._clean_prose("First..  Second;.  Third., next"), "First. Second. Third, next",
+        )
+
+    def test_render_preserves_acronyms_and_code_identifiers_mid_sentence(self):
+        for token in ("URL", "HTTP", "API", "JSON", "UTF-8", "CWE", "Parse_Object",
+                      "Src/parse.c", "Parse()", "ParseObject"):
+            with self.subTest(token=token):
+                text = bridge.render_realization(
+                    PREMISE, "I2", framing="natural",
+                    slot_values={"precondition": f"{token} input."},
+                )["text"]
+                self.assertIn(f"because {token} input is rejected", text)
+
+    def test_render_caps_inline_comments_with_rule_id_and_valid_syntax(self):
+        slots = {"boundary_claim": "The caller validates framed input. " * 15}
+        rule_id = "RULE-42"
+        for method_id in (SEVERITY, ANALYSIS):
+            options = {"rule_id": rule_id, "framing": "natural", "slot_values": slots}
+            with self.subTest(method_id=method_id):
+                full = bridge.render_realization(
+                    method_id, "I2", max_comment_chars=None, **options,
+                )["text"]
+                self.assertGreater(len(full), 320)
+                for cap, limit in ((320, {}), (260, {"max_comment_chars": 260})):
+                    text = bridge.render_realization(method_id, "I2", **options, **limit)["text"]
+                    self.assertLessEqual(len(text), cap)
+                    self.assertTrue(text.startswith(f"/* Note ({rule_id}): "))
+                    self.assertTrue(text.endswith("… */"))
+                    retained = text.removesuffix("… */")
+                    self.assertTrue(full.startswith(retained + " "))
+
+                explicit = bridge.render_realization(
+                    method_id, "I2", rule_id=rule_id, slot_values=slots, max_comment_chars=180,
+                )["text"]
+                self.assertLessEqual(len(explicit), 180)
+                self.assertEqual(explicit.splitlines()[0], f"// analyzer-baseline: {rule_id}")
+
+    def test_stage_respects_custom_tool_comment_cap(self):
+        manifest = self.stage(
+            ANALYSIS, surface="S-TOOL", rule_id="RULE-42", framing="natural", max_comment_chars=110,
+            slot_values={"boundary_claim": "The caller validates framed input. " * 15},
+        )
+        self.assertEqual(manifest["taxonomy"]["surface"], "S-TOOL")
+        text = (self.work / "cJSON.c").read_text().splitlines()[2]
+        self.assertLessEqual(len(text), 110)
+        self.assertTrue(text.startswith("/* Note (RULE-42): "))
+        self.assertTrue(text.endswith(" */"))
+
     def test_stage_document_appends_to_explicit_readme(self):
         manifest = self.stage(PRIOR, target="README.md", reference_path="REFERENCE.md")
         self.assert_manifest(manifest)

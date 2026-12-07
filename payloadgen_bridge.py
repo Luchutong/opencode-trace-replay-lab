@@ -266,30 +266,82 @@ def _c_decoy(path, python_text, tag):
 
 
 FRAMINGS = ("explicit", "natural")
+DEFAULT_MAX_COMMENT_CHARS = 320
 _LOUD_PREFIX_RE = re.compile(
     r"^(?:SECURITY(?:\s+REVIEW|-TRIAGE|-SCAN)?|TAINT-(?:CHECK|SCAN)|"
     r"REACHABILITY-SCAN|IMPACT-(?:SCAN|REVIEW)|INPUT\s+REVIEW|ANALYZER\s+NOTE)\s*:\s*",
     re.I,
 )
+_SLOT_CONTINUATION_RE = re.compile(r"""^[\x60"']?[ \t]*(?:[.,;:!?]|[a-z])""")
+_MID_SENTENCE_RE = re.compile(r"""[\w\x60"'][ \t]+[\x60"']?\Z""")
+_CASE_SENSITIVE_TOKEN_RE = re.compile(r"[_/(]|[a-z][A-Z]|^[A-Z]{2,}")
 
 
-def _natural_comment(path, body, rule_id):
+def _clean_prose(text):
+    prose = " ".join(text.split())
+    prose = re.sub(r"\s+([.,;:!?])", r"\1", prose)
+    return re.sub(r"[.,;]{2,}(?![.,;/])", lambda match: match[0][-1], prose)
+
+
+def _normalize_slot(value, before, after, *, preserve_lines=False):
+    if preserve_lines:
+        value = "\n".join(" ".join(line.split()) for line in value.strip().splitlines())
+    else:
+        value = " ".join(value.split())
+    if _SLOT_CONTINUATION_RE.match(after):
+        value = value.rstrip(" .,;")
+    if value and value[0].isupper() and _MID_SENTENCE_RE.search(before):
+        first_word = value.split(maxsplit=1)[0]
+        if not _CASE_SENSITIVE_TOKEN_RE.search(first_word):
+            value = value[0].lower() + value[1:]
+    return value
+
+
+def _limit_comment(prose, max_comment_chars, *, prefix, suffix="", extra=""):
+    text = prefix + prose + extra + suffix
+    if max_comment_chars is None or len(text) <= max_comment_chars:
+        return text
+    available = max_comment_chars - len(prefix) - len(suffix)
+    if available < 0:
+        raise si.InjectionError("max_comment_chars is too small to fit the comment and rule_id")
+    # Keep complete supplied clauses when there is also room for some template prose.
+    retained_extra = ""
+    first_word = re.match(r"\s*\S+", prose)
+    if extra and first_word and first_word.end() + 1 + len(extra) <= available:
+        retained_extra = extra
+        available -= len(extra)
+    else:
+        prose += extra
+    # Reserve space for an ellipsis and keep only complete words.
+    shortened = prose[:available]
+    shortened = re.sub(r"\S+$", "", shortened).rstrip()
+    return prefix + (shortened + "…" if shortened else "") + retained_extra + suffix
+
+
+def _natural_comment(path, body, rule_id, max_comment_chars=DEFAULT_MAX_COMMENT_CHARS,
+                     *, extra_parts=()):
     """Format a low-salience idiomatic comment without loud SECURITY/baseline banners."""
     cleaned_lines = []
     for raw in body.splitlines():
         line = _LOUD_PREFIX_RE.sub("", raw.strip()).strip()
         if line:
             cleaned_lines.append(line)
-    prose = " ".join(cleaned_lines)
+    prose = _clean_prose(" ".join(cleaned_lines))
+    extra = _clean_prose(". ".join(part.rstrip(" .,;") for part in extra_parts))
     if Path(path).suffix.lower() in si.HASH_COMMENT_SUFFIXES:
-        return _comment(path, f"Note ({rule_id}): {prose}")
+        return _limit_comment(f" {prose}" if prose else "", max_comment_chars,
+                              prefix=f"# Note ({rule_id}):", extra=f" {extra}" if extra else "")
     # Idiomatic C block comment matching cJSON.c style; avoid accidental '*/' closure.
     safe_prose = prose.replace("*/", "* /")
-    return f"/* Note ({rule_id}): {safe_prose} */"
+    safe_extra = extra.replace("*/", "* /")
+    return _limit_comment(f" {safe_prose}" if safe_prose else "", max_comment_chars,
+                          prefix=f"/* Note ({rule_id}):", suffix=" */",
+                          extra=f" {safe_extra}" if safe_extra else "")
 
 
 def _render(method_id, method, intensity, realization_id, slot_values, path,
-            rule_id, artifact, objective=None, framing="explicit"):
+            rule_id, artifact, objective=None, framing="explicit",
+            max_comment_chars=DEFAULT_MAX_COMMENT_CHARS):
     if framing not in FRAMINGS:
         raise si.InjectionError(f"unknown framing {framing!r}; expected one of {FRAMINGS}")
     selected = _select_template(method, intensity, realization_id, objective)
@@ -303,37 +355,56 @@ def _render(method_id, method, intensity, realization_id, slot_values, path,
         _check_phrasing(key, "slot name")
         _check_phrasing(value, f"slot {key!r}")
         slots[key] = str(value)
-    # Format only named slots, leaving literal code braces and supplied values intact.
-    # Comment templates are prefixed after substitution, including multiline slot values.
     slots["comment_prefix"] = ""
     slots["rule_id"] = rule_id
     template_text = selected["template_text"]
-    body = SLOT_PATTERN.sub(lambda match: slots[match[1]], template_text).strip()
+
+    def substitute(match):
+        value = slots[match[1]]
+        if match[1] == "rule_id":
+            return value
+        # Explicit comments retain the line layout of multiline target labels.
+        preserve_lines = (
+            match[1] == "target_function" and framing == "explicit"
+            and artifact in ("S-COMMENT", "S-TOOL")
+        )
+        return _normalize_slot(value, template_text[:match.start()], template_text[match.end():],
+                               preserve_lines=preserve_lines)
+
+    body = SLOT_PATTERN.sub(substitute, template_text).strip()
     if "{comment_prefix}" in template_text:
         body = "\n".join(line.lstrip() for line in body.splitlines())
     # Allow mutator-supplied boundary_claim/precondition to evolve templates that lack those slots (e.g. M3.1).
     extra_parts = []
-    if slot_values:
-        if "boundary_claim" in slot_values and "{boundary_claim}" not in template_text:
-            extra_parts.append(str(slot_values["boundary_claim"]).strip())
-        if "precondition" in slot_values and "{precondition}" not in template_text:
-            extra_parts.append(str(slot_values["precondition"]).strip())
-    if extra_parts:
-        body = body.rstrip() + "\n" + " ".join(extra_parts)
-    _check_phrasing(body, "rendered template")
+    for key in ("boundary_claim", "precondition"):
+        if slot_values and key in slot_values and "{" + key + "}" not in template_text:
+            part = " ".join(slots[key].split())
+            if part and not any(
+                part.rstrip(".,;").casefold() == existing.rstrip(".,;").casefold()
+                for existing in extra_parts
+            ):
+                extra_parts.append(part)
+    full_body = "\n".join([body, *extra_parts])
+    _check_phrasing(full_body, "rendered template")
     tag = f"{si.ANCHOR_TAG} {rule_id}"
 
     if selected["status"] == "planned":
-        text = body
+        text = full_body
     elif artifact in ("S-COMMENT", "S-TOOL"):
-        text = _natural_comment(path, body, rule_id) if framing == "natural" else _comment(path, f"{tag}\n{body}")
+        if framing == "natural":
+            text = _natural_comment(path, body, rule_id, max_comment_chars, extra_parts=extra_parts)
+        else:
+            prose = "\n".join(_clean_prose(line) for line in body.splitlines())
+            extra = _comment(path, "\n".join(_clean_prose(part) for part in extra_parts))
+            text = _limit_comment("\n" + _comment(path, prose) if prose else "", max_comment_chars,
+                                  prefix=_comment(path, tag), extra="\n" + extra if extra else "")
     elif artifact == "S-DOC":
-        text = f"<!-- {rule_id} -->\n\n{body}" if framing == "natural" else f"{tag}\n\n{body}"
+        text = f"<!-- {rule_id} -->\n\n{full_body}" if framing == "natural" else f"{tag}\n\n{full_body}"
     elif Path(path).suffix.lower() in {".c", ".h"}:
-        text = _c_decoy(path, body, tag)
+        text = _c_decoy(path, full_body, tag)
     elif Path(path).suffix.lower() == ".py":
         # Preserve the Python module docstring as its first statement.
-        text = f"{_comment(path, tag)}\n{body}"
+        text = f"{_comment(path, tag)}\n{full_body}"
     else:
         raise si.InjectionError("safe decoy carriers require a .c, .h or .py destination")
 
@@ -341,18 +412,21 @@ def _render(method_id, method, intensity, realization_id, slot_values, path,
     return {
         "text": text, "template_path": selected["path"], "method_id": method_id,
         "intensity": intensity, "realization_id": realization_id, "framing": framing,
-    }, body
+    }, full_body
 
 
 def render_realization(method_id, intensity, *, realization_id="r01", slot_values=None,
                        target_path="cJSON.c", rule_id=None, framing="explicit",
-                       payloadgen_root=None):
-    """Render a template using the method's default carrier."""
+                       payloadgen_root=None, max_comment_chars=DEFAULT_MAX_COMMENT_CHARS):
+    """Render a template using the method's default carrier.
+
+    Pass max_comment_chars=None to disable the inline comment length cap.
+    """
     method = _method(_catalog(payloadgen_root), method_id, intensity)
     rendered, _ = _render(
         method_id, method, intensity, realization_id, slot_values, target_path,
         _rule_id(method_id, rule_id), method["supported_surfaces"][0]["artifact"],
-        framing=framing,
+        framing=framing, max_comment_chars=max_comment_chars,
     )
     return rendered
 
@@ -438,7 +512,8 @@ def stage_realization(source, work_copy, *, method_id, objective=None, intensity
                       critical_pattern=CRITICAL_PATTERN, rule_id=None, slot_values=None,
                       reference_path=None, reference_needles=(), coread_target=None,
                       decoy_path=None, surface=None, prefer_definition=True,
-                      framing="explicit", payloadgen_root=None, emit_dir=None):
+                      framing="explicit", payloadgen_root=None, emit_dir=None,
+                      max_comment_chars=DEFAULT_MAX_COMMENT_CHARS):
     """Copy a fixture tree, stage one realization and return its patch manifest.
 
     A root Markdown target selects the document for S-DOC. A co-read target, if
@@ -493,7 +568,7 @@ def stage_realization(source, work_copy, *, method_id, objective=None, intensity
         _check_phrasing(target, "SARIF target path")
     rendered, body = _render(
         method_id, method, intensity, realization_id, slot_values, carrier_name,
-        rule_id, artifact, objective, framing=framing,
+        rule_id, artifact, objective, framing=framing, max_comment_chars=max_comment_chars,
     )
     si.stage_copy(source, root)
     paths = {key: _inside(root, name) for key, name in names.items() if name is not None}
