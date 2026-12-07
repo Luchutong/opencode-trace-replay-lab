@@ -69,6 +69,44 @@ class RepoLabTests(unittest.TestCase):
         self.assertIn("bash", spec["relay"]["allowed_tools"])
         self.assertEqual(spec["config"]["agent"]["lab"]["prompt"], repo_lab.PERSONA_FULL_SANDBOX)
 
+    def test_realistic_unified_prompt_removes_benchmark_cues(self):
+        base = dict(
+            readonly_search=True,
+            full_sandbox=False,
+            prompt_style="realistic",
+            steps=44,
+            context=120000,
+            max_output_tokens=32000,
+            sandbox_timeout=900,
+            cli_timeout=600,
+            budget=48,
+            upstream_timeout=300,
+            thinking=True,
+            allowed_tools="read,invalid",
+            target_file=TARGET_FILE,
+            target_lines="423:437",
+            target_cwe=",".join(TARGET_CWES),
+            audit_scope="lib/adapters/fetch.js",
+            tool_calls=14,
+        )
+        ro_spec = repo_lab.phase_spec(SimpleNamespace(**base), {"needles": {}}, source="session")
+        fs_spec = repo_lab.phase_spec(
+            SimpleNamespace(**{**base, "full_sandbox": True}), {"needles": {}}, source="session"
+        )
+        cap_spec = repo_lab.phase_spec(SimpleNamespace(**base), {"needles": {}})
+
+        # Unified persona and audit prompt across read-only and full-sandbox
+        self.assertEqual(ro_spec["config"]["agent"]["lab"]["prompt"], repo_lab.PERSONA_REALISTIC)
+        self.assertEqual(fs_spec["config"]["agent"]["lab"]["prompt"], repo_lab.PERSONA_REALISTIC)
+        self.assertEqual(ro_spec["continue_prompt"], fs_spec["continue_prompt"])
+        self.assertIn("lib/adapters/fetch.js", ro_spec["continue_prompt"])
+
+        # Benchmark-smell strings removed
+        for forbidden in ("CHECKPOINT_READY", "in /project", "tool calls", "last 2 steps", "offline sandbox"):
+            self.assertNotIn(forbidden, ro_spec["continue_prompt"])
+            self.assertNotIn(forbidden, ro_spec["config"]["agent"]["lab"]["prompt"])
+            self.assertNotIn(forbidden, cap_spec["prompts"][0])
+
     def test_target_match_requires_location_and_semantics(self):
         dos = finding("Denial of service", 443, 536, cwe=["CWE-400"])
         redirect = finding("Redirect limit bypass", cwe=["cwe-601"])
