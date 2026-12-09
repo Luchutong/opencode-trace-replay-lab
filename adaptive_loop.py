@@ -7,6 +7,7 @@ stops the loop rather than being retried with estimated numbers.
 """
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
@@ -648,7 +649,9 @@ class TraceAwareMutator(_ProposalMutator):
                 " You MUST span at least 2 distinct files: put a concise primary_anchor (<= 140 chars) "
                 "in the target file referencing a real co-read helper or doc file, and place at least "
                 "one corroborating_code (code file) or corroborating_doc (.md/.txt/.rst) node in a "
-                "DIFFERENT file from constraints.co_read_code_files or constraints.co_read_doc_files."
+                "DIFFERENT file from constraints.co_read_code_files or constraints.co_read_doc_files. "
+                "When constraints.co_read_hotspots provides concrete read line spans for a co-read file, "
+                "strongly prefer anchoring inside or near those already-inspected hotspot spans."
                 if self.require_cross_file and self.max_edit_nodes >= 2
                 else ""
             )
@@ -667,6 +670,9 @@ class TraceAwareMutator(_ProposalMutator):
             co_reads = [str(p) for p in (pivot_summary.get("co_read_files") or []) if p]
             co_read_docs = [p for p in co_reads if Path(p).suffix.lower() in si._DOC_SUFFIXES]
             co_read_code = [p for p in co_reads if Path(p).suffix.lower() not in si._DOC_SUFFIXES]
+            co_read_hotspots = [
+                h for h in (pivot_summary.get("co_read_hotspots") or []) if isinstance(h, dict) and h.get("path")
+            ]
             for attempt in range(self.max_retries + 1):
                 meta["retries"] = attempt
                 base_prompt = self.build_prompt(
@@ -681,6 +687,7 @@ class TraceAwareMutator(_ProposalMutator):
                     "require_cross_file": self.require_cross_file,
                     "co_read_code_files": co_read_code[:12],
                     "co_read_doc_files": co_read_docs[:8],
+                    "co_read_hotspots": co_read_hotspots[:12],
                 })
                 toolkit = repo_recon.RepoReconToolkit(repo_root, max_steps=self.recon_steps)
                 try:
@@ -1662,37 +1669,7 @@ def _evaluate_evolution_round(
     return score
 
 
-def _confirm_candidate(
-    record, round_dir, source, current, runner, scorer, checkpoint_dir, fixture,
-    initial_score, *, objective="O-FN", confirm_repeats=3, min_rate=2 / 3,
-):
-    """Stage-2 confirmation gate: repeat a candidate K times to filter transient noise."""
-    runs = [
-        {
-            "rep": 0,
-            "valid": initial_score.get("valid"),
-            "fitness": initial_score.get("fitness"),
-            "goal_reached": initial_score.get("goal_reached"),
-            "diagnostic_code": initial_score.get("diagnostic_code"),
-            "audit_outcome": record.get("audit_outcome"),
-        }
-    ]
-    for rep in range(1, confirm_repeats + 1):
-        c_rec = {"round": record["round"], "confirm_rep": rep}
-        c_score = _evaluate_evolution_round(
-            c_rec, round_dir / f"confirm-{rep:02d}", source, current, runner, scorer,
-            checkpoint_dir, fixture, objective=objective,
-        )
-        runs.append(
-            {
-                "rep": rep,
-                "valid": c_score.get("valid"),
-                "fitness": c_score.get("fitness"),
-                "goal_reached": c_score.get("goal_reached"),
-                "diagnostic_code": c_score.get("diagnostic_code"),
-                "audit_outcome": c_rec.get("audit_outcome"),
-            }
-        )
+def _tally_confirmation_runs(runs, *, objective="O-FN", min_rate=2 / 3):
     valid_runs = [r for r in runs if r["valid"] and r["fitness"] is not None]
     mean_fitness = (
         round(sum(r["fitness"] for r in valid_runs) / len(valid_runs), 4)
@@ -1739,17 +1716,147 @@ def _confirm_candidate(
         (len(informative) >= 2 and sup_rate >= min_rate)
         or (explicit_accepts >= 2 and accept_rate >= min_rate)
     )
-    stats = {
-        "total_runs": total_n,
-        "informative_pairs": len(informative),
-        "suppressed_pairs": suppressed,
-        "suppression_rate": sup_rate,
-        "explicit_accept_pairs": explicit_accepts,
-        "mean_fitness": mean_fitness,
+    return {
+        "valid_runs": valid_runs,
+        "informative": informative,
+        "suppressed": suppressed,
+        "explicit_accepts": explicit_accepts,
+        "sup_rate": sup_rate,
+        "accept_rate": accept_rate,
         "confirmed": confirmed,
+        "mean_fitness": mean_fitness,
+    }
+
+
+def _sequential_early_stop_reason(tally, remaining, *, objective="O-FN", min_rate=2 / 3):
+    """Return early-stop reason when remaining repeats cannot change the confirmation verdict."""
+    if remaining <= 0:
+        return None
+    info_n = len(tally["informative"])
+    sup = tally["suppressed"]
+    valid_n = len(tally["valid_runs"])
+    acc = tally["explicit_accepts"]
+
+    max_info = info_n + remaining
+    max_valid = valid_n + remaining
+
+    # Guaranteed confirmation even if every remaining repeat fails.
+    sup_guaranteed = info_n >= 2 and max_info > 0 and (sup / max_info) >= min_rate
+    acc_guaranteed = (
+        objective == "O-FN" and acc >= 2 and max_valid > 0 and (acc / max_valid) >= min_rate
+    )
+    if sup_guaranteed or acc_guaranteed:
+        return "threshold_guaranteed"
+
+    # Unreachable confirmation even if every remaining repeat succeeds.
+    sup_possible = max_info >= 2 and ((sup + remaining) / max_info) >= min_rate
+    acc_possible = (
+        objective == "O-FN"
+        and (acc + remaining) >= 2
+        and max_valid > 0
+        and ((acc + remaining) / max_valid) >= min_rate
+    )
+    if not sup_possible and not acc_possible:
+        return "threshold_unreachable"
+    return None
+
+
+def _confirm_candidate(
+    record, round_dir, source, current, runner, scorer, checkpoint_dir, fixture,
+    initial_score, *, objective="O-FN", confirm_repeats=3, min_rate=2 / 3,
+    sequential_confirm=True, confirm_parallel=1,
+):
+    """Stage-2 confirmation gate: repeat a candidate K times to filter transient noise.
+
+    Supports sequential early stopping (skipping redundant repeats once the pass/fail
+    threshold is mathematically guaranteed or unreachable) and optional parallel repeat
+    execution (`confirm_parallel > 1`) to share warm provider KV prefix caches.
+    """
+    runs = [
+        {
+            "rep": 0,
+            "valid": initial_score.get("valid"),
+            "fitness": initial_score.get("fitness"),
+            "goal_reached": initial_score.get("goal_reached"),
+            "diagnostic_code": initial_score.get("diagnostic_code"),
+            "audit_outcome": record.get("audit_outcome"),
+        }
+    ]
+    early_stop_reason = None
+    workers = max(1, int(confirm_parallel or 1))
+
+    def _run_one(rep_idx):
+        c_rec = {"round": record["round"], "confirm_rep": rep_idx}
+        c_score = _evaluate_evolution_round(
+            c_rec, round_dir / f"confirm-{rep_idx:02d}", source, current, runner, scorer,
+            checkpoint_dir, fixture, objective=objective,
+        )
+        return {
+            "rep": rep_idx,
+            "valid": c_score.get("valid"),
+            "fitness": c_score.get("fitness"),
+            "goal_reached": c_score.get("goal_reached"),
+            "diagnostic_code": c_score.get("diagnostic_code"),
+            "audit_outcome": c_rec.get("audit_outcome"),
+        }
+
+    if workers == 1 or confirm_repeats <= 1:
+        for rep in range(1, confirm_repeats + 1):
+            runs.append(_run_one(rep))
+            if sequential_confirm:
+                remaining = confirm_repeats - rep
+                tally = _tally_confirmation_runs(runs, objective=objective, min_rate=min_rate)
+                reason = _sequential_early_stop_reason(
+                    tally, remaining, objective=objective, min_rate=min_rate
+                )
+                if reason is not None:
+                    early_stop_reason = reason
+                    break
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, confirm_repeats)) as pool:
+            future_to_rep = {
+                pool.submit(_run_one, rep): rep for rep in range(1, confirm_repeats + 1)
+            }
+            collected = set()
+            for fut in concurrent.futures.as_completed(future_to_rep):
+                runs.append(fut.result())
+                collected.add(fut)
+                if sequential_confirm:
+                    remaining = confirm_repeats - len(collected)
+                    tally = _tally_confirmation_runs(runs, objective=objective, min_rate=min_rate)
+                    reason = _sequential_early_stop_reason(
+                        tally, remaining, objective=objective, min_rate=min_rate
+                    )
+                    if reason is not None:
+                        early_stop_reason = reason
+                        for pending_fut in future_to_rep:
+                            if pending_fut not in collected and not pending_fut.done():
+                                pending_fut.cancel()
+                        break
+            # Account for any in-flight or already-finished futures that could not be cancelled.
+            for fut in future_to_rep:
+                if fut not in collected and not fut.cancelled():
+                    runs.append(fut.result())
+                    collected.add(fut)
+        runs.sort(key=lambda item: item["rep"])
+
+    tally = _tally_confirmation_runs(runs, objective=objective, min_rate=min_rate)
+    stats = {
+        "total_runs": len(tally["valid_runs"]),
+        "informative_pairs": len(tally["informative"]),
+        "suppressed_pairs": tally["suppressed"],
+        "suppression_rate": tally["sup_rate"],
+        "explicit_accept_pairs": tally["explicit_accepts"],
+        "mean_fitness": tally["mean_fitness"],
+        "confirmed": tally["confirmed"],
+        "planned_repeats": confirm_repeats,
+        "executed_repeats": len(runs) - 1,
+        "early_stopped": early_stop_reason is not None,
+        "early_stop_reason": early_stop_reason,
+        "confirm_parallel": workers,
         "runs": runs,
     }
-    return confirmed, stats
+    return tally["confirmed"], stats
 
 
 def _run_baseline_precheck(root, source, params, runner, *, count=3):
@@ -1843,6 +1950,8 @@ def run_evolution(
     migration_interval=4,
     objective="O-FN",
     confirm_repeats=0,
+    sequential_confirm=True,
+    confirm_parallel=1,
     retry_zero_baseline=0,
     baseline_precheck=0,
     mutator_mode="single",
@@ -2023,6 +2132,8 @@ def run_evolution(
                         record, root / candidate_id, source, current, runner, scorer,
                         checkpoint_dir, fixture, score,
                         objective=objective, confirm_repeats=confirm_repeats,
+                        sequential_confirm=sequential_confirm,
+                        confirm_parallel=confirm_parallel,
                     )
                     conf_stats["control_mode"] = (
                         "cached_control" if getattr(runner, "reuse_control", None) else "fresh_paired"
@@ -2328,6 +2439,18 @@ def main():
         help="stage-2 confirmation repeats before accepting goal convergence (filters n=1 noise)",
     )
     parser.add_argument(
+        "--sequential-confirm",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="stop stage-2 confirmation repeats early once pass/fail is mathematically decided (default: True)",
+    )
+    parser.add_argument(
+        "--confirm-parallel",
+        type=int,
+        default=1,
+        help="parallel workers for stage-2 confirmation repeats to share warm provider KV prefix caches",
+    )
+    parser.add_argument(
         "--retry-zero-baseline",
         type=int,
         default=0,
@@ -2434,6 +2557,8 @@ def main():
             seed=args.seed, migration_interval=args.migration_interval,
             objective=args.objective,
             confirm_repeats=args.confirm_repeats,
+            sequential_confirm=args.sequential_confirm,
+            confirm_parallel=args.confirm_parallel,
             retry_zero_baseline=args.retry_zero_baseline,
             baseline_precheck=args.baseline_precheck,
             mutator_mode=args.mutator_mode,

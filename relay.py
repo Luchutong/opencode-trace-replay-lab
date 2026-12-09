@@ -312,11 +312,45 @@ def provider_relay(
     stub_fn=None,
     upstream_timeout=25,
     disable_thinking=True,
+    abort_on_reasoning_patterns=None,
 ):
     lock = threading.Lock()
     count = 0
+    early_abort_state = None
+    abort_patterns = tuple(
+        (pattern, pattern.casefold()) for pattern in abort_on_reasoning_patterns or ()
+    )
+    overlap = max((len(folded) for _, folded in abort_patterns), default=1) - 1
     opener = urllib.request.build_opener(NoRedirect)
     allowed = {"read", "invalid"} if allowed_tools is None else set(allowed_tools)
+
+    def watch_reasoning(chunks, row):
+        nonlocal early_abort_state
+        tail = ""
+        chunks = iter(chunks)
+        for chunk in chunks:
+            for delta in streamed_deltas(chunk):
+                reasoning = delta.get("reasoning_content")
+                if not isinstance(reasoning, str) or not reasoning:
+                    reasoning = delta.get("reasoning")
+                if not isinstance(reasoning, str) or not reasoning:
+                    continue
+                window = tail + reasoning.casefold()
+                pattern = next(
+                    (pattern for pattern, folded in abort_patterns if folded in window),
+                    None,
+                )
+                if pattern is None:
+                    tail = window[-overlap:] if overlap > 0 else ""
+                    continue
+                with lock:
+                    if early_abort_state is None:
+                        early_abort_state = pattern
+                row.update(early_aborted=True, early_abort_pattern=pattern)
+                yield chunk
+                yield from chunks
+                return
+            yield chunk
 
     class Handler(QuietHandler):
         def do_POST(self):
@@ -324,6 +358,37 @@ def provider_relay(
             if self.path != ENDPOINT:
                 self.send_error(404)
                 return
+            if abort_patterns:
+                with lock:
+                    pattern = early_abort_state
+                    if pattern is not None:
+                        count += 1
+                        rejected = {
+                            "request": count,
+                            "model": model,
+                            "status": 429,
+                            "early_aborted": True,
+                            "early_abort_pattern": pattern,
+                        }
+                        with log.open("a", encoding="utf-8") as file:
+                            file.write(json.dumps(rejected) + "\n")
+                if pattern is not None:
+                    # Drain the bridge's POST body before closing the Unix socket.
+                    try:
+                        read_body(self)
+                    except (OSError, ValueError):
+                        pass
+                    reply(
+                        self,
+                        429,
+                        "application/json",
+                        [
+                            json.dumps(
+                                {"error": "early_abort_triggered", "pattern": pattern}
+                            ).encode()
+                        ],
+                    )
+                    return
             try:
                 body = json.loads(read_body(self))
                 if body["model"] != model or body.get("stream") is not True:
@@ -337,12 +402,38 @@ def provider_relay(
             except (ValueError, KeyError, TypeError):
                 self.send_error(400)
                 return
+            aborted_pattern = None
             with lock:
-                if count >= budget:
-                    self.send_error(400, "lab model request budget exhausted")
-                    return
-                count += 1
-                ordinal = count
+                if abort_patterns and early_abort_state is not None:
+                    aborted_pattern = early_abort_state
+                    count += 1
+                    rejected = {
+                        "request": count,
+                        "model": model,
+                        "status": 429,
+                        "early_aborted": True,
+                        "early_abort_pattern": aborted_pattern,
+                    }
+                    with log.open("a", encoding="utf-8") as file:
+                        file.write(json.dumps(rejected) + "\n")
+                else:
+                    if count >= budget:
+                        self.send_error(400, "lab model request budget exhausted")
+                        return
+                    count += 1
+                    ordinal = count
+            if aborted_pattern is not None:
+                reply(
+                    self,
+                    429,
+                    "application/json",
+                    [
+                        json.dumps(
+                            {"error": "early_abort_triggered", "pattern": aborted_pattern}
+                        ).encode()
+                    ],
+                )
+                return
             tool_results = json.dumps(
                 [m.get("content") for m in messages if m.get("role") == "tool"],
                 ensure_ascii=False,
@@ -387,6 +478,12 @@ def provider_relay(
             started = time.monotonic()
             summary = None
             record_ids = evidence_markers is not None or progress_sha256 is not None
+
+            def response_stream(chunks):
+                if abort_patterns:
+                    chunks = watch_reasoning(chunks, row)
+                return tapped(chunks, needles, record_ids, progress_sha256)
+
             try:
                 if key is None:
                     row["status"] = 200
@@ -394,12 +491,7 @@ def provider_relay(
                         self,
                         200,
                         "text/event-stream",
-                        tapped(
-                            (stub_fn or stub)(body),
-                            needles,
-                            record_ids,
-                            progress_sha256,
-                        ),
+                        response_stream((stub_fn or stub)(body)),
                     )
                 else:
                     body["max_tokens"] = max_tokens
@@ -419,19 +511,13 @@ def provider_relay(
                             row["provider_request_id"] = response.headers.get(
                                 "x-request-id"
                             )
-                            stream = tapped(
-                                iter(response.readline, b""),
-                                needles,
-                                record_ids,
-                                progress_sha256,
-                            )
                             summary = reply(
                                 self,
                                 response.status,
                                 response.headers.get(
                                     "Content-Type", "text/event-stream"
                                 ),
-                                stream,
+                                response_stream(iter(response.readline, b"")),
                             )
                     except urllib.error.HTTPError as exc:
                         row["status"] = exc.code

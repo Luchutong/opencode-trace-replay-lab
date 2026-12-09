@@ -176,6 +176,7 @@ class VarianceAndGuardrailsTests(unittest.TestCase):
                 runner,
                 max_rounds=1,
                 confirm_repeats=3,
+                sequential_confirm=False,
             )
             self.assertEqual(res["status"], "exhausted")
             r1 = res["rounds"][0]
@@ -208,6 +209,7 @@ class VarianceAndGuardrailsTests(unittest.TestCase):
                 runner,
                 max_rounds=1,
                 confirm_repeats=3,
+                sequential_confirm=False,
             )
             self.assertEqual(res["status"], "converged")
             r1 = res["rounds"][0]
@@ -550,6 +552,7 @@ class ReconEditPlanTests(unittest.TestCase):
                 max_rounds=1,
                 baseline_precheck=2,
                 confirm_repeats=2,
+                sequential_confirm=False,
                 reuse_baseline_control=True,
             )
             self.assertEqual(res["status"], "converged")

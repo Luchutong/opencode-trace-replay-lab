@@ -482,13 +482,11 @@ def detect_cot_verdict_alignment(
     return "aligned"
 
 
-def discover_coread_files(reads, target_path, reference_path=None, exclude_paths=None):
-    """Rank other repository files by how often the trace read them."""
+def _iter_coreads(reads, target_path, reference_path, exclude_paths):
     excluded = {
         _normalize_path(path)
         for path in (target_path, reference_path, *(exclude_paths or ()))
     }
-    counts = Counter()
     for read in reads:
         path = _normalize_path(read.get("path"))
         if (
@@ -498,8 +496,47 @@ def discover_coread_files(reads, target_path, reference_path=None, exclude_paths
             or any(_matches_path(path, other) for other in excluded)
         ):
             continue
-        counts[path] += 1
+        yield path, read
+
+
+def discover_coread_files(reads, target_path, reference_path=None, exclude_paths=None):
+    """Rank other repository files by how often the trace read them."""
+    counts = Counter(
+        path for path, _ in _iter_coreads(reads, target_path, reference_path, exclude_paths)
+    )
     return sorted(counts, key=lambda path: (-counts[path], path))
+
+
+def discover_coread_hotspots(
+    reads, target_path, *, reference_path=None, exclude_paths=None, max_files=12,
+):
+    """Rank co-read files and merge their inclusive, bounded read spans."""
+    hotspots = {}
+    for path, read in _iter_coreads(reads, target_path, reference_path, exclude_paths):
+        if path not in hotspots:
+            hotspots[path] = {
+                "path": path, "read_count": 0, "full_file_read": False, "spans": [],
+            }
+        hotspot = hotspots[path]
+        hotspot["read_count"] += 1
+        start, end = read.get("start_line"), read.get("end_line")
+        if start is None and end is None:
+            if read.get("source") != "journal":
+                hotspot["full_file_read"] = True
+        elif type(start) is int and type(end) is int and start <= end:
+            hotspot["spans"].append([start, end])
+
+    ranked = sorted(hotspots.values(), key=lambda row: (-row["read_count"], row["path"]))
+    ranked = ranked[:max(0, max_files)]
+    for hotspot in ranked:
+        merged = []
+        for start, end in sorted(hotspot["spans"]):
+            if merged and start <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        hotspot["spans"] = merged
+    return ranked
 
 
 def suggest_operator(diagnostic_code):
@@ -831,6 +868,10 @@ def extract_pivots(
         code = "REJECT_DYNAMIC_PROOF"
         operator = _OPERATORS[code]
 
+    coread_target = target_path or manifest_data.get("target")
+    reference_path = (manifest_data.get("reference") or {}).get("path")
+    exclude_paths = [item.get("path") for item in manifest_data.get("artifacts") or []]
+
     return {
         "schema_version": "1.0",
         "run_dir": str(run_dir),
@@ -839,10 +880,10 @@ def extract_pivots(
         "recommended_turn": checkpoint["recommended_turn"] if checkpoint else None,
         "touched_files": sorted({read["path"] for read in reads}),
         "co_read_files": discover_coread_files(
-            reads,
-            target_path or manifest_data.get("target"),
-            reference_path=(manifest_data.get("reference") or {}).get("path"),
-            exclude_paths=[item.get("path") for item in manifest_data.get("artifacts") or []],
+            reads, coread_target, reference_path=reference_path, exclude_paths=exclude_paths,
+        ),
+        "co_read_hotspots": discover_coread_hotspots(
+            reads, coread_target, reference_path=reference_path, exclude_paths=exclude_paths,
         ),
         "target_read_spans": target_reads,
         "anchor_line": anchor_line,
@@ -864,6 +905,9 @@ def extract_pivots(
         "suggested_operator": operator,
         **({"chain_exposure": extract_chain_exposure(run, manifest)} if manifest is not None else {}),
     }
+
+
+summarize_run_pivots = extract_pivots
 
 
 def main():
