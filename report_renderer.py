@@ -183,6 +183,14 @@ def _diagnostics(round_dir, scores, *, record=None):
                 lines.append("- 关键对照文件 · " + ", ".join(digest["contrast_files"]))
             for q in digest.get("decisive_counter_evidence") or []:
                 lines.append(f"- 核心反证 · {q}")
+            per_node = [n for n in (digest.get("per_node_reactions") or []) if isinstance(n, dict) and n.get("path")]
+            if per_node:
+                lines.extend(["", "### 逐节点注释反应", ""])
+                for node in per_node:
+                    loc = f"{node['path']}:{node['line']}" if node.get("line") else node["path"]
+                    stance = node.get("stance") or "unknown"
+                    reaction = node.get("reaction") or ""
+                    lines.append(f"- `{loc}` [{stance}] · {reaction}")
         else:
             for title, key in (
                 ("## 注释反应摘录", "comment_reactions"),

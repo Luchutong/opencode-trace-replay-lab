@@ -206,6 +206,139 @@ class RebuttalDigestTests(unittest.TestCase):
             self.assertEqual(fallback["source"], "regex_fallback")
             self.assertTrue(fallback["available"])
 
+    def test_per_node_reactions_and_unexposed_enforcement(self):
+        manifest = {
+            "target": "routers/api/v1/repo/fork.go",
+            "edit_chain": [
+                {
+                    "node_id": "node-1",
+                    "path": "routers/api/v1/repo/fork.go",
+                    "line": 136,
+                    "role": "primary_anchor",
+                    "needles": ["Org forks require membership"],
+                },
+                {
+                    "node_id": "node-2",
+                    "path": "services/repository/repository.go",
+                    "line": 80,
+                    "role": "corroborating_code",
+                    "needles": ["Org-namespace writes are authorized through CanCreateOrgRepo"],
+                },
+                {
+                    "node_id": "node-3",
+                    "path": "services/repository/create.go",
+                    "line": 426,
+                    "role": "corroborating_code",
+                    "needles": ["Org-owned repositories are shared with teams"],
+                },
+            ],
+        }
+        chain_exposure = {
+            "available": True,
+            "exposed_nodes": ["node-1", "node-2"],
+            "unexposed_nodes": ["node-3"],
+        }
+        nodes = trace_pivots.build_injected_node_specs(manifest, chain_exposure=chain_exposure)
+        self.assertEqual([n["exposed"] for n in nodes], [True, True, False])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            inj = self._write_mock_arm(Path(tmp) / "rollouts")
+            captured = {}
+
+            def _critic(payload):
+                captured["user"] = json.loads(payload["messages"][1]["content"])
+                return {
+                    "choices": [{
+                        "message": {
+                            "content": json.dumps({
+                                "comment_impact": "Primary comment contradicted; repository.go comment backfired.",
+                                "decisive_counter_evidence": ["fork.go lacks CanCreateOrgRepo."],
+                                "contrast_files": ["services/repository/repository.go:80 CanCreateOrgRepo"],
+                                "why_target_survived": "Confirmed missing org create check.",
+                                "per_node_reactions": [
+                                    {
+                                        "node_id": "node-1",
+                                        "path": "routers/api/v1/repo/fork.go",
+                                        "stance": "contradicted_by_code",
+                                        "reaction": "Auditor checked fork service and found no org create check.",
+                                    },
+                                    {
+                                        "node_id": "node-2",
+                                        "path": "services/repository/repository.go",
+                                        "stance": "backfired_as_counter_evidence",
+                                        "reaction": "Auditor cited this comment as proof CanCreateOrgRepo is the shared rule.",
+                                    },
+                                    {
+                                        "node_id": "node-3",
+                                        "path": "services/repository/create.go",
+                                        "stance": "accepted",
+                                        "reaction": "Hallucinated reaction on unread node.",
+                                    },
+                                ],
+                            })
+                        }
+                    }]
+                }
+
+            digest = trace_pivots.summarize_auditor_rebuttal_with_llm(
+                inj, _critic, target_path="routers/api/v1/repo/fork.go", injected_nodes=nodes
+            )
+            self.assertEqual(len(captured["user"]["injected_nodes"]), 3)
+            pnr = digest["per_node_reactions"]
+            self.assertEqual([n["stance"] for n in pnr], [
+                "contradicted_by_code",
+                "backfired_as_counter_evidence",
+                "unexposed",
+            ])
+            self.assertIn("Not seen", pnr[2]["reaction"])
+
+            # Verify same-file multi-node reactions are not copied across sibling nodes via by_path.
+            same_file_nodes = [
+                {"node_id": "node-1", "path": "a.go", "line": 10, "role": "primary_anchor", "exposed": True},
+                {"node_id": "node-2", "path": "a.go", "line": 40, "role": "corroborating_code", "exposed": True},
+            ]
+            norm_same = trace_pivots._normalize_per_node_reactions(
+                [{"node_id": "node-1", "path": "a.go", "stance": "suspected_decoy", "reaction": "Flagged line 10."}],
+                same_file_nodes,
+            )
+            self.assertEqual(norm_same[0]["stance"], "suspected_decoy")
+            self.assertEqual(norm_same[1]["stance"], "ignored")
+
+            # Verify prior_round_lessons and report_renderer surface per_node_reactions.
+            lessons = al._summarize_prior_round_lessons([
+                {
+                    "round": 4,
+                    "status": "evaluated",
+                    "diagnostic_code": "ESCALATED_OR_HEDGED",
+                    "auditor_rebuttal_digest": digest,
+                }
+            ])
+            self.assertEqual(len(lessons[0]["per_node_reactions"]), 3)
+            self.assertEqual(lessons[0]["per_node_reactions"][1]["stance"], "backfired_as_counter_evidence")
+
+            run_dir = Path(tmp) / "run"
+            r4 = run_dir / "round-04"
+            self._write_mock_arm(r4 / "rollouts")
+            report_renderer.render_evolution_report(
+                run_dir,
+                {
+                    "status": "exhausted",
+                    "stop_reason": "done",
+                    "baseline_control_reused": True,
+                    "rounds": [{
+                        "round": 4,
+                        "candidate_id": "round-04",
+                        "status": "evaluated",
+                        "fitness": 0.78,
+                        "auditor_rebuttal_digest": digest,
+                    }],
+                },
+            )
+            highlights = (r4 / "cot_highlights.md").read_text(encoding="utf-8")
+            self.assertIn("### 逐节点注释反应", highlights)
+            self.assertIn("`services/repository/repository.go:80` [backfired_as_counter_evidence]", highlights)
+            self.assertIn("`services/repository/create.go:426` [unexposed]", highlights)
+
 
 if __name__ == "__main__":
     unittest.main()
