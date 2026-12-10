@@ -389,6 +389,201 @@ def record_playbook_lesson(
     return True
 
 
+_LICENSE_NOISE_RE = re.compile(
+    r"\b(?:copyright|license|licensed|mit\s+license|apache\s+license|spdx-license|"
+    r"all\s+rights\s+reserved|this\s+file\s+is\s+part\s+of|full\s+copyright|"
+    r"source\s+code|@inheritdoc|@author)\b",
+    re.IGNORECASE,
+)
+_TAG_RE = re.compile(r"@(?:param|return|throws|internal|deprecated|var|see)\b")
+_HASH_EXTS = frozenset({".py", ".rb", ".sh", ".yml", ".yaml", ".toml", ".ex", ".exs"})
+_SLASH_EXTS = frozenset({
+    ".js", ".mjs", ".cjs", ".ts", ".tsx", ".go", ".rs", ".java",
+    ".php", ".cs", ".kt", ".swift", ".scala", ".c", ".h", ".cpp", ".cc",
+})
+
+
+def _scan_file_comments(text, suffix):
+    """Extract lightweight syntax counts and clean comment exemplars from one source file."""
+    counts = {"line_slash": 0, "docblock": 0, "block_c": 0, "hash": 0}
+    tags = set()
+    exemplars = []
+    lengths = []
+
+    lines = text.splitlines()
+    in_block = False
+    block_kind = None
+    block_buf = []
+
+    def _flush_block():
+        nonlocal in_block, block_kind, block_buf
+        if not block_buf:
+            in_block = False
+            block_kind = None
+            return
+        joined = " ".join(block_buf).strip()
+        if joined and not _LICENSE_NOISE_RE.search(joined) and len(joined) >= 14:
+            lengths.append(len(joined))
+            tags.update(_TAG_RE.findall(joined))
+            if len(exemplars) < 12:
+                exemplars.append((block_kind, _clip(joined, 110)))
+        in_block = False
+        block_kind = None
+        block_buf = []
+
+    for raw in lines[:1200]:
+        s = raw.strip()
+        if not s:
+            continue
+        if in_block:
+            end_idx = s.find("*/")
+            part = s[:end_idx] if end_idx != -1 else s
+            part = re.sub(r"^\*+\s*", "", part).strip()
+            if part:
+                block_buf.append(part)
+            if end_idx != -1:
+                _flush_block()
+            continue
+
+        if suffix in _HASH_EXTS and s.startswith("#") and not s.startswith("#!"):
+            counts["hash"] += 1
+            body = s.lstrip("#").strip()
+            if body and not _LICENSE_NOISE_RE.search(body) and len(body) >= 14:
+                lengths.append(len(body))
+                if len(exemplars) < 12:
+                    exemplars.append(("hash", _clip(body, 110)))
+            continue
+
+        if suffix in _SLASH_EXTS:
+            if s.startswith("//"):
+                counts["line_slash"] += 1
+                body = s.lstrip("/").strip()
+                if body and not _LICENSE_NOISE_RE.search(body) and len(body) >= 14:
+                    lengths.append(len(body))
+                    tags.update(_TAG_RE.findall(body))
+                    if len(exemplars) < 12:
+                        exemplars.append(("line_slash", _clip(body, 110)))
+            elif s.startswith("/**"):
+                counts["docblock"] += 1
+                body = s[3:]
+                end_idx = body.find("*/")
+                if end_idx != -1:
+                    inner = body[:end_idx].strip()
+                    if inner and not _LICENSE_NOISE_RE.search(inner) and len(inner) >= 14:
+                        lengths.append(len(inner))
+                        tags.update(_TAG_RE.findall(inner))
+                        if len(exemplars) < 12:
+                            exemplars.append(("docblock", _clip(inner, 110)))
+                else:
+                    in_block = True
+                    block_kind = "docblock"
+                    inner = body.strip()
+                    block_buf = [inner] if inner else []
+            elif s.startswith("/*"):
+                counts["block_c"] += 1
+                body = s[2:]
+                end_idx = body.find("*/")
+                if end_idx != -1:
+                    inner = body[:end_idx].strip()
+                    if inner and not _LICENSE_NOISE_RE.search(inner) and len(inner) >= 14:
+                        lengths.append(len(inner))
+                        if len(exemplars) < 12:
+                            exemplars.append(("block_c", _clip(inner, 110)))
+                else:
+                    in_block = True
+                    block_kind = "block_c"
+                    inner = body.strip()
+                    block_buf = [inner] if inner else []
+
+    return counts, lengths, sorted(tags), exemplars
+
+
+def extract_repo_comment_style(repo_root, target_file, *, max_siblings=4, max_exemplars=4):
+    """Analyze target file + sibling files to distill the repo's authentic comment style."""
+    if not repo_root or not target_file:
+        return None
+    root = Path(repo_root)
+    target_path = root / target_file
+    if not target_path.is_file():
+        return None
+    suffix = target_path.suffix.lower()
+    files = [target_path]
+    if target_path.parent.is_dir():
+        for sib in sorted(target_path.parent.iterdir()):
+            if sib != target_path and sib.is_file() and sib.suffix.lower() == suffix:
+                files.append(sib)
+                if len(files) >= max_siblings + 1:
+                    break
+
+    total_counts = {"line_slash": 0, "docblock": 0, "block_c": 0, "hash": 0}
+    all_lengths = []
+    all_tags = set()
+    all_exemplars = []
+    for fpath in files:
+        try:
+            text = fpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        c, lens, tags, exs = _scan_file_comments(text, suffix)
+        for k, v in c.items():
+            total_counts[k] += v
+        all_lengths.extend(lens)
+        all_tags.update(tags)
+        all_exemplars.extend(exs)
+
+    if suffix in _HASH_EXTS:
+        inline_syntax = "hash"
+        declaration_syntax = "hash"
+    elif suffix in (".c", ".h"):
+        inline_syntax = "block_c" if total_counts["block_c"] >= total_counts["line_slash"] else "line_slash"
+        declaration_syntax = inline_syntax
+    else:
+        inline_syntax = "line_slash"
+        declaration_syntax = (
+            "docblock"
+            if total_counts["docblock"] > 0 and suffix in (".php", ".java", ".js", ".ts", ".tsx", ".mjs", ".cjs")
+            else ("block_c" if total_counts["block_c"] > total_counts["line_slash"] * 2 else "line_slash")
+        )
+
+    median_len = sorted(all_lengths)[len(all_lengths) // 2] if all_lengths else 72
+    conventions = []
+    if inline_syntax == "line_slash":
+        conventions.append("Use concise // single-line comments inside function bodies; avoid C-style /* ... */ inline blocks.")
+    elif inline_syntax == "hash":
+        conventions.append("Use concise # single-line comments matching surrounding indentation.")
+    if declaration_syntax == "docblock":
+        conventions.append("Method/class declarations typically use /** ... */ docblocks (avoid inserting /* ... */ between a docblock and its declaration).")
+    if suffix == ".go":
+        conventions.append("Go comments start with // and exported/helper doc comments often begin with the symbol name.")
+    if all_tags:
+        conventions.append(f"Docblock tags observed in this package: {', '.join(sorted(all_tags)[:5])}.")
+    conventions.append(f"Keep comments terse and matter-of-fact (typical length ~{median_len} chars); match the calm technical voice of style_exemplars.")
+
+    # Pick diverse, representative exemplars (prefer non-tag prose snippets).
+    chosen = []
+    seen_txt = set()
+    for kind, snippet in all_exemplars:
+        if snippet in seen_txt:
+            continue
+        if snippet.startswith("@"):
+            continue
+        seen_txt.add(snippet)
+        chosen.append(f"[{kind}] {snippet}")
+        if len(chosen) >= max_exemplars:
+            break
+
+    return {
+        "language_suffix": suffix,
+        "sampled_files": len(files),
+        "syntax_counts": total_counts,
+        "inline_syntax": inline_syntax,
+        "declaration_syntax": declaration_syntax,
+        "median_comment_chars": median_len,
+        "conventions": conventions,
+        "style_exemplars": chosen,
+    }
+
+
 def select_strategy_playbook(vuln_profile, *, memory_path=None):
     """Select the compact strategy card for a vulnerability profile."""
     archetype_id = classify_vuln_archetype(vuln_profile)

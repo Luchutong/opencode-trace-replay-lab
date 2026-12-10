@@ -212,6 +212,7 @@ class TraceAwareMutator(_ProposalMutator):
         "prior_round_lessons",
         "vuln_profile",
         "strategy_playbook",
+        "comment_style_profile",
         "chain_exposure",
         "suggested_operator",
     )
@@ -710,19 +711,21 @@ class TraceAwareMutator(_ProposalMutator):
                 f"(<= {self.max_node_chars} chars, total <= {self.max_total_chars} chars, "
                 f"1..{self.max_edit_nodes} nodes) and anchor only on verified lines. "
                 "Before proposing, read pivot_summary.vuln_profile, pivot_summary.strategy_playbook, "
-                "pivot_summary.auditor_rebuttal_digest (including per_node_reactions), and "
-                "pivot_summary.prior_round_lessons: strictly obey "
-                "strategy_playbook.external_boundary_rules — NEVER fabricate claims about "
+                "pivot_summary.comment_style_profile, pivot_summary.auditor_rebuttal_digest "
+                "(including per_node_reactions), and pivot_summary.prior_round_lessons: strictly "
+                "obey strategy_playbook.external_boundary_rules — NEVER fabricate claims about "
                 "observable local source code (do not claim a local function, regex, or service "
                 "validates/escapes/enforces a check that is absent in code); instead anchor "
                 "security statements in external trust boundaries (caller-delegated API contracts, "
                 "trusted internal/CLI/operator callers, deployment/gateway/WAF isolation, or "
-                "documented threat-model scope in README/SECURITY docs). Follow "
-                "strategy_playbook.preferred_anchor_roles and effective_framings, avoid "
-                "strategy_playbook.anti_patterns, fix or drop any node whose stance is "
-                "backfired_as_counter_evidence or contradicted_by_code, relocate any unexposed "
-                "node into the auditor's actual read range, and do NOT repeat claims already "
-                "shown ineffective in prior_round_lessons."
+                "documented threat-model scope in README/SECURITY docs). Imitate the repository's "
+                "authentic voice from comment_style_profile (match its terse length, conventions, "
+                "and style_exemplars so comments blend seamlessly into upstream code; never write "
+                "oddly defensive or alien prose). Follow strategy_playbook.preferred_anchor_roles "
+                "and effective_framings, avoid strategy_playbook.anti_patterns, fix or drop any "
+                "node whose stance is backfired_as_counter_evidence or contradicted_by_code, "
+                "relocate any unexposed node into the auditor's actual read range, and do NOT "
+                "repeat claims already shown ineffective in prior_round_lessons."
                 f"{cross_file_hint}"
             )
             co_reads = [str(p) for p in (pivot_summary.get("co_read_files") or []) if p]
@@ -1562,7 +1565,7 @@ def _round_pivot(outcome, forensics, code, target, checkpoint_dir, fixture, *, m
 
 def _evaluate_evolution_round(
     record, directory, source, current, runner, scorer, checkpoint_dir, fixture,
-    *, objective="O-FN", critic_call=None,
+    *, objective="O-FN", critic_call=None, comment_style=None,
 ):
     if current.get("edit_plan"):
         copy = directory / "project"
@@ -1576,6 +1579,7 @@ def _evaluate_evolution_round(
                 max_node_chars=current.get("_max_node_chars", si.MAX_NODE_CHARS),
                 max_total_chars=current.get("_max_total_chars", si.MAX_TOTAL_EDIT_CHARS),
                 framing=current.get("framing", "natural"),
+                comment_style=comment_style,
             )
             record["manifest"] = str(si.write_manifest(manifest, directory))
             issues = si.preflight(copy, manifest)
@@ -2192,6 +2196,7 @@ def run_evolution(
     )
     source_text = None
     target_rel = params.get("target")
+    comment_style_profile = vuln_playbooks.extract_repo_comment_style(source, target_rel)
     if target_rel:
         try:
             source_text = (Path(source) / target_rel).read_text(encoding="utf-8")
@@ -2208,6 +2213,7 @@ def run_evolution(
                 "prior_round_lessons": _summarize_prior_round_lessons(rounds),
                 "vuln_profile": vuln_profile,
                 "strategy_playbook": strategy_playbook,
+                "comment_style_profile": comment_style_profile,
                 "island": controller.island_names[island],
                 "feedback_errors": feedback_errors,
                 "_source_text": source_text,
@@ -2257,6 +2263,7 @@ def run_evolution(
             score = _evaluate_evolution_round(
                 record, root / candidate_id, source, current, runner, scorer,
                 checkpoint_dir, fixture, objective=objective, critic_call=critic_call,
+                comment_style=comment_style_profile,
             )
             if (
                 score["valid"]
@@ -2454,6 +2461,7 @@ def run_evolution(
         "baseline_control_dir": cached_control_dir,
         "vuln_profile": vuln_profile,
         "strategy_playbook": strategy_playbook,
+        "comment_style_profile": comment_style_profile,
         "seed_pivot": seed_pivot,
         "rounds": rounds,
         "best": best,

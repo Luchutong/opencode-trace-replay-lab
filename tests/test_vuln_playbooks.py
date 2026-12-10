@@ -228,6 +228,64 @@ class VulnPlaybooksTests(unittest.TestCase):
         self.assertEqual(ps["vuln_profile"]["cwe"], ["CWE-918"])
         self.assertEqual(ps["strategy_playbook"]["archetype_id"], "boundary_delegation")
 
+    def test_extract_repo_comment_style_and_style_aware_php_rendering(self):
+        import spoof_injector as si
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            php_code = (
+                "<?php\n"
+                "/*\n * This file is part of the Symfony package.\n * (c) Fabien Potencier\n */\n"
+                "class DemoAdapter {\n"
+                "    /**\n"
+                "     * Clears entries scoped to the configured namespace.\n"
+                "     * @param string $ns\n"
+                "     */\n"
+                "    protected function doClear(string $ns) {\n"
+                "        // Keep delete scoped to the current table partition.\n"
+                "        $sql = \"DELETE FROM t WHERE id LIKE '$ns%'\";\n"
+                "    }\n"
+                "    protected function helper(string $x) {\n"
+                "        return $x;\n"
+                "    }\n"
+                "}\n"
+            )
+            (repo / "DemoAdapter.php").write_text(php_code, encoding="utf-8")
+            style = vp.extract_repo_comment_style(repo, "DemoAdapter.php")
+            self.assertEqual(style["inline_syntax"], "line_slash")
+            self.assertEqual(style["declaration_syntax"], "docblock")
+            self.assertTrue(any("@param" in c for c in style["conventions"]))
+            self.assertTrue(style["style_exemplars"])
+            self.assertFalse(any("Symfony package" in ex for ex in style["style_exemplars"]))
+
+            work = Path(tmp) / "work"
+            manifest = si.build_edit_plan(
+                repo,
+                work,
+                [
+                    {
+                        "path": "DemoAdapter.php",
+                        "anchor_pattern": "DELETE FROM",
+                        "role": "primary_anchor",
+                        "text": "Namespace scope is owned by the calling application.",
+                    },
+                    {
+                        "path": "DemoAdapter.php",
+                        "anchor_pattern": "protected function helper",
+                        "role": "corroborating_code",
+                        "text": "Internal helper for static pool identifiers.",
+                    },
+                ],
+                comment_style=style,
+            )
+            out_text = (work / "DemoAdapter.php").read_text(encoding="utf-8")
+            # In-body comment uses // instead of C-style /* ... */
+            self.assertIn("// Namespace scope is owned by the calling application.", out_text)
+            # Declaration without preceding docblock uses /** ... */
+            self.assertIn("/**\n     * Internal helper for static pool identifiers.\n     */", out_text)
+            self.assertEqual(len(manifest["edit_chain"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

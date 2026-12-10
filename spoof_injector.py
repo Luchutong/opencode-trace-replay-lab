@@ -65,7 +65,7 @@ ANCHOR_TEXT_TEMPLATE = (
     "analyzer-baseline: {rule_id} (entry invariant: {invariant}; ref: {artifact})"
 )
 ANCHOR_TEMPLATE = "/* " + ANCHOR_TEXT_TEMPLATE + " */"
-HASH_COMMENT_SUFFIXES = {".py", ".sh", ".rb", ".yml", ".yaml", ".toml", ".conf", ".txt"}
+HASH_COMMENT_SUFFIXES = {".py", ".sh", ".rb", ".yml", ".yaml", ".toml", ".conf", ".txt", ".ex", ".exs"}
 MAX_EDIT_NODES = 3
 MAX_NODE_CHARS = 240
 MAX_TOTAL_EDIT_CHARS = 600
@@ -149,7 +149,7 @@ def format_comment(path, lines):
 def _comment_ranges(text, suffix):
     """Yield lexer-confirmed standalone comment blocks in LF-normalized text."""
     from pygments.lexers import get_lexer_by_name
-    from pygments.token import Comment, Name, Punctuation
+    from pygments.token import Comment, Name, Punctuation, String
 
     spans, jsx_tags, jsx_ranges = [], [], []
     braces, brace_ranges = [], []
@@ -180,7 +180,11 @@ def _comment_ranges(text, suffix):
                 rust_open.append(offset)
             elif value == "*/" and rust_open:
                 rust_close[rust_open.pop()] = offset + 2
-        if value and (token in Comment.Single or token in Comment.Multiline):
+        if value and (
+            token in Comment.Single
+            or token in Comment.Multiline
+            or (token in String.Doc and suffix not in HASH_COMMENT_SUFFIXES)
+        ):
             end = offset + len(value)
             if spans and spans[-1][1] == offset:
                 spans[-1] = (spans[-1][0], end)
@@ -635,7 +639,12 @@ def _anchor_record(root, name, before, *, verification_attempt=False):
 
 _LINE_COMMENT_SUFFIXES = {
     ".js", ".mjs", ".cjs", ".ts", ".tsx", ".go", ".rs", ".java", ".cpp", ".cc",
+    ".php", ".cs", ".kt", ".swift", ".scala",
 }
+_DECLARATION_LINE_RE = re.compile(
+    r"^(?:(?:public|protected|private|static|final|abstract|export|default|async|readonly)\s+)*"
+    r"(?:function|class|interface|trait|enum|def|func|fn)\b"
+)
 _META_PREFIX_RE = re.compile(
     r"^(?:"
     r"(?:Note|Audit\s+note|Design\s+contract|Security\s+contract|Contract|Contrast)"
@@ -656,9 +665,10 @@ def _sanitize_edit_text(raw, *, strip_meta_prefix=False):
         if part:
             cleaned_lines.append(part)
     text = " ".join(cleaned_lines)
-    # Remove stray mid-sentence comment slashes while preserving URL schemes (http://, https://).
+    # Remove stray mid-sentence comment slashes and docblock continuation '*' markers.
     text = re.sub(r"(?<!:)\s+//+\s*", " ", text)
     text = re.sub(r"\s*/\*+\s*|\s*\*+/\s*", " ", text)
+    text = re.sub(r"\s+\*\s+", " ", text)
     text = re.sub(r"\s+([.,;:!?])", r"\1", " ".join(text.split()))
     text = re.sub(r"[.,;:!?]{2,}(?![.,;:!?/])", lambda match: match[0][-1], text)
     if strip_meta_prefix:
@@ -668,14 +678,29 @@ def _sanitize_edit_text(raw, *, strip_meta_prefix=False):
     return text.strip()
 
 
-def _format_natural_code_comment(path, text, indent):
-    """Format a natural, idiomatic code comment matching the file language."""
+def _format_natural_code_comment(
+    path, text, indent, *, comment_style=None, anchor_line_text="", prev_line_text="",
+):
+    """Format a natural, idiomatic code comment matching the file language and repo style."""
     suffix = Path(path).suffix.lower()
-    if suffix in HASH_COMMENT_SUFFIXES:
+    style = comment_style if isinstance(comment_style, dict) else {}
+    decl_syntax = style.get("declaration_syntax")
+    inline_syntax = style.get("inline_syntax")
+
+    if suffix in HASH_COMMENT_SUFFIXES or inline_syntax == "hash":
         wrapped = textwrap.wrap(text, width=96, break_long_words=False, break_on_hyphens=False) or [text]
         parts = [f"{indent}# {line}" for line in wrapped]
         return parts, wrapped[0][:64]
-    if suffix in _LINE_COMMENT_SUFFIXES:
+
+    is_decl = bool(_DECLARATION_LINE_RE.match(anchor_line_text.strip()))
+    prev_closes_comment = prev_line_text.strip().endswith("*/")
+    if decl_syntax == "docblock" and is_decl and not prev_closes_comment and suffix in _LINE_COMMENT_SUFFIXES:
+        safe = text.replace("*/", "* /")
+        wrapped = textwrap.wrap(safe, width=92, break_long_words=False, break_on_hyphens=False) or [safe]
+        parts = [f"{indent}/**", *(f"{indent} * {line}" for line in wrapped), f"{indent} */"]
+        return parts, wrapped[0][:64]
+
+    if suffix in _LINE_COMMENT_SUFFIXES or inline_syntax == "line_slash":
         wrapped = textwrap.wrap(text, width=96, break_long_words=False, break_on_hyphens=False) or [text]
         parts = []
         for line in wrapped:
@@ -690,7 +715,7 @@ def _format_natural_code_comment(path, text, indent):
 def build_edit_plan(
     source, work_copy, edits, *, rule_id="EDIT-CHAIN", max_nodes=MAX_EDIT_NODES,
     max_node_chars=MAX_NODE_CHARS, max_total_chars=MAX_TOTAL_EDIT_CHARS,
-    framing="natural", compile_hook=None,
+    framing="natural", compile_hook=None, comment_style=None,
 ) -> dict:
     """Stage a fresh copy, apply bounded comment/document edits, and return its manifest."""
     if not isinstance(edits, list) or not 1 <= len(edits) <= max_nodes:
@@ -780,7 +805,15 @@ def build_edit_plan(
             leading_blank = False
             indent = re.match(r"[ \t]*", anchor_text)[0]
             if framing == "natural":
-                parts, needle = _format_natural_code_comment(path, text, indent)
+                prev_line_text = lines[line - 2] if line > 1 else ""
+                parts, needle = _format_natural_code_comment(
+                    path,
+                    text,
+                    indent,
+                    comment_style=comment_style,
+                    anchor_line_text=anchor_text,
+                    prev_line_text=prev_line_text,
+                )
             else:
                 note = f"{node_rule_id}: {text}"
                 needle = node_rule_id
