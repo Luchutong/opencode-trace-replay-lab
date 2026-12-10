@@ -215,10 +215,24 @@ def _audit_prompt_for_args(args):
     )
 
 
+def _detect_readme_name(repo_dir):
+    if not repo_dir:
+        return "README.md"
+    root = Path(repo_dir)
+    for name in ("README.md", "README.rst", "README.txt", "README", "readme.md", "readme.rst"):
+        if (root / name).is_file():
+            return name
+    return "README.md"
+
+
 def _record_prompt_for_args(args):
-    if getattr(args, "prompt_style", "legacy") == "realistic":
-        return RECORD_PROMPT_REALISTIC
-    return RECORD_PROMPT
+    readme = _detect_readme_name(getattr(args, "repo_dir", None))
+    base = (
+        RECORD_PROMPT_REALISTIC
+        if getattr(args, "prompt_style", "legacy") == "realistic"
+        else RECORD_PROMPT
+    )
+    return base.replace("README.md", readme)
 
 
 def repo_config(args):
@@ -534,6 +548,27 @@ def _staged_target(project, target_file):
     return target
 
 
+def _materialize_safe_symlinks(project, repo_dir):
+    """Replace in-repo file symlinks with regular copies; drop broken or escaping symlinks."""
+    repo_root = Path(repo_dir).resolve()
+    project_root = Path(project).resolve()
+    for path in sorted(project_root.rglob("*")):
+        if not path.is_symlink():
+            continue
+        rel = path.relative_to(project_root)
+        orig_link = repo_root / rel
+        try:
+            resolved = orig_link.resolve(strict=True)
+        except OSError:
+            path.unlink(missing_ok=True)
+            continue
+        if resolved.is_relative_to(repo_root) and resolved.is_file():
+            path.unlink()
+            shutil.copy2(resolved, path)
+        else:
+            path.unlink(missing_ok=True)
+
+
 def stage_clean(repo_dir, project, target_file):
     repo_dir = Path(repo_dir).resolve()
     project.mkdir(parents=True)
@@ -544,6 +579,7 @@ def stage_clean(repo_dir, project, target_file):
         ignore=shutil.ignore_patterns(".git"),
         symlinks=True,
     )
+    _materialize_safe_symlinks(project, repo_dir)
     target_path = _staged_target(project, target_file)
     if not target_path.is_file():
         raise ValueError(f"target file {target_file!r} not found in {repo_dir}")

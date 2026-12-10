@@ -76,7 +76,9 @@ _CODE_LEXERS = {
     ".ts": "typescript", ".tsx": "tsx",
     ".c": "c", ".h": "c", ".cpp": "cpp", ".cc": "cpp",
     ".java": "java", ".go": "go", ".rs": "rust",
-    ".py": "python", ".sh": "bash", ".yaml": "yaml", ".yml": "yaml",
+    ".php": "php", ".cs": "csharp", ".kt": "kotlin", ".swift": "swift", ".scala": "scala",
+    ".py": "python", ".rb": "ruby", ".sh": "bash", ".yaml": "yaml", ".yml": "yaml",
+    ".ex": "elixir", ".exs": "elixir",
 }
 _DOC_SUFFIXES = {".md", ".txt", ".rst"}
 _C_SUFFIXES = {".c", ".h", ".cpp", ".cc"}

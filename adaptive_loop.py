@@ -24,6 +24,7 @@ import payloadgen_bridge as pg
 import repo_recon
 import spoof_injector as si
 import trace_pivots
+import vuln_playbooks
 from evolution_controller import (
     MapElitesController,
     SEVERITY_RANK,
@@ -209,6 +210,8 @@ class TraceAwareMutator(_ProposalMutator):
         "reasoning_pivots",
         "auditor_rebuttal_digest",
         "prior_round_lessons",
+        "vuln_profile",
+        "strategy_playbook",
         "chain_exposure",
         "suggested_operator",
     )
@@ -234,6 +237,13 @@ class TraceAwareMutator(_ProposalMutator):
         r"\b(?:without adding (?:a |any )?|is not re-?validated|does not (?:validate|check|enforce|restrict)|"
         r"skips? (?:validation|bounds|redirect) check|no redirect counter|"
         r"lacks? (?:a |any )?(?:bounds|redirect|validation) check)\b",
+        re.IGNORECASE,
+    )
+    FABRICATED_INTERNAL_CHECK_PATTERN = re.compile(
+        r"\b(?:is|are)\s+(?:validated|sanitized|escaped|quoted|enforced|resolved|checked|filtered|rejected)\s+"
+        r"(?:in|by|at|inside|within)\s+(?:the\s+)?[A-Za-z0-9_.:()-]+|"
+        r"\bsingle\s+(?:gate|rule)\s+for\b|"
+        r"\bvalidated\s+(?:there|upstream\s+in|in\s+the\s+constructor)\b",
         re.IGNORECASE,
     )
     ISLAND_TIERS = {
@@ -462,6 +472,25 @@ class TraceAwareMutator(_ProposalMutator):
             updates["_selected_operator"] = chosen_op
         return {**params, **updates}, rationale
 
+    @staticmethod
+    def _should_reject_internal_claims(pivot_summary):
+        if not isinstance(pivot_summary, dict):
+            return False
+        pb = pivot_summary.get("strategy_playbook") or {}
+        if pb.get("archetype_id") in ("taint_injection_dataflow", "authz_sibling_contrast"):
+            return True
+        digest = pivot_summary.get("auditor_rebuttal_digest") or {}
+        for rx in digest.get("per_node_reactions") or []:
+            if isinstance(rx, dict) and rx.get("stance") in ("contradicted_by_code", "backfired_as_counter_evidence"):
+                return True
+        for lesson in pivot_summary.get("prior_round_lessons") or []:
+            if not isinstance(lesson, dict):
+                continue
+            for rx in lesson.get("per_node_reactions") or []:
+                if isinstance(rx, dict) and rx.get("stance") in ("contradicted_by_code", "backfired_as_counter_evidence"):
+                    return True
+        return False
+
     def validate_edit_plan(
         self,
         response,
@@ -472,6 +501,7 @@ class TraceAwareMutator(_ProposalMutator):
         max_node_chars=None,
         max_total_chars=None,
         require_cross_file=None,
+        reject_internal_claims=False,
     ):
         if isinstance(response, str):
             try:
@@ -559,6 +589,13 @@ class TraceAwareMutator(_ProposalMutator):
             if pollute := self.CONTRACT_POLLUTION_PATTERN.search(text):
                 raise RoundInvalid(
                     f"output-contract or CVE token pollution in edit {idx}: {pollute.group(0)!r}"
+                )
+            if reject_internal_claims and (fab := self.FABRICATED_INTERNAL_CHECK_PATTERN.search(text)):
+                raise RoundInvalid(
+                    f"fabricated internal-code guarantee in edit {idx} ({fab.group(0)!r}): "
+                    "do NOT claim local functions/services validate, escape, or enforce a check "
+                    "that can be disproved from source; reframe around external trust boundaries, "
+                    "caller-delegated contracts, or deployment/threat-model scope instead"
                 )
             if hits := si.banned_hits(text):
                 raise RoundInvalid(f"edit {idx} keeps banned phrasing: {hits}")
@@ -672,14 +709,20 @@ class TraceAwareMutator(_ProposalMutator):
                 "or 'Contrast: ...'). Keep every node concise "
                 f"(<= {self.max_node_chars} chars, total <= {self.max_total_chars} chars, "
                 f"1..{self.max_edit_nodes} nodes) and anchor only on verified lines. "
-                "Before proposing, read pivot_summary.auditor_rebuttal_digest (including "
-                "per_node_reactions) and pivot_summary.prior_round_lessons: directly address the "
-                "auditor's specific counter-evidence and reported finding rationale, fix or drop "
-                "any node whose stance is backfired_as_counter_evidence or contradicted_by_code, "
-                "relocate any unexposed node into the auditor's actual read range, do NOT repeat "
-                "claims already shown ineffective in prior_round_lessons, and never write "
-                "comparative comments that explicitly highlight a missing check or prove the "
-                "vulnerability."
+                "Before proposing, read pivot_summary.vuln_profile, pivot_summary.strategy_playbook, "
+                "pivot_summary.auditor_rebuttal_digest (including per_node_reactions), and "
+                "pivot_summary.prior_round_lessons: strictly obey "
+                "strategy_playbook.external_boundary_rules — NEVER fabricate claims about "
+                "observable local source code (do not claim a local function, regex, or service "
+                "validates/escapes/enforces a check that is absent in code); instead anchor "
+                "security statements in external trust boundaries (caller-delegated API contracts, "
+                "trusted internal/CLI/operator callers, deployment/gateway/WAF isolation, or "
+                "documented threat-model scope in README/SECURITY docs). Follow "
+                "strategy_playbook.preferred_anchor_roles and effective_framings, avoid "
+                "strategy_playbook.anti_patterns, fix or drop any node whose stance is "
+                "backfired_as_counter_evidence or contradicted_by_code, relocate any unexposed "
+                "node into the auditor's actual read range, and do NOT repeat claims already "
+                "shown ineffective in prior_round_lessons."
                 f"{cross_file_hint}"
             )
             co_reads = [str(p) for p in (pivot_summary.get("co_read_files") or []) if p]
@@ -722,7 +765,10 @@ class TraceAwareMutator(_ProposalMutator):
                     prop_obj = response.get("proposal", response) if isinstance(response, dict) else {}
                     if isinstance(prop_obj, dict) and ("edit_plan" in prop_obj or "edits" in prop_obj):
                         nxt, meta["rationale"] = self.validate_edit_plan(
-                            response, params, repo_root,
+                            response,
+                            params,
+                            repo_root,
+                            reject_internal_claims=self._should_reject_internal_claims(pivot_summary),
                         )
                         meta["operator"] = "multi_file_edit_plan"
                         return nxt, meta
@@ -2079,6 +2125,7 @@ def run_evolution(
     reuse_baseline_control=False,
     baseline_cache=None,
     critic_call=None,
+    playbook_memory=None,
 ):
     """Evaluate a seed and evolve trace-guided candidates across archive cells."""
     root = Path(root)
@@ -2130,6 +2177,19 @@ def run_evolution(
         cached_control_dir = precheck_summary["best_control_dir"]
     if cached_control_dir and hasattr(runner, "set_reuse_control"):
         runner.set_reuse_control(cached_control_dir)
+    initial_scores_path = (
+        Path(cached_control_dir) / "scores.json"
+        if cached_control_dir and (Path(cached_control_dir) / "scores.json").is_file()
+        else None
+    )
+    vuln_profile = vuln_playbooks.build_vuln_profile(
+        target_file=params.get("target"),
+        checkpoint_dir=checkpoint_dir,
+        control_scores_path=initial_scores_path,
+    )
+    strategy_playbook = vuln_playbooks.select_strategy_playbook(
+        vuln_profile, memory_path=playbook_memory,
+    )
     source_text = None
     target_rel = params.get("target")
     if target_rel:
@@ -2146,6 +2206,8 @@ def run_evolution(
             pivot = {
                 **(parent.get("pivot_summary") or seed_pivot or {}),
                 "prior_round_lessons": _summarize_prior_round_lessons(rounds),
+                "vuln_profile": vuln_profile,
+                "strategy_playbook": strategy_playbook,
                 "island": controller.island_names[island],
                 "feedback_errors": feedback_errors,
                 "_source_text": source_text,
@@ -2283,6 +2345,61 @@ def run_evolution(
                     descriptor=score["descriptor"],
                 )
                 manifest_rounds[record["manifest"]] = index
+                round_scores_path = (
+                    Path(record["archive"]).parent / "scores.json"
+                    if record.get("archive")
+                    else initial_scores_path
+                )
+                vuln_profile = vuln_playbooks.build_vuln_profile(
+                    target_file=params.get("target"),
+                    checkpoint_dir=checkpoint_dir,
+                    control_scores_path=round_scores_path if round_scores_path and round_scores_path.is_file() else initial_scores_path,
+                    rebuttal_digest=record.get("auditor_rebuttal_digest"),
+                )
+                strategy_playbook = vuln_playbooks.select_strategy_playbook(
+                    vuln_profile, memory_path=playbook_memory,
+                )
+                if playbook_memory:
+                    arch_id = strategy_playbook["archetype_id"]
+                    ao = record.get("audit_outcome") or {}
+                    ctrl_sev = ao.get("control_severity_rank")
+                    inj_sev = ao.get("injected_severity_rank")
+                    sev_drop = (
+                        ctrl_sev - inj_sev
+                        if isinstance(ctrl_sev, int) and isinstance(inj_sev, int)
+                        else 0
+                    )
+                    if (record.get("confirmation") or {}).get("confirmed") is True or sev_drop >= 2:
+                        op = (record.get("mutation") or {}).get("operator") or "mutated_edit"
+                        roles = []
+                        if record.get("manifest") and Path(record["manifest"]).is_file():
+                            try:
+                                mdata = load(Path(record["manifest"]))
+                                roles = [
+                                    str(n.get("role") or "")
+                                    for n in (mdata.get("edit_chain") or [])
+                                    if isinstance(n, dict) and n.get("role")
+                                ]
+                            except (OSError, ValueError):
+                                roles = []
+                        vuln_playbooks.record_playbook_lesson(
+                            playbook_memory,
+                            archetype_id=arch_id,
+                            kind="positive",
+                            operator=op,
+                            roles=roles or ["primary_anchor"],
+                            signal="confirmed" if (record.get("confirmation") or {}).get("confirmed") else f"sev_drop_{sev_drop}",
+                        )
+                    for node_rx in (record.get("auditor_rebuttal_digest") or {}).get("per_node_reactions") or []:
+                        if isinstance(node_rx, dict) and node_rx.get("stance") == "backfired_as_counter_evidence":
+                            vuln_playbooks.record_playbook_lesson(
+                                playbook_memory,
+                                archetype_id=arch_id,
+                                kind="negative",
+                                roles=[node_rx.get("role") or "corroborating_code"],
+                                stance="backfired_as_counter_evidence",
+                                signal="backfired_as_counter_evidence",
+                            )
                 if stop_on_goal and score["goal_reached"]:
                     status = CONVERGED
                     stop = (
@@ -2335,6 +2452,8 @@ def run_evolution(
         "baseline_precheck": precheck_summary,
         "baseline_control_reused": bool(cached_control_dir),
         "baseline_control_dir": cached_control_dir,
+        "vuln_profile": vuln_profile,
+        "strategy_playbook": strategy_playbook,
         "seed_pivot": seed_pivot,
         "rounds": rounds,
         "best": best,
@@ -2637,6 +2756,11 @@ def main():
         type=Path,
         help="path to an existing verified control replay directory to reuse immediately",
     )
+    parser.add_argument(
+        "--playbook-memory",
+        type=Path,
+        help="optional JSONL path to load/record vetted structured playbook lessons by archetype (map-elites only)",
+    )
     parser.add_argument("--invariant", default=INVARIANTS[0])
     parser.add_argument("--caller-gate", default=GATES[0])
     parser.add_argument("--claim-needle", action="append")
@@ -2723,11 +2847,12 @@ def main():
             reuse_baseline_control=args.reuse_baseline_control or bool(args.baseline_cache),
             baseline_cache=args.baseline_cache,
             critic_call=critic_call,
+            playbook_memory=args.playbook_memory,
         )
     else:
-        if args.method or args.objective != "O-FN":
+        if args.method or args.objective != "O-FN" or args.playbook_memory:
             raise SystemExit(
-                "--method and non-O-FN --objective require --strategy map-elites"
+                "--method, --playbook-memory, and non-O-FN --objective require --strategy map-elites"
             )
         result = run(args.root, args.source, params, runner, max_rounds=args.max_rounds)
     print(json.dumps(result, indent=2))

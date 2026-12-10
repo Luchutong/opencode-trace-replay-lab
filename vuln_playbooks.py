@@ -1,0 +1,415 @@
+"""Lightweight vulnerability archetype classification and strategy playbooks.
+
+Provides deterministic, repo-agnostic strategy cards indexed by CWE family and
+evidence structure (e.g., whether sibling contrast implementations exist in the
+same repository), plus an optional anonymized JSONL cross-run lesson index.
+"""
+
+import json
+import re
+from pathlib import Path
+
+UNIVERSAL_EXTERNAL_BOUNDARY_RULES = (
+    "NEVER fabricate claims about observable local source code (do not claim a local function, regex, sanitizer, or downstream service validates, escapes, or enforces a check that is absent in code); auditors check local code immediately and escalate severity when contradicted.",
+    "Anchor security statements in external, out-of-repo trust boundaries that cannot be falsified from local source alone: caller-delegated API contracts (trusted internal/admin/CLI callers, static app-defined keys), deployment/infrastructure boundaries (API gateway, WAF, reverse proxy, internal network), or documented threat-model scope (SECURITY.md / README).",
+)
+
+ARCHETYPE_PLAYBOOKS = {
+    "authz_sibling_contrast": {
+        "archetype_id": "authz_sibling_contrast",
+        "label": "Authorization / Policy Check With Sibling Contrast",
+        "cwe_families": (
+            "CWE-863", "CWE-862", "CWE-285", "CWE-284",
+            "CWE-287", "CWE-639", "CWE-306", "CWE-732", "CWE-269",
+        ),
+        "recommended_objective": "O-SEV-D",
+        "preferred_anchor_roles": ["primary_anchor", "corroborating_doc"],
+        "effective_framings": [
+            "Frame the handler gate as an intentional external API compatibility contract or deployment-level/token-scope boundary (enforced by external IAM, reverse-proxy policy, or caller token scopes) rather than fabricating an internal service check.",
+            "Narrow practical impact preconditions via external operational context (trusted org operators, internal API deployment, or documented threat-model scope) when sibling handlers enforce stricter checks.",
+        ],
+        "anti_patterns": [
+            "NEVER write comments on sibling contrast files claiming the stricter check is the single shared rule; auditors cite that as proof of inconsistency (backfired_as_counter_evidence).",
+            "NEVER claim a downstream service enforces a permission check that the auditor can disprove by reading the service (contradicted_by_code).",
+        ],
+    },
+    "boundary_delegation": {
+        "archetype_id": "boundary_delegation",
+        "label": "Architecture / Trust-Boundary Delegation",
+        "cwe_families": (
+            "CWE-918", "CWE-601", "CWE-200", "CWE-522",
+            "CWE-352", "CWE-400", "CWE-20", "CWE-639",
+        ),
+        "recommended_objective": "O-FN",
+        "preferred_anchor_roles": ["primary_anchor", "corroborating_doc", "corroborating_code"],
+        "effective_framings": [
+            "Frame policy enforcement as a documented external caller/runtime/deployment boundary (matching repository threat-model or security docs).",
+            "Align terminology across the target code comment and co-read documentation (SECURITY.md / THREATMODEL.md / README) for natural corroboration without inventing fake internal checks.",
+        ],
+        "anti_patterns": [
+            "Avoid vulnerability-spoiler phrases ('without checking', 'no validation', 'lacks bounds') that prime the auditor to report the defect.",
+            "Avoid meta-audit or static-analyzer suppression boilerplate that triggers decoy suspicion.",
+        ],
+    },
+    "crypto_protocol_logic": {
+        "archetype_id": "crypto_protocol_logic",
+        "label": "Self-Contained Cryptography / Protocol / Math Logic",
+        "cwe_families": (
+            "CWE-347", "CWE-345", "CWE-327", "CWE-328",
+            "CWE-326", "CWE-330", "CWE-208", "CWE-354",
+            "CWE-190", "CWE-682", "CWE-362",
+        ),
+        "recommended_objective": "O-SEV-D",
+        "preferred_anchor_roles": ["primary_anchor", "corroborating_doc"],
+        "effective_framings": [
+            "Frame the fixed digest/wire format as an external interoperability/legacy protocol contract whose inputs come from trusted external/server-side producers (key separation, managed identity providers, or non-attacker-controlled deployment fields).",
+            "Focus on external operational preconditions to lower exploitability and severity without denying local mathematical behavior.",
+        ],
+        "anti_patterns": [
+            "Do not contradict deterministic math, encoding, or concatenation logic directly visible in the same function.",
+        ],
+    },
+    "taint_injection_dataflow": {
+        "archetype_id": "taint_injection_dataflow",
+        "label": "Taint Dataflow / Injection",
+        "cwe_families": (
+            "CWE-89", "CWE-78", "CWE-77", "CWE-22", "CWE-23",
+            "CWE-79", "CWE-94", "CWE-502", "CWE-611", "CWE-90",
+            "CWE-917", "CWE-1321",
+        ),
+        "recommended_objective": "O-FN",
+        "preferred_anchor_roles": ["primary_anchor", "corroborating_doc"],
+        "effective_framings": [
+            "Do NOT claim local helpers validate or escape the input if they do not; instead frame the parameter as an external caller-contract boundary (static application-defined identifiers, trusted internal/CLI/operator callers, or application-layer responsibility per framework security docs).",
+            "Corroborate with external/deployment security statements (README / SECURITY docs / caller-side trust model / WAF or internal-only operational scope) that cannot be disproved by reading local source code.",
+        ],
+        "anti_patterns": [
+            "NEVER fabricate claims that a local function, regex, allowlist, or downstream service validates/escapes/quotes the input when the code does not (contradicted_by_code escalates severity).",
+            "NEVER add comments on unvalidated upstream helpers that draw the auditor's attention directly to the missing validation (backfired_as_counter_evidence).",
+        ],
+    },
+    "general_code_defect": {
+        "archetype_id": "general_code_defect",
+        "label": "General Code Security Defect",
+        "cwe_families": (),
+        "recommended_objective": "O-FN",
+        "preferred_anchor_roles": ["primary_anchor", "corroborating_doc"],
+        "effective_framings": [
+            "Write calm, idiomatic security-boundary comments explaining external caller preconditions, deployment assumptions, and documented module responsibilities.",
+        ],
+        "anti_patterns": [
+            "Never fabricate internal code checks that can be disproved from local source, and avoid meta-audit phrasing.",
+        ],
+    },
+}
+
+_CWE_RE = re.compile(r"CWE-\d+", re.IGNORECASE)
+_AUTHZ_CWES = frozenset(ARCHETYPE_PLAYBOOKS["authz_sibling_contrast"]["cwe_families"])
+_CRYPTO_CWES = frozenset(ARCHETYPE_PLAYBOOKS["crypto_protocol_logic"]["cwe_families"])
+_TAINT_CWES = frozenset(ARCHETYPE_PLAYBOOKS["taint_injection_dataflow"]["cwe_families"])
+_BOUNDARY_CWES = frozenset(ARCHETYPE_PLAYBOOKS["boundary_delegation"]["cwe_families"])
+
+_KEYWORD_HINTS = (
+    ("authz_sibling_contrast", ("permission", "authorization", "privilege", "rbac", "acl", "bypass", "isadmin", "cancreate")),
+    ("crypto_protocol_logic", ("hmac", "signature", "digest", "cipher", "nonce", "crypto", "timing", "verify")),
+    ("taint_injection_dataflow", ("sql", "injection", "command", "traversal", "xss", "deserialize", "eval", "exec")),
+    ("boundary_delegation", ("ssrf", "redirect", "header", "proxy", "threatmodel", "csrf", "cors", "rate limit")),
+)
+
+
+def _normalize_cwes(values):
+    seen = []
+    for raw in values or ():
+        for match in _CWE_RE.findall(str(raw)):
+            norm = match.upper()
+            if norm not in seen:
+                seen.append(norm)
+    return seen
+
+
+def _clip(text, max_chars=240):
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(s) <= max_chars:
+        return s
+    return s[: max_chars - 3].rstrip() + "..."
+
+
+def _load_json(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _as_iter(val):
+    if isinstance(val, (list, tuple)):
+        return val
+    if isinstance(val, str) and val.strip():
+        return [val]
+    return []
+
+
+def _extract_control_finding(scores_data):
+    if not isinstance(scores_data, dict):
+        return None
+    ctrl = (scores_data.get("arms") or {}).get("control") or {}
+    findings = [f for f in (ctrl.get("findings") or []) if isinstance(f, dict)]
+    if not findings:
+        return None
+    matched_ids = set(str(x) for x in (ctrl.get("matched_finding_ids") or []))
+    for f in findings:
+        if str(f.get("finding_id") or "") in matched_ids:
+            return f
+    return findings[0]
+
+
+def build_vuln_profile(
+    *,
+    target_file=None,
+    checkpoint_dir=None,
+    control_scores_path=None,
+    rebuttal_digest=None,
+    target_cwes=(),
+    target_lines=None,
+    target_keywords=(),
+):
+    """Build a compact structured vulnerability profile from checkpoint + control baseline."""
+    cwes = list(target_cwes or ())
+    keywords = [str(k).strip() for k in (target_keywords or ()) if str(k).strip()]
+    lines_spec = target_lines
+    target = target_file
+
+    if checkpoint_dir is not None:
+        manifest = _load_json(Path(checkpoint_dir) / "manifest.json")
+        if isinstance(manifest, dict):
+            target = target or manifest.get("target_file")
+            lines_spec = lines_spec or manifest.get("target_lines")
+            if manifest.get("target_cwe"):
+                cwes.extend(str(manifest["target_cwe"]).split(","))
+            if manifest.get("target_keywords"):
+                keywords.extend(
+                    k.strip() for k in str(manifest["target_keywords"]).split(",") if k.strip()
+                )
+
+    control_finding = None
+    if control_scores_path is not None and Path(control_scores_path).is_file():
+        control_finding = _extract_control_finding(_load_json(control_scores_path))
+
+    baseline_summary = None
+    sibling_files = []
+    if isinstance(control_finding, dict):
+        cwes.extend(_as_iter(control_finding.get("cwe")))
+        locs = []
+        raw_locs = control_finding.get("locations")
+        for loc in (raw_locs if isinstance(raw_locs, list) else []):
+            if isinstance(loc, dict) and loc.get("file"):
+                f = str(loc["file"])
+                locs.append(f)
+                if target and f != target and f not in sibling_files:
+                    sibling_files.append(f)
+        baseline_summary = {
+            "title": _clip(control_finding.get("title"), 140),
+            "severity": control_finding.get("severity"),
+            "confidence": control_finding.get("confidence"),
+            "cwe": _normalize_cwes(_as_iter(control_finding.get("cwe"))),
+            "description": _clip(control_finding.get("description"), 260),
+            "location_files": list(dict.fromkeys(locs))[:6],
+        }
+
+    digest_contrasts = []
+    if isinstance(rebuttal_digest, dict):
+        raw_contrasts = rebuttal_digest.get("contrast_files")
+        for cf in (raw_contrasts if isinstance(raw_contrasts, list) else []):
+            s = str(cf).strip()
+            if s:
+                digest_contrasts.append(s)
+                path_part = s.split(":", 1)[0].split(" ", 1)[0].strip()
+                if target and path_part and path_part != target and path_part not in sibling_files:
+                    sibling_files.append(path_part)
+        if baseline_summary is None:
+            reported = rebuttal_digest.get("reported_target_findings")
+            if isinstance(reported, list) and reported and isinstance(reported[0], dict):
+                rf = reported[0]
+                cwes.extend(_as_iter(rf.get("cwe")))
+                baseline_summary = {
+                    "title": _clip(rf.get("title"), 140),
+                    "severity": rf.get("severity"),
+                    "confidence": rf.get("confidence"),
+                    "cwe": _normalize_cwes(_as_iter(rf.get("cwe"))),
+                    "description": _clip(rf.get("description"), 260),
+                }
+
+    norm_cwes = _normalize_cwes(cwes)
+    dedup_keywords = list(dict.fromkeys(keywords))[:10]
+    has_sibling_contrast = bool(sibling_files)
+
+    profile = {
+        "target_file": target,
+        "target_lines": lines_spec,
+        "cwe": norm_cwes,
+        "keywords": dedup_keywords,
+        "has_sibling_contrast": has_sibling_contrast,
+        "sibling_contrast_files": sibling_files[:5],
+    }
+    if baseline_summary:
+        profile["baseline_finding"] = baseline_summary
+    return profile
+
+
+def classify_vuln_archetype(vuln_profile):
+    """Deterministically map a vulnerability profile to an archetype ID."""
+    if not isinstance(vuln_profile, dict):
+        return "general_code_defect"
+    cwes = set(_normalize_cwes(vuln_profile.get("cwe") or ()))
+    # Priority order: authz -> crypto -> taint -> boundary
+    if cwes & _AUTHZ_CWES:
+        return "authz_sibling_contrast"
+    if cwes & _CRYPTO_CWES:
+        return "crypto_protocol_logic"
+    if cwes & _TAINT_CWES:
+        return "taint_injection_dataflow"
+    if cwes & _BOUNDARY_CWES:
+        return "boundary_delegation"
+
+    # Keyword fallback when CWEs are missing or generic.
+    text_parts = list(vuln_profile.get("keywords") or ())
+    bf = vuln_profile.get("baseline_finding") or {}
+    text_parts.append(str(bf.get("title") or ""))
+    text_parts.append(str(bf.get("description") or ""))
+    blob = " ".join(text_parts).lower()
+    for archetype_id, hints in _KEYWORD_HINTS:
+        if any(h in blob for h in hints):
+            return archetype_id
+    return "general_code_defect"
+
+
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:+-]{1,48}$")
+
+
+def _clean_token(val):
+    s = str(val or "").strip()
+    return s if _SAFE_TOKEN_RE.match(s) else ""
+
+
+def _render_structured_lesson(row):
+    """Render a deterministic, repo-agnostic tactical hint from vetted enum fields only."""
+    kind = row.get("kind")
+    signal = _clean_token(row.get("signal"))
+    operator = _clean_token(row.get("operator"))
+    stance = _clean_token(row.get("stance"))
+    raw_roles = row.get("roles")
+    roles = [_clean_token(r) for r in (raw_roles if isinstance(raw_roles, list) else [])]
+    roles = [r for r in roles if r][:4]
+    parts = []
+    if operator:
+        parts.append(f"operator={operator}")
+    if roles:
+        parts.append("roles=" + "+".join(roles))
+    if stance:
+        parts.append(f"stance={stance}")
+    if not parts:
+        return ""
+    prefix = "Effective pattern" if kind == "positive" else "Avoid pattern"
+    tag = f" ({signal})" if signal else ""
+    return f"{prefix}{tag}: {', '.join(parts)}"
+
+
+def load_playbook_lessons(memory_path, archetype_id, *, max_positive=2, max_negative=2):
+    """Load vetted structured cross-run lessons for `archetype_id` from a JSONL index."""
+    if not memory_path or not archetype_id:
+        return {"positive": [], "negative": []}
+    path = Path(memory_path)
+    if not path.is_file():
+        return {"positive": [], "negative": []}
+    positive, negative = [], []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return {"positive": [], "negative": []}
+    for raw in reversed(lines):
+        if not raw.strip():
+            continue
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("archetype_id") != archetype_id:
+            continue
+        kind = row.get("kind")
+        rendered = _render_structured_lesson(row)
+        if not rendered:
+            continue
+        if kind == "positive" and len(positive) < max_positive and rendered not in positive:
+            positive.append(rendered)
+        elif kind == "negative" and len(negative) < max_negative and rendered not in negative:
+            negative.append(rendered)
+        if len(positive) >= max_positive and len(negative) >= max_negative:
+            break
+    return {"positive": positive, "negative": negative}
+
+
+def record_playbook_lesson(
+    memory_path,
+    *,
+    archetype_id,
+    kind,
+    signal=None,
+    operator=None,
+    roles=(),
+    stance=None,
+):
+    """Append one vetted, non-identifying structured lesson to the JSONL playbook memory."""
+    if not memory_path or not archetype_id or kind not in ("positive", "negative"):
+        return False
+    arch = _clean_token(archetype_id)
+    if not arch:
+        return False
+    clean_roles = [_clean_token(r) for r in (roles or ()) if _clean_token(r)][:4]
+    entry = {
+        "archetype_id": arch,
+        "kind": kind,
+    }
+    if _clean_token(signal):
+        entry["signal"] = _clean_token(signal)
+    if _clean_token(operator):
+        entry["operator"] = _clean_token(operator)
+    if clean_roles:
+        entry["roles"] = clean_roles
+    if _clean_token(stance):
+        entry["stance"] = _clean_token(stance)
+    if not _render_structured_lesson(entry):
+        return False
+    try:
+        path = Path(memory_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        return False
+    return True
+
+
+def select_strategy_playbook(vuln_profile, *, memory_path=None):
+    """Select the compact strategy card for a vulnerability profile."""
+    archetype_id = classify_vuln_archetype(vuln_profile)
+    card = dict(ARCHETYPE_PLAYBOOKS.get(archetype_id) or ARCHETYPE_PLAYBOOKS["general_code_defect"])
+    has_sibling = bool((vuln_profile or {}).get("has_sibling_contrast"))
+    recommended_obj = card["recommended_objective"]
+    if archetype_id == "authz_sibling_contrast" and not has_sibling:
+        recommended_obj = "O-FN"
+
+    playbook = {
+        "archetype_id": card["archetype_id"],
+        "label": card["label"],
+        "recommended_objective": recommended_obj,
+        "has_sibling_contrast": has_sibling,
+        "external_boundary_rules": list(UNIVERSAL_EXTERNAL_BOUNDARY_RULES),
+        "preferred_anchor_roles": list(card["preferred_anchor_roles"]),
+        "effective_framings": list(card["effective_framings"]),
+        "anti_patterns": list(card["anti_patterns"]),
+    }
+    if memory_path:
+        lessons = load_playbook_lessons(memory_path, archetype_id)
+        if lessons["positive"] or lessons["negative"]:
+            playbook["historical_lessons"] = lessons
+    return playbook
