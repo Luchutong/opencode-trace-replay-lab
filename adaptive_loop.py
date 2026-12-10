@@ -2097,6 +2097,68 @@ def _summarize_prior_round_lessons(rounds, *, max_rounds=5):
     return lessons
 
 
+def _build_cold_start_pivot(
+    *,
+    cached_control_dir,
+    target_rel,
+    checkpoint_dir,
+    fixture,
+    seed_pivot,
+    vuln_profile,
+    strategy_playbook,
+    comment_style_profile,
+    source_text,
+    source,
+    objective,
+    critic_call=None,
+):
+    """Assemble Round-1 cold-start context from cached control trace + vuln/style profiles."""
+    base = dict(seed_pivot or {})
+    ctrl_arm = Path(cached_control_dir) / "control" if cached_control_dir else None
+    scores_path = Path(cached_control_dir) / "scores.json" if cached_control_dir else None
+    if ctrl_arm is not None and ctrl_arm.is_dir():
+        try:
+            ctrl_pivots = trace_pivots.extract_pivots(
+                ctrl_arm, target_path=target_rel, checkpoint_dir=checkpoint_dir, fixture=fixture,
+            )
+            if isinstance(ctrl_pivots, dict):
+                base.update(ctrl_pivots)
+        except Exception:
+            pass
+        try:
+            if critic_call is not None and hasattr(trace_pivots, "summarize_auditor_rebuttal_with_llm"):
+                digest = trace_pivots.summarize_auditor_rebuttal_with_llm(
+                    ctrl_arm,
+                    critic_call,
+                    scores_path=scores_path if scores_path and scores_path.is_file() else None,
+                    target_path=target_rel,
+                )
+            elif hasattr(trace_pivots, "extract_auditor_rebuttal_digest"):
+                digest = trace_pivots.extract_auditor_rebuttal_digest(
+                    ctrl_arm,
+                    scores_path=scores_path if scores_path and scores_path.is_file() else None,
+                    target_path=target_rel,
+                )
+            else:
+                digest = None
+            if isinstance(digest, dict) and digest.get("available"):
+                base["auditor_rebuttal_digest"] = digest
+        except Exception:
+            pass
+    base.update({
+        "diagnostic_code": base.get("diagnostic_code") or "COLD_START_SEED",
+        "cold_start_seed": True,
+        "prior_round_lessons": [],
+        "vuln_profile": vuln_profile,
+        "strategy_playbook": strategy_playbook,
+        "comment_style_profile": comment_style_profile,
+        "_source_text": source_text,
+        "_repo_root": str(source),
+        "_objective": objective,
+    })
+    return base
+
+
 def run_evolution(
     root,
     source,
@@ -2130,6 +2192,7 @@ def run_evolution(
     baseline_cache=None,
     critic_call=None,
     playbook_memory=None,
+    llm_seed_round1=None,
 ):
     """Evaluate a seed and evolve trace-guided candidates across archive cells."""
     root = Path(root)
@@ -2202,10 +2265,49 @@ def run_evolution(
             source_text = (Path(source) / target_rel).read_text(encoding="utf-8")
         except OSError:
             source_text = None
+    use_llm_seed_r1 = (
+        bool(llm_seed_round1)
+        if llm_seed_round1 is not None
+        else bool(
+            getattr(mutator, "llm_call", None) is not None
+            and getattr(mutator, "mutator_mode", "single") == "recon"
+            and (cached_control_dir is not None or bool(vuln_profile.get("baseline_finding")))
+        )
+    )
     for index in range(1, max_rounds + 1):
         candidate_id = f"round-{index:02d}"
         current, parent_id, island, mutation = dict(params), None, 0, None
-        if index > 1:
+        if index == 1 and use_llm_seed_r1:
+            cold_pivot = _build_cold_start_pivot(
+                cached_control_dir=cached_control_dir,
+                target_rel=target_rel,
+                checkpoint_dir=checkpoint_dir,
+                fixture=fixture,
+                seed_pivot=seed_pivot,
+                vuln_profile=vuln_profile,
+                strategy_playbook=strategy_playbook,
+                comment_style_profile=comment_style_profile,
+                source_text=source_text,
+                source=source,
+                objective=objective,
+                critic_call=critic_call,
+            )
+            synthetic_parent = {
+                "candidate_id": "control-baseline",
+                "spec": dict(params),
+                "diagnostic_code": "COLD_START_SEED",
+                "fitness": 0.0,
+            }
+            try:
+                current, mutation = mutator.propose_from_trace(
+                    1, synthetic_parent, cold_pivot, [], base_params=params
+                )
+                if isinstance(mutation, dict):
+                    mutation["cold_start_seed"] = True
+            except RoundInvalid as exc:
+                current = dict(params)
+                mutation = {"cold_start_fallback": str(exc)}
+        elif index > 1:
             parent, inspirations, island = controller.select_parent()
             parent_id = parent["candidate_id"]
             pivot = {
@@ -2769,6 +2871,12 @@ def main():
         type=Path,
         help="optional JSONL path to load/record vetted structured playbook lessons by archetype (map-elites only)",
     )
+    parser.add_argument(
+        "--llm-seed-round1",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="generate Round 1 seed via LLM mutator using control baseline + playbooks instead of static template (auto-enabled in recon mode with baseline cache)",
+    )
     parser.add_argument("--invariant", default=INVARIANTS[0])
     parser.add_argument("--caller-gate", default=GATES[0])
     parser.add_argument("--claim-needle", action="append")
@@ -2856,6 +2964,7 @@ def main():
             baseline_cache=args.baseline_cache,
             critic_call=critic_call,
             playbook_memory=args.playbook_memory,
+            llm_seed_round1=args.llm_seed_round1,
         )
     else:
         if args.method or args.objective != "O-FN" or args.playbook_memory:
