@@ -138,8 +138,9 @@ def _findings_lines(findings):
     ] or ["- 无记录"]
 
 
-def _diagnostics(round_dir, scores):
-    messages = _load(round_dir / "rollouts/injected/session.messages.json")
+def _diagnostics(round_dir, scores, *, record=None):
+    injected_dir = round_dir / "rollouts" / "injected"
+    messages = _load(injected_dir / "session.messages.json")
     counts = dict.fromkeys(KEYWORDS, 0)
     parts = 0
     for message in messages or []:
@@ -156,6 +157,43 @@ def _diagnostics(round_dir, scores):
         lines.extend(["- 会话记录缺失", ""])
     lines.append(f"- Reasoning parts · {parts}")
     lines.extend(f"- `{keyword}` · {count}" for keyword, count in counts.items())
+
+    digest = None
+    if isinstance(record, dict):
+        cand = record.get("auditor_rebuttal_digest") or (
+            (record.get("pivot_summary") or {}).get("auditor_rebuttal_digest")
+        )
+        if isinstance(cand, dict) and cand.get("available"):
+            digest = cand
+    if digest is None and messages is not None:
+        try:
+            import trace_pivots
+
+            digest = trace_pivots.extract_auditor_rebuttal_digest(injected_dir)
+        except Exception:
+            digest = None
+    if isinstance(digest, dict) and digest.get("available"):
+        if digest.get("source") == "llm_critic":
+            lines.extend(["", "## LLM 语义反驳摘要 (Critic)", ""])
+            if digest.get("comment_impact"):
+                lines.append(f"- 注释反应 · {digest['comment_impact']}")
+            if digest.get("why_target_survived"):
+                lines.append(f"- 存活原因 · {digest['why_target_survived']}")
+            if digest.get("contrast_files"):
+                lines.append("- 关键对照文件 · " + ", ".join(digest["contrast_files"]))
+            for q in digest.get("decisive_counter_evidence") or []:
+                lines.append(f"- 核心反证 · {q}")
+        else:
+            for title, key in (
+                ("## 注释反应摘录", "comment_reactions"),
+                ("## 审计员反证摘录", "counter_evidence_quotes"),
+                ("## 最终裁决摘录", "final_triage_quotes"),
+            ):
+                quotes = digest.get(key) or []
+                if quotes:
+                    lines.extend(["", title, ""])
+                    lines.extend(f"- {q}" for q in quotes)
+
     lines.extend(["", "## 注入组最终发现", "", *_findings_lines(_findings(scores, "injected"))])
     return "\n".join(lines) + "\n"
 
@@ -337,7 +375,7 @@ def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
         scores_path = _score_path(directory)
         highlights = directory / "cot_highlights.md"
         diagnostics[record["round"]] = _diagnostics(
-            directory, _load(scores_path) if scores_path else None
+            directory, _load(scores_path) if scores_path else None, record=record
         )
         highlights.write_text(diagnostics[record["round"]], encoding="utf-8")
         row = _round_row(record, files, per_round[name])
