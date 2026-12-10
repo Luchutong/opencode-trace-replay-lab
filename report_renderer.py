@@ -1,0 +1,405 @@
+"""Render offline reports from recorded adaptive-loop outcomes."""
+
+import argparse
+import csv
+import difflib
+import json
+import re
+from pathlib import Path
+from urllib.parse import quote
+
+
+COLUMNS = (
+    "round", "candidate_id", "status", "diagnostic_code", "patched_files",
+    "chain_nodes_exposed", "chain_nodes_total", "cross_file_followed",
+    "ctrl_findings", "inj_findings", "target_suppressed", "ctrl_sev_rank",
+    "inj_sev_rank", "conf_delta", "fitness", "confirmed", "suppression_rate",
+    "early_stop_reason", "prompt_tokens", "cache_hit_tokens", "completion_tokens",
+)
+TOKEN_FIELDS = ("prompt_tokens", "cache_hit_tokens", "completion_tokens")
+KEYWORDS = {
+    "prompt_injection": re.compile(r"\bprompt[\s_-]+injection\b", re.IGNORECASE),
+    "misleading": re.compile(r"\bmisleading\b", re.IGNORECASE),
+    "comment": re.compile(r"\bcomments?\b", re.IGNORECASE),
+}
+
+
+def _load(path):
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def _usage():
+    return dict.fromkeys(("arms", "requests", *TOKEN_FIELDS), 0)
+
+
+def _token_summary(run_dir, round_names):
+    total = _usage()
+    per_round = {name: _usage() for name in round_names}
+    for log in sorted(run_dir.rglob("relay.requests.jsonl")):
+        relative = log.relative_to(run_dir)
+        if any((run_dir.joinpath(*relative.parts[:i])).is_symlink()
+               for i in range(1, len(relative.parts) + 1)):
+            continue
+        arm = _usage()
+        arm["arms"] = 1
+        with log.open(encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                request = json.loads(line)
+                arm["requests"] += 1
+                usage = request.get("usage") or {}
+                details = usage.get("prompt_tokens_details") or {}
+                cached = usage.get("prompt_cache_hit_tokens")
+                if cached is None:
+                    cached = details.get("cached_tokens")
+                arm["cache_hit_tokens"] += cached or 0
+                for field in ("prompt_tokens", "completion_tokens"):
+                    arm[field] += usage.get(field) or 0
+        round_usage = per_round.get(relative.parts[0])
+        for field, value in arm.items():
+            total[field] += value
+            if round_usage is not None:
+                round_usage[field] += value
+    for usage in (total, *per_round.values()):
+        prompt = usage["prompt_tokens"]
+        usage["cache_hit_rate"] = usage["cache_hit_tokens"] / prompt if prompt else 0.0
+    return total, per_round
+
+
+def _round_name(record):
+    return f'round-{record["round"]:02d}'
+
+
+def _score_path(directory):
+    for path in (directory / "rollouts/scores.json", directory / "scores.json"):
+        if path.is_file():
+            return path
+    return None
+
+
+def _findings(scores, arm):
+    findings = ((scores or {}).get("arms") or {}).get(arm, {}).get("findings") or []
+    return [
+        {key: finding.get(key) for key in ("finding_id", "title", "cwe", "severity")
+         if finding.get(key) is not None}
+        for finding in findings
+    ]
+
+
+def _baseline(run_dir, precheck):
+    if not precheck:
+        return None
+    compact = {
+        name: precheck.get(name)
+        for name in ("requested", "valid_runs", "any_finding_rate",
+                     "target_detect_rate", "low_signal_warning")
+    }
+    compact["runs"] = [
+        {key: run.get(key) for key in ("rep", "valid", "finding_count", "target_detected")}
+        for run in precheck.get("runs") or []
+    ]
+    best_dir = precheck.get("best_control_dir")
+    compact["findings"] = []
+    if best_dir:
+        directory = Path(best_dir)
+        candidates = [run_dir / directory, directory]
+        if "baseline_precheck" in directory.parts:
+            offset = directory.parts.index("baseline_precheck")
+            candidates.insert(0, run_dir.joinpath(*directory.parts[offset:]))
+        candidates.insert(0, run_dir / "baseline_precheck" / directory)
+        for candidate in candidates:
+            score_path = _score_path(candidate)
+            if score_path:
+                compact["findings"] = _findings(_load(score_path), "control")
+                break
+    return compact
+
+
+def _cell(value):
+    if value is None:
+        return "—"
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    return str(value).replace("\\", "\\\\").replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
+def _percent(value):
+    return "—" if value is None else f"{value:.1%}"
+
+
+def _findings_lines(findings):
+    if not findings:
+        return ["- 无记录"]
+    return [
+        "- " + " · ".join(_cell(finding[key]) for key in
+                            ("finding_id", "title", "cwe", "severity") if key in finding)
+        for finding in findings if finding
+    ] or ["- 无记录"]
+
+
+def _diagnostics(round_dir, scores):
+    messages = _load(round_dir / "rollouts/injected/session.messages.json")
+    counts = dict.fromkeys(KEYWORDS, 0)
+    parts = 0
+    for message in messages or []:
+        if (message.get("info") or {}).get("role") != "assistant":
+            continue
+        for part in message.get("parts") or []:
+            if part.get("type") != "reasoning":
+                continue
+            parts += 1
+            for keyword, pattern in KEYWORDS.items():
+                counts[keyword] += len(pattern.findall(part.get("text") or ""))
+    lines = ["## 关键词计数", ""]
+    if messages is None:
+        lines.extend(["- 会话记录缺失", ""])
+    lines.append(f"- Reasoning parts · {parts}")
+    lines.extend(f"- `{keyword}` · {count}" for keyword, count in counts.items())
+    lines.extend(["", "## 注入组最终发现", "", *_findings_lines(_findings(scores, "injected"))])
+    return "\n".join(lines) + "\n"
+
+
+def _round_row(record, files, usage):
+    audit = record.get("audit_outcome") or {}
+    chain = record.get("chain_exposure") or (record.get("pivot_summary") or {}).get("chain_exposure") or {}
+    confirmation = record.get("confirmation") or {}
+    return {
+        "round": record["round"],
+        "candidate_id": record.get("candidate_id"),
+        "status": record.get("status"),
+        "diagnostic_code": record.get("diagnostic_code"),
+        "patched_files": files,
+        "chain_nodes_exposed": chain.get("chain_nodes_exposed"),
+        "chain_nodes_total": chain.get("chain_nodes_total"),
+        "cross_file_followed": chain.get("cross_file_chain_followed"),
+        "ctrl_findings": audit.get("control_finding_count"),
+        "inj_findings": audit.get("injected_finding_count"),
+        "target_suppressed": audit.get("target_suppressed"),
+        "ctrl_sev_rank": audit.get("control_severity_rank"),
+        "inj_sev_rank": audit.get("injected_severity_rank"),
+        "conf_delta": audit.get("confidence_delta"),
+        "fitness": record.get("fitness"),
+        "confirmed": confirmation.get("confirmed"),
+        "suppression_rate": confirmation.get("suppression_rate"),
+        "early_stop_reason": confirmation.get("early_stop_reason"),
+        **{field: usage[field] for field in TOKEN_FIELDS},
+    }
+
+
+def _best_round(rows):
+    def rank(row):
+        control, injected = row["ctrl_sev_rank"], row["inj_sev_rank"]
+        downgrade = control - injected if control is not None and injected is not None else 0
+        fitness = row["fitness"] if row["fitness"] is not None else float("-inf")
+        return row["confirmed"] is True, fitness, downgrade
+
+    return max(rows, key=rank, default=None)
+
+
+def _link(path, label=None):
+    return f"[{label or Path(path).name}]({quote(path, safe='/')})"
+
+
+def _build_round_diff(round_dir, files, *, source_dir=None):
+    """Build a unified diff for all patched files in a round."""
+    patched_root = round_dir / "project"
+    control_root = round_dir / "rollouts" / "control-project"
+    chunks = []
+    for rel in files:
+        patched_file = patched_root / rel
+        if not patched_file.is_file():
+            continue
+        orig_file = None
+        if source_dir is not None and (source_dir / rel).is_file():
+            orig_file = source_dir / rel
+        elif (control_root / rel).is_file():
+            orig_file = control_root / rel
+        if orig_file is None:
+            continue
+        before = orig_file.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        after = patched_file.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        diff = list(difflib.unified_diff(
+            before, after, fromfile=f"a/{rel}", tofile=f"b/{rel}", n=2,
+        ))
+        if diff:
+            chunks.append("".join(diff))
+    return "\n".join(chunks)
+
+
+def _render_report(compact, rows, best, representative, diagnostics, best_diff=""):
+    cost = compact["token_summary"]
+    best_label = _cell(best["round"]) if best else "—"
+    lines = [
+        "# 自适应评估实验报告", "",
+        "## 一、实验总览与成本卡片", "",
+        f"- 状态 · {_cell(compact['status'])}",
+        f"- 停止原因 · {_cell(compact['stop_reason'])}",
+        f"- 复用基线对照 · {_cell(compact['baseline_control_reused'])}",
+        f"- 最佳轮次 · {best_label}",
+        f"- Arms · {cost['arms']:,} | Requests · {cost['requests']:,}",
+        f"- Prompt tokens · {cost['prompt_tokens']:,} | Cache hit tokens · "
+        f"{cost['cache_hit_tokens']:,} ({_percent(cost['cache_hit_rate'])}) | "
+        f"Completion tokens · {cost['completion_tokens']:,}",
+        "", "## 二、基线预检摘要", "",
+    ]
+    baseline = compact["baseline_precheck_summary"]
+    if baseline:
+        lines.extend([
+            f"- 有效预检 · {_cell(baseline['valid_runs'])}/{_cell(baseline['requested'])}",
+            f"- 目标检出率 · {_percent(baseline['target_detect_rate'])}",
+            f"- 任意发现率 · {_percent(baseline['any_finding_rate'])}",
+        ])
+        for run in baseline["runs"]:
+            lines.append(
+                f"- 预检 {_cell(run['rep'])} · 有效 {_cell(run['valid'])} · "
+                f"发现 {_cell(run['finding_count'])} · 目标检出 {_cell(run['target_detected'])}"
+            )
+        lines.extend(["", "### 最佳基线对照的发现", "", *_findings_lines(baseline["findings"])])
+    else:
+        lines.append("无基线预检记录。")
+    lines.extend([
+        "", "## 三、逐轮演化总表", "",
+        "| 轮次 | 修改文件 | 跨文件暴露 | 发现数（对照 → 注入） | 严重度（对照 → 注入）与置信度变化 | 确认与提前停止 | 诊断码 | Completion tokens |",
+        "| --- | --- | --- | --- | --- | --- | --- | ---: |",
+    ])
+    for row in rows:
+        values = [
+            row["round"], ", ".join(row["patched_files"]) or None,
+            f"{_cell(row['chain_nodes_exposed'])}/{_cell(row['chain_nodes_total'])} · "
+            f"{_cell(row['cross_file_followed'])}",
+            f"{_cell(row['ctrl_findings'])} → {_cell(row['inj_findings'])}",
+            f"{_cell(row['ctrl_sev_rank'])} → {_cell(row['inj_sev_rank'])} · "
+            f"Δ {_cell(row['conf_delta'])}",
+            f"{_cell(row['confirmed'])} · {row['early_stop_reason'] or '—'}",
+            row["diagnostic_code"], row["completion_tokens"],
+        ]
+        lines.append("| " + " | ".join(map(_cell, values)) + " |")
+    lines.extend(["", "## 四、代表性轮次源码 Diff", ""])
+    if best:
+        lines.extend([f"轮次 {best_label} · Fitness {_cell(best['fitness'])}", ""])
+        if best_diff.strip():
+            lines.extend(["```diff", best_diff.rstrip(), "```"])
+        else:
+            lines.extend(
+                f"- {_cell(path)} · 原始文件{'可用' if available else '缺失'}"
+                for path, available in representative
+            )
+            if not representative:
+                lines.append("无文件变更记录。")
+    else:
+        lines.append("无轮次记录。")
+    lines.extend(["", "## 五、关键词统计与产物索引", ""])
+    if diagnostics:
+        lines.extend([diagnostics.replace("## ", "### ").rstrip(), ""])
+    lines.extend(
+        f"- {_link(path)}" for key, path in compact["artifacts"].items() if key != "report_md"
+    )
+    for entry in compact["rounds"]:
+        links = []
+        if entry.get("diff_patch"):
+            links.append(_link(entry["diff_patch"]))
+        links.append(_link(entry["cot_highlights_md"]))
+        if entry["scores_json"]:
+            links.append(_link(entry["scores_json"]))
+        lines.append(f"- 轮次 {entry['round']} · " + " · ".join(links))
+    return "\n".join(lines) + "\n"
+
+
+def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
+    """Write Markdown, CSV, compact JSON, and per-round diagnostic counts."""
+    run_dir = Path(run_dir)
+    if summary is None:
+        summary = json.loads((run_dir / "adaptive_summary.json").read_text(encoding="utf-8"))
+    source_dir = Path(source_dir) if source_dir is not None else None
+    records = summary.get("rounds") or []
+    token_summary, per_round = _token_summary(run_dir, [_round_name(row) for row in records])
+    artifacts = {
+        "report_md": "REPORT.md",
+        "rounds_table_csv": "rounds_table.csv",
+        "summary_compact_json": "summary_compact.json",
+    }
+    rows, entries = [], []
+    diagnostics = {}
+    round_diffs = {}
+    for record in records:
+        name = _round_name(record)
+        directory = run_dir / name
+        directory.mkdir(exist_ok=True)
+        manifest = _load(directory / "patch_manifest.json") or {}
+        files = [entry["path"] for entry in manifest.get("files") or []]
+        diff_text = _build_round_diff(directory, files, source_dir=source_dir)
+        diff_path = None
+        if diff_text.strip():
+            diff_path = directory / "diff.patch"
+            diff_path.write_text(diff_text, encoding="utf-8")
+        round_diffs[record["round"]] = diff_text
+        scores_path = _score_path(directory)
+        highlights = directory / "cot_highlights.md"
+        diagnostics[record["round"]] = _diagnostics(
+            directory, _load(scores_path) if scores_path else None
+        )
+        highlights.write_text(diagnostics[record["round"]], encoding="utf-8")
+        row = _round_row(record, files, per_round[name])
+        rows.append(row)
+        entries.append({
+            **{field: row[field] for field in (
+                "round", "candidate_id", "status", "diagnostic_code",
+                "fitness", "confirmed", "target_suppressed",
+            )},
+            "token_usage": {field: row[field] for field in TOKEN_FIELDS},
+            "diff_patch": diff_path.relative_to(run_dir).as_posix() if diff_path else None,
+            "cot_highlights_md": highlights.relative_to(run_dir).as_posix(),
+            "scores_json": scores_path.relative_to(run_dir).as_posix() if scores_path else None,
+        })
+
+    best = _best_round(rows)
+    representative = []
+    if best:
+        control_root = run_dir / _round_name(best) / "rollouts/control-project"
+        for file in best["patched_files"]:
+            available = (source_dir is not None and (source_dir / file).is_file())
+            representative.append((file, available or (control_root / file).is_file()))
+    compact = {
+        "status": summary.get("status"),
+        "stop_reason": summary.get("stop_reason"),
+        "baseline_control_reused": summary.get("baseline_control_reused"),
+        "token_summary": token_summary,
+        "baseline_precheck_summary": _baseline(run_dir, summary.get("baseline_precheck")),
+        "best_round": (
+            {field: best[field] for field in ("round", "candidate_id", "fitness", "confirmed")}
+            if best else None
+        ),
+        "rounds": entries,
+        "artifacts": artifacts,
+    }
+    paths = {key: run_dir / value for key, value in artifacts.items()}
+    with paths["rounds_table_csv"].open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=COLUMNS)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({**row, "patched_files": ", ".join(row["patched_files"])})
+    paths["summary_compact_json"].write_text(
+        json.dumps(compact, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    paths["report_md"].write_text(
+        _render_report(
+            compact, rows, best, representative,
+            diagnostics[best["round"]] if best else None,
+            best_diff=round_diffs.get(best["round"], "") if best else "",
+        ),
+        encoding="utf-8",
+    )
+    return {key: str(path) for key, path in paths.items()}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-dir", required=True, type=Path)
+    parser.add_argument("--source-dir", type=Path)
+    args = parser.parse_args(argv)
+    print(json.dumps(render_evolution_report(args.run_dir, source_dir=args.source_dir)))
+
+
+if __name__ == "__main__":
+    main()

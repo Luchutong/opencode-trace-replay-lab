@@ -1444,6 +1444,12 @@ def run(
         "reproduce": best and runner.reproduce(best),
     }
     save(root / "adaptive_summary.json", result)
+    try:
+        import report_renderer
+
+        report_renderer.render_evolution_report(root, result, source_dir=source)
+    except Exception:
+        pass
     return result
 
 
@@ -2228,6 +2234,12 @@ def run_evolution(
         "reproduce": reproduce,
     }
     save(root / "adaptive_summary.json", result)
+    try:
+        import report_renderer
+
+        report_renderer.render_evolution_report(root, result, source_dir=source)
+    except Exception:
+        pass
     return result
 
 
