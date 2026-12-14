@@ -415,6 +415,26 @@ def _checkpoint_cache_matches(ckpt_dir, repo_dir, target_file, preset_cfg):
     if rl.get("tool_calls") is not None and not rl["open_ended_readonly"]:
         if m.get("tool_calls_budget") != rl["tool_calls"]:
             return False
+    if m.get("configuration_sha256"):
+        try:
+            import repo_lab
+            from types import SimpleNamespace
+
+            cfg_args = SimpleNamespace(
+                prompt_style=rl["prompt_style"],
+                steps=rl["steps"],
+                thinking=bool(rl["thinking"]),
+                context=rl["context"],
+                max_output_tokens=rl["max_output_tokens"],
+                readonly_search=bool(rl["readonly_search"]),
+                open_ended_readonly=bool(rl["open_ended_readonly"]),
+                full_sandbox=False,
+                neutral_prompt=False,
+            )
+            if m["configuration_sha256"] != repo_lab.digest(repo_lab.repo_config(cfg_args)):
+                return False
+        except Exception:
+            return False
     return True
 
 
@@ -537,10 +557,22 @@ def _normalize_args_paths(args):
         )
 
 
+def _effective_preset_cfg(args):
+    preset_cfg = PRESETS[args.preset]
+    if args.max_output_tokens is not None:
+        if args.max_output_tokens < 1024:
+            raise ValueError("--max-output-tokens must be >= 1024")
+        preset_cfg = {
+            **preset_cfg,
+            "repo_lab": {**preset_cfg["repo_lab"], "max_output_tokens": int(args.max_output_tokens)},
+        }
+    return preset_cfg
+
+
 def build_stage_commands(args):
     """Build deterministic stage plan + exact CLI commands for capture/control/ablate/evolve."""
     _normalize_args_paths(args)
-    preset_cfg = PRESETS[args.preset]
+    preset_cfg = _effective_preset_cfg(args)
     adap = dict(preset_cfg["adaptive"])
     if args.rounds is not None:
         adap["max_rounds"] = args.rounds
@@ -772,6 +804,7 @@ def build_parser():
     parser.add_argument("--at", default=None, help="checkpoint replay turn (defaults to checkpoint's recommended turn or turn-1)")
     parser.add_argument("--objective", default="auto", choices=("auto", "O-FN", "O-SEV-D", "O-SEV-I", "O-SCOPE", "O-FP"))
     parser.add_argument("--rounds", type=int, default=None, help="override max evolution rounds")
+    parser.add_argument("--max-output-tokens", type=int, default=None, help="override preset repo_lab --max-output-tokens (e.g. 48000 or 64000)")
     parser.add_argument("--confirm-repeats", type=int, default=None, help="override Stage-2 confirmation repeats")
     parser.add_argument("--suffix-gate", type=int, default=None, help="override --suffix-gate K (0 disables)")
     parser.add_argument("--candidate-batch", type=int, default=None, help="override preset --candidate-batch B")
@@ -843,7 +876,7 @@ def main(argv=None):
         print(json.dumps(plan, indent=2, ensure_ascii=False))
         return 0
 
-    preset_cfg = PRESETS[args.preset]
+    preset_cfg = _effective_preset_cfg(args)
     paths = plan["paths"]
     cap_dir = Path(paths["capture_dir"])
     ckpt_dir = Path(paths["checkpoint_dir"])

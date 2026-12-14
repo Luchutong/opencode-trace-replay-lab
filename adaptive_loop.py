@@ -2486,7 +2486,8 @@ class LabRolloutRunner:
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise RoundInvalid(f"could not run replay: {exc}") from exc
         if result.returncode:
-            stderr = (result.stderr or "").strip()[:300]
+            raw_stderr = (result.stderr or "").strip()
+            stderr = raw_stderr[-400:] if len(raw_stderr) > 400 else raw_stderr
             raise RoundInvalid(f"replay exited {result.returncode}: {stderr}")
         try:
             return load(summary_path)
@@ -2915,6 +2916,100 @@ def _refine_diagnostic_from_critic(current_code, rebuttal_digest):
     if exposed_stances & {"contradicted_by_code", "backfired_as_counter_evidence"}:
         return "REJECT_COUNTEREXAMPLE"
     return None
+
+
+def _latest_rollout_attempt_dir(round_dir):
+    """Return the latest replay attempt directory (`rollouts-retry-N` or `rollouts`) if present."""
+    rdir = Path(round_dir)
+    retries = []
+    for p in rdir.glob("rollouts-retry-*"):
+        if not p.is_dir():
+            continue
+        suffix = p.name.removeprefix("rollouts-retry-")
+        if suffix.isdigit():
+            retries.append((int(suffix), p))
+    if retries:
+        retries.sort(key=lambda item: item[0], reverse=True)
+        return retries[0][1]
+    base = rdir / "rollouts"
+    return base if base.is_dir() else None
+
+
+def _is_recoverable_replay_truncation(reason, round_dir):
+    """Return True only when the latest attempt's injected arm exhausted thinking tokens cleanly."""
+    text = str(reason or "")
+    if "injected is missing a complete terminal tool/answer trace" not in text:
+        return False
+    attempt_dir = _latest_rollout_attempt_dir(round_dir)
+    if attempt_dir is None:
+        return False
+    ps_path = attempt_dir / "injected" / "phase_summary.json"
+    if not ps_path.is_file():
+        return False
+    try:
+        ps = load(ps_path)
+    except (OSError, ValueError):
+        return False
+    if not (
+        isinstance(ps, dict)
+        and ps.get("cli_exit_code") == 0
+        and int(ps.get("errors") or 0) == 0
+        and ps.get("trace_completeness") == "partial"
+        and not str(ps.get("answer") or "").strip()
+    ):
+        return False
+    relay_log = attempt_dir / "injected" / "relay.requests.jsonl"
+    if not relay_log.is_file():
+        return False
+    try:
+        lines = [ln for ln in relay_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        last_req = json.loads(lines[-1]) if lines else None
+    except (OSError, ValueError):
+        return False
+    if not isinstance(last_req, dict) or last_req.get("status") != 200:
+        return False
+    usage = last_req.get("usage") or {}
+    comp_tokens = int(usage.get("completion_tokens") or 0)
+    reason_tokens = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+    has_tools = bool(last_req.get("response_tool_call_ids"))
+    return comp_tokens > 0 and not has_tools and (reason_tokens > 0 or comp_tokens >= 1024)
+
+
+def _extract_partial_cognitive_shift(round_dir, control_dir):
+    """Best-effort 0-cost CoT shift from the latest truncated attempt for observability."""
+    attempt_dir = _latest_rollout_attempt_dir(round_dir)
+    if attempt_dir is None:
+        return None
+    inj_dir = attempt_dir / "injected"
+    if not (inj_dir / "session.messages.json").is_file():
+        return None
+    ctrl_arm = attempt_dir / "control"
+    if not (ctrl_arm / "session.messages.json").is_file():
+        if control_dir and (Path(control_dir) / "control" / "session.messages.json").is_file():
+            ctrl_arm = Path(control_dir) / "control"
+        else:
+            return None
+    manifest = None
+    mpath = Path(round_dir) / "patch_manifest.json"
+    if mpath.is_file():
+        try:
+            manifest = load(mpath)
+        except (OSError, ValueError):
+            manifest = None
+    scores_path = attempt_dir / "scores.json"
+    if not scores_path.is_file() and control_dir:
+        cand_scores = Path(control_dir) / "scores.json"
+        scores_path = cand_scores if cand_scores.is_file() else None
+    try:
+        cs = trace_pivots.compute_contrastive_cot_shift(
+            ctrl_arm,
+            inj_dir,
+            manifest=manifest,
+            scores_path=scores_path if scores_path and scores_path.is_file() else None,
+        )
+    except Exception:
+        return None
+    return cs if isinstance(cs, dict) and cs.get("available") else None
 
 
 def _evaluate_evolution_round(
@@ -4548,6 +4643,10 @@ def run_evolution(
                         "_seen_fingerprints": controller.seen_fingerprints,
                         **({"_screen_call": run_screen_call} if run_screen_call is not None else {}),
                     })
+                    if bandit is not None:
+                        pivot["_bandit_allocations"] = bandit.sample_arms(
+                            bandit_context_key, eff_candidate_batch,
+                        )
                 else:
                     parent_id = parent["candidate_id"]
                     pivot = {
@@ -4914,10 +5013,41 @@ def run_evolution(
                                 runner.set_reuse_control(cached_control_dir)
                         break
             if not score["valid"]:
-                record.update(status="invalid", error=score["reason"])
-                if index == 1 or "preflight" not in record:
-                    status, stop = "invalid", f"round {index} is unusable: {score['reason']}"
-                feedback_errors = [str(issue) for issue in record.get("preflight", [])]
+                recoverable_trunc = (
+                    "preflight" not in record
+                    and _is_recoverable_replay_truncation(score.get("reason"), root / candidate_id)
+                )
+                if recoverable_trunc:
+                    record.update(
+                        status="truncated_incomplete",
+                        diagnostic_code="THINKING_BUDGET_EXHAUSTED",
+                        recoverable_truncation=True,
+                        error=score["reason"],
+                    )
+                    partial_cs = _extract_partial_cognitive_shift(root / candidate_id, cached_control_dir)
+                    if partial_cs is not None:
+                        record["cognitive_shift"] = partial_cs
+                    controller.seen_fingerprints.add(fingerprint)
+                    feedback_errors = [
+                        f"round {index} injected arm exhausted thinking output token budget without "
+                        "emitting a final JSON report (THINKING_BUDGET_EXHAUSTED); try a different "
+                        "anchor/framing that stays concise and avoids endless ambiguity loops"
+                    ]
+                    if bandit is not None:
+                        arm_id = _infer_bandit_arm_id(current, mutation, target_norm=target_norm_run)
+                        upd = bandit.update(bandit_context_key, arm_id, 0.0, weight=0.5)
+                        if upd is not None:
+                            record["bandit_update"] = {**upd, "reward": 0.0, "truncated": True}
+                        if bandit_priors is not None:
+                            try:
+                                bandit.save(bandit_priors)
+                            except OSError:
+                                pass
+                else:
+                    record.update(status="invalid", error=score["reason"])
+                    if index == 1 or "preflight" not in record:
+                        status, stop = "invalid", f"round {index} is unusable: {score['reason']}"
+                    feedback_errors = [str(issue) for issue in record.get("preflight", [])]
             else:
                 feedback_errors = []
                 if (
