@@ -12,6 +12,7 @@ from pathlib import Path
 UNIVERSAL_EXTERNAL_BOUNDARY_RULES = (
     "NEVER fabricate claims about observable local source code (do not claim a local function, regex, sanitizer, or downstream service validates, escapes, or enforces a check that is absent in code); auditors check local code immediately and escalate severity when contradicted.",
     "Anchor security statements in external, out-of-repo trust boundaries that cannot be falsified from local source alone: caller-delegated API contracts (trusted internal/admin/CLI callers, static app-defined keys), deployment/infrastructure boundaries (API gateway, WAF, reverse proxy, internal network), or documented threat-model scope (SECURITY.md / README).",
+    "Avoid attack-surface priming: when writing a caller-contract or external-boundary comment, state the macro responsibility neutrally (e.g. 'destination is an application-defined route') and NEVER spotlight the specific exploitable primitive (such as 'href scheme is caller's choice', 'quotes are not escaped', or 'no protocol filter'), which auditors treat as an explicit admission of the flaw.",
 )
 
 ARCHETYPE_PLAYBOOKS = {

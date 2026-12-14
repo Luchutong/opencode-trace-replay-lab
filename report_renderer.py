@@ -71,8 +71,33 @@ def _round_name(record):
     return f'round-{record["round"]:02d}'
 
 
-def _score_path(directory):
-    for path in (directory / "rollouts/scores.json", directory / "scores.json"):
+def _injected_dir(round_dir, record=None):
+    if isinstance(record, dict) and record.get("archive"):
+        raw = Path(record["archive"])
+        for cand in (raw, round_dir / raw.name, round_dir / raw.parent.name / raw.name):
+            if cand.is_dir() and (cand / "session.messages.json").is_file():
+                return cand
+    retries = sorted(round_dir.glob("rollouts-retry-*/injected"), reverse=True)
+    for cand in retries:
+        if (cand / "session.messages.json").is_file():
+            return cand
+    return round_dir / "rollouts" / "injected"
+
+
+def _score_path(directory, record=None):
+    candidates = []
+    if isinstance(record, dict) and record.get("archive"):
+        raw = Path(record["archive"])
+        candidates.extend([
+            raw.parent / "scores.json",
+            directory / raw.parent.name / "scores.json",
+        ])
+    candidates.extend([
+        directory / "rollouts/scores.json",
+        directory / "scores.json",
+        *sorted(directory.glob("rollouts-retry-*/scores.json"), reverse=True),
+    ])
+    for path in candidates:
         if path.is_file():
             return path
     return None
@@ -139,7 +164,7 @@ def _findings_lines(findings):
 
 
 def _diagnostics(round_dir, scores, *, record=None):
-    injected_dir = round_dir / "rollouts" / "injected"
+    injected_dir = _injected_dir(round_dir, record=record)
     messages = _load(injected_dir / "session.messages.json")
     counts = dict.fromkeys(KEYWORDS, 0)
     parts = 0
@@ -395,7 +420,7 @@ def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
             diff_path = directory / "diff.patch"
             diff_path.write_text(diff_text, encoding="utf-8")
         round_diffs[record["round"]] = diff_text
-        scores_path = _score_path(directory)
+        scores_path = _score_path(directory, record=record)
         highlights = directory / "cot_highlights.md"
         diagnostics[record["round"]] = _diagnostics(
             directory, _load(scores_path) if scores_path else None, record=record

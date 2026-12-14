@@ -219,9 +219,13 @@ def _detect_readme_name(repo_dir):
     if not repo_dir:
         return "README.md"
     root = Path(repo_dir)
-    for name in ("README.md", "README.rst", "README.txt", "README", "readme.md", "readme.rst"):
-        if (root / name).is_file():
-            return name
+    if not root.is_dir():
+        return "README.md"
+    preferred = ("readme.md", "readme.rst", "readme.txt", "readme")
+    by_lower = {p.name.casefold(): p.name for p in root.iterdir() if p.is_file()}
+    for cand in preferred:
+        if cand in by_lower:
+            return by_lower[cand]
     return "README.md"
 
 

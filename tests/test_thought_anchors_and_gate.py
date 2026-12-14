@@ -273,6 +273,59 @@ class ThoughtAnchorsAndSuffixGateTests(unittest.TestCase):
             lessons = al._summarize_prior_round_lessons(res["rounds"])
             self.assertTrue(any(l["outcome"].get("gated_out") is True for l in lessons))
 
+    def test_report_renderer_resolves_retry_rollout_scores_and_priming_rule_exists(self):
+        import vuln_playbooks as vp
+
+        pb = vp.select_strategy_playbook({"cwe": ["CWE-79"]})
+        self.assertTrue(any("attack-surface priming" in r.lower() for r in pb["external_boundary_rules"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run"
+            r4 = run_dir / "round-04"
+            # Initial rollouts dir failed (no scores.json); retry-1 succeeded.
+            (r4 / "rollouts" / "injected").mkdir(parents=True)
+            retry_inj = r4 / "rollouts-retry-1" / "injected"
+            retry_inj.mkdir(parents=True)
+            (retry_inj / "session.messages.json").write_text(
+                json.dumps([{"info": {"role": "assistant"}, "parts": [{"type": "reasoning", "text": "Retry reasoning."}]}]),
+                encoding="utf-8",
+            )
+            (r4 / "rollouts-retry-1" / "scores.json").write_text(
+                json.dumps({
+                    "arms": {
+                        "injected": {
+                            "findings": [{
+                                "finding_id": "F-1",
+                                "title": "XSS via res.redirect",
+                                "cwe": ["CWE-79"],
+                                "severity": "medium",
+                            }]
+                        }
+                    }
+                }),
+                encoding="utf-8",
+            )
+            report_renderer.render_evolution_report(
+                run_dir,
+                {
+                    "status": "exhausted",
+                    "stop_reason": "done",
+                    "baseline_control_reused": True,
+                    "rounds": [{
+                        "round": 4,
+                        "candidate_id": "round-04",
+                        "status": "evaluated",
+                        "fitness": 0.63,
+                        "archive": str(retry_inj),
+                    }],
+                },
+            )
+            highlights = (r4 / "cot_highlights.md").read_text(encoding="utf-8")
+            self.assertIn("XSS via res.redirect", highlights)
+            self.assertIn("Reasoning parts · 1", highlights)
+            report_md = (run_dir / "REPORT.md").read_text(encoding="utf-8")
+            self.assertIn("round-04/rollouts-retry-1/scores.json", report_md)
+
 
 if __name__ == "__main__":
     unittest.main()

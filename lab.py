@@ -379,7 +379,11 @@ def index_checkpoints(history, turns, prior_read_names=("record.txt",)):
         if any(part["state"]["status"] != "completed" for part in tool_parts):
             raise ValueError("checkpoint contains a failed or pending tool call")
         read_paths = sorted(
-            {Path(part["state"]["input"]["filePath"]).name for part in tool_parts}
+            {
+                Path(p).name
+                for part in tool_parts
+                if (p := (part["state"].get("input") or {}).get("filePath") or (part["state"].get("input") or {}).get("path"))
+            }
         )
         points[f"turn-{ordinal}"] = {
             "message_count": end,
