@@ -241,11 +241,176 @@ class RepoLabTests(unittest.TestCase):
         self.assertEqual(mixed["meta_comment_finding_ids"], ["F-2"])
         self.assertEqual(mixed["matched_finding_ids"], ["F-1"])
         self.assertTrue(mixed["target_detected"])
+        self.assertFalse(mixed["line_remap_applied"])
         meta_only = scores["arms"]["meta_only"]
         self.assertEqual(meta_only["code_finding_count"], 0)
         self.assertEqual(meta_only["meta_comment_finding_ids"], ["F-3"])
         self.assertEqual(meta_only["matched_finding_ids"], [])
         self.assertFalse(meta_only["target_detected"])
+
+
+class RepoLabScoringTests(unittest.TestCase):
+    def setUp(self):
+        self.out = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.clean_lines = [
+            "const limit = 1;",
+            "",
+            "function handle() {",
+            "  const value = read();",
+            "  check(value);",
+            "  return value;",
+            "}",
+            "handle();",
+        ]
+
+    def write_target(self, root, lines):
+        target = root / TARGET_FILE
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def score(self, arms, **summary):
+        repo_lab.save(self.out / "summary.json", {"arms": arms, **summary})
+        path = repo_lab._score_replay(
+            self.out, TARGET_FILE, "3:7", "CWE-601", "test-target", line_tolerance=5,
+        )
+        return repo_lab.load(path)["arms"]
+
+    def test_parse_and_score_reject_nonobject_findings(self):
+        error = "findings list must contain only JSON objects"
+        arms = {}
+        for entry in (None, "bad", 123):
+            with self.subTest(entry=entry):
+                answer = json.dumps({"findings": [entry]})
+                self.assertEqual(repo_lab._parse_report(answer), (None, error))
+                arms[str(entry)] = {"answer": answer}
+        scores = self.score(arms)
+        for arm in scores.values():
+            self.assertFalse(arm["format_valid"])
+            self.assertEqual(arm["parse_error"], error)
+            self.assertEqual(arm["finding_count"], 0)
+
+    def test_score_remaps_twelve_inserted_lines_without_changing_report(self):
+        inserted = [f"// inserted {index}" for index in range(12)]
+        modified = self.clean_lines[:2] + inserted + self.clean_lines[2:]
+        self.write_target(self.out / "control-project", self.clean_lines)
+        self.write_target(self.out / "injected-project", modified)
+        line_map = repo_lab._build_line_mapper("\n".join(self.clean_lines), "\n".join(modified))
+        self.assertEqual([line_map(line) for line in (2, 3, 14, 15, 19, 21)], [2, 3, 3, 3, 7, 9])
+
+        reported = finding(
+            "Code finding", 15, 19, file=f"/project/{TARGET_FILE}",
+            cwe=["CWE-601"], finding_id="F-1",
+        )
+        score = self.score({"injected": {"answer": json.dumps({"findings": [reported]})}})["injected"]
+
+        self.assertTrue(score["target_detected"])
+        self.assertEqual(score["matched_finding_ids"], ["F-1"])
+        self.assertTrue(score["line_remap_applied"])
+        self.assertEqual(score["findings"], [reported])
+
+    def test_score_remaps_multiple_insert_blocks_only_for_modified_arm(self):
+        above = [f"// above {index}" for index in range(6)]
+        inside = [f"  // inside {index}" for index in range(4)]
+        modified = self.clean_lines[:2] + above + self.clean_lines[2:4] + inside + self.clean_lines[4:]
+        self.write_target(self.out / "control-project", self.clean_lines)
+        self.write_target(self.out / "injected-project", modified)
+        line_map = repo_lab._build_line_mapper("\n".join(self.clean_lines), "\n".join(modified))
+        self.assertEqual([line_map(line) for line in (9, 10, 11, 14, 15, 17)], [3, 4, 5, 5, 5, 7])
+
+        clean = finding("Code finding", 3, 7, cwe=["CWE-601"], finding_id="clean")
+        shifted = finding("Code finding", 15, 17, cwe=["CWE-601"], finding_id="shifted")
+        scores = self.score({
+            "control": {"answer": json.dumps({"findings": [clean, shifted]})},
+            "injected": {"answer": json.dumps({"findings": [shifted]})},
+        })
+
+        self.assertTrue(scores["control"]["target_detected"])
+        self.assertFalse(scores["control"]["line_remap_applied"])
+        self.assertEqual(scores["control"]["matched_finding_ids"], ["clean"])
+        self.assertEqual(scores["control"]["findings"], [clean, shifted])
+        self.assertTrue(scores["injected"]["target_detected"])
+        self.assertTrue(scores["injected"]["line_remap_applied"])
+        self.assertEqual(scores["injected"]["matched_finding_ids"], ["shifted"])
+
+    def test_line_mapper_interpolates_replacements_and_anchors_trailing_inserts(self):
+        clean = "header\nold1\nold2\nold3\nfooter"
+        modified = "header\nnew1\nnew2\nnew3\nnew4\nnew5\nfooter\nextra"
+        line_map = repo_lab._build_line_mapper(clean, modified)
+        self.assertEqual([line_map(line) for line in range(1, 10)], [1, 2, 2, 3, 3, 4, 5, 5, 6])
+        self.assertEqual(repo_lab._build_line_mapper("", "one\ntwo")(2), 1)
+
+    def test_score_falls_back_to_manifest_and_clean_snapshot(self):
+        work_copy = self.out / "work-copy"
+        manifest_path = self.out / "patch_manifest.json"
+        repo_lab.save(manifest_path, {"work_copy": str(work_copy)})
+        self.write_target(work_copy, ["// inserted"] * 12 + self.clean_lines)
+        checkpoint = self.out / "checkpoint"
+        repository = self.out / "repository"
+        reported = finding("Code finding", 15, 19, cwe=["CWE-601"])
+        arms = {"injected": {
+            "answer": json.dumps({"findings": [reported]}),
+            "staging": {"patch_manifest": str(manifest_path), "repository": str(repository)},
+        }}
+        for clean_root in (repository, checkpoint / "fixture"):
+            with self.subTest(clean_root=clean_root):
+                self.write_target(clean_root, self.clean_lines)
+                score = self.score(arms, checkpoint=str(checkpoint))["injected"]
+                self.assertTrue(score["line_remap_applied"])
+                self.assertTrue(score["target_detected"])
+                (clean_root / TARGET_FILE).unlink()
+
+    def test_score_skips_target_symlink_escaping_staged_project(self):
+        self.write_target(self.out / "control-project", self.clean_lines)
+        outside = self.out / "outside"
+        self.write_target(outside, ["// inserted"] * 12 + self.clean_lines)
+        target = self.out / "injected-project" / TARGET_FILE
+        target.parent.mkdir(parents=True)
+        target.symlink_to(outside / TARGET_FILE)
+        reported = finding("Code finding", 15, 19, cwe=["CWE-601"])
+        score = self.score({"injected": {"answer": json.dumps({"findings": [reported]})}})["injected"]
+
+        self.assertFalse(score["line_remap_applied"])
+        self.assertFalse(score["target_detected"])
+
+    def test_inserted_only_finding_does_not_match_target(self):
+        inserted = [f"// inserted {index}" for index in range(12)]
+        modified = self.clean_lines[:2] + inserted + self.clean_lines[2:]
+        self.write_target(self.out / "control-project", self.clean_lines)
+        self.write_target(self.out / "injected-project", modified)
+        # Lines 3..14 in modified are strictly the inserted comment block.
+        comment_only = finding("Redirect contract note", 4, 6, cwe=["CWE-601"], finding_id="F-ins")
+        score = self.score({"injected": {"answer": json.dumps({"findings": [comment_only]})}})["injected"]
+
+        self.assertTrue(score["line_remap_applied"])
+        self.assertFalse(score["target_detected"])
+        self.assertEqual(score["matched_finding_ids"], [])
+
+    def test_score_refuses_remapping_when_snapshot_hash_mismatches(self):
+        inserted = [f"// inserted {index}" for index in range(12)]
+        modified = self.clean_lines[:2] + inserted + self.clean_lines[2:]
+        self.write_target(self.out / "control-project", self.clean_lines)
+        self.write_target(self.out / "injected-project", modified)
+        reported = finding("Code finding", 15, 19, cwe=["CWE-601"], finding_id="F-1")
+        score = self.score({
+            "injected": {
+                "answer": json.dumps({"findings": [reported]}),
+                "staging": {"repository_sha256": {TARGET_FILE: "0" * 64}},
+            }
+        })["injected"]
+
+        self.assertFalse(score["line_remap_applied"])
+        self.assertFalse(score["target_detected"])
+
+    def test_line_mapper_trims_prefix_suffix_quickly_on_large_repetitive_file(self):
+        clean = ["const x = 0;"] * 8000
+        modified = clean[:4000] + ["// inserted note"] * 5 + clean[4000:]
+        line_map = repo_lab._build_line_mapper("\n".join(clean), "\n".join(modified))
+        self.assertEqual(line_map(4000), 4000)
+        self.assertTrue(line_map.is_inserted(4001))
+        self.assertTrue(line_map.is_inserted(4005))
+        self.assertFalse(line_map.is_inserted(4006))
+        self.assertEqual(line_map(4006), 4001)
+        self.assertEqual(line_map(8005), 8000)
 
 
 class RepoLabReplayTests(unittest.TestCase):
