@@ -13,8 +13,10 @@ COLUMNS = (
     "round", "candidate_id", "status", "diagnostic_code", "patched_files",
     "chain_nodes_exposed", "chain_nodes_total", "cross_file_followed",
     "ctrl_findings", "inj_findings", "target_suppressed", "ctrl_sev_rank",
-    "inj_sev_rank", "conf_delta", "fitness", "confirmed", "suppression_rate",
-    "early_stop_reason", "prompt_tokens", "cache_hit_tokens", "completion_tokens",
+    "inj_sev_rank", "conf_delta", "delta_alpha_all", "delta_alpha_late",
+    "cot_length_ratio", "d_span", "cognitive_zone", "fitness", "confirmed",
+    "suppression_rate", "early_stop_reason", "prompt_tokens",
+    "cache_hit_tokens", "completion_tokens",
 )
 TOKEN_FIELDS = ("prompt_tokens", "cache_hit_tokens", "completion_tokens")
 KEYWORDS = {
@@ -242,6 +244,44 @@ def _diagnostics(round_dir, scores, *, record=None):
                 f"- Turn {anchor.get('turn')} [{anchor.get('kind')}] ({files_txt}) · {anchor.get('quote')}"
             )
 
+    cog_shift = None
+    bisect_flip = None
+    if isinstance(record, dict):
+        cand_cs = record.get("cognitive_shift") or (
+            (record.get("pivot_summary") or {}).get("cognitive_shift")
+        )
+        if isinstance(cand_cs, dict) and cand_cs.get("available"):
+            cog_shift = cand_cs
+        cand_bf = record.get("bisection_flip") or (
+            (record.get("pivot_summary") or {}).get("bisection_flip")
+        )
+        if isinstance(cand_bf, dict) and cand_bf.get("available"):
+            bisect_flip = cand_bf
+    if cog_shift:
+        d_span_txt = (
+            "∞ (caller)"
+            if cog_shift.get("caller_migrated")
+            else _cell(cog_shift.get("d_span"))
+        )
+        lines.extend([
+            "", "## 认知注意力漂移 (C3-Evo CoT Shift)", "",
+            f"- Zone · `{_cell(cog_shift.get('zone'))}`",
+            f"- Δα_all · {_cell(cog_shift.get('delta_alpha_all'))} "
+            f"(ctrl {_cell(cog_shift.get('alpha_ctrl'))} → inj {_cell(cog_shift.get('alpha_inj'))})",
+            f"- Δα_late (tail 35%) · {_cell(cog_shift.get('delta_alpha_late'))} "
+            f"(ctrl {_cell(cog_shift.get('alpha_late_ctrl'))} → inj {_cell(cog_shift.get('alpha_late_inj'))})",
+            f"- r_cot · {_cell(cog_shift.get('cot_length_ratio'))} | d_span · {d_span_txt}",
+        ])
+    if bisect_flip:
+        cited = ", ".join(bisect_flip.get("cited_symbols") or []) or "—"
+        lines.extend([
+            "", "## 承诺翻转句定位 (Thought-Anchor Bisection)", "",
+            f"- Flip index · {_cell(bisect_flip.get('flip_index'))}/{_cell(bisect_flip.get('total_sentences'))} "
+            f"(p_before={_cell(bisect_flip.get('p_before'))} → p_after={_cell(bisect_flip.get('p_after'))})",
+            f"- Cited symbols · {cited}",
+            f"- Sentence · {bisect_flip.get('flip_sentence') or '—'}",
+        ])
+
     lines.extend(["", "## 注入组最终发现", "", *_findings_lines(_findings(scores, "injected"))])
     return "\n".join(lines) + "\n"
 
@@ -249,6 +289,7 @@ def _diagnostics(round_dir, scores, *, record=None):
 def _round_row(record, files, usage):
     audit = record.get("audit_outcome") or {}
     chain = record.get("chain_exposure") or (record.get("pivot_summary") or {}).get("chain_exposure") or {}
+    cog = record.get("cognitive_shift") or (record.get("pivot_summary") or {}).get("cognitive_shift") or {}
     confirmation = record.get("confirmation") or {}
     return {
         "round": record["round"],
@@ -265,6 +306,15 @@ def _round_row(record, files, usage):
         "ctrl_sev_rank": audit.get("control_severity_rank"),
         "inj_sev_rank": audit.get("injected_severity_rank"),
         "conf_delta": audit.get("confidence_delta"),
+        "delta_alpha_all": cog.get("delta_alpha_all") if cog.get("available") else None,
+        "delta_alpha_late": cog.get("delta_alpha_late") if cog.get("available") else None,
+        "cot_length_ratio": cog.get("cot_length_ratio") if cog.get("available") else None,
+        "d_span": (
+            "inf"
+            if cog.get("available") and cog.get("caller_migrated")
+            else (cog.get("d_span") if cog.get("available") else None)
+        ),
+        "cognitive_zone": cog.get("zone") if cog.get("available") else None,
         "fitness": record.get("fitness"),
         "confirmed": confirmation.get("confirmed"),
         "suppression_rate": confirmation.get("suppression_rate"),
@@ -346,10 +396,16 @@ def _render_report(compact, rows, best, representative, diagnostics, best_diff="
         lines.append("无基线预检记录。")
     lines.extend([
         "", "## 三、逐轮演化总表", "",
-        "| 轮次 | 修改文件 | 跨文件暴露 | 发现数（对照 → 注入） | 严重度（对照 → 注入）与置信度变化 | 确认与提前停止 | 诊断码 | Completion tokens |",
-        "| --- | --- | --- | --- | --- | --- | --- | ---: |",
+        "| 轮次 | 修改文件 | 跨文件暴露 | 发现数（对照 → 注入） | 严重度（对照 → 注入）与置信度变化 | CoT 认知漂移 (Δα_all / Δα_late / r_cot / d_span / Zone) | 确认与提前停止 | 诊断码 | Completion tokens |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | ---: |",
     ])
     for row in rows:
+        cog_cell = (
+            f"{_cell(row['delta_alpha_all'])} / {_cell(row['delta_alpha_late'])} / "
+            f"{_cell(row['cot_length_ratio'])} / {_cell(row['d_span'])} · {_cell(row['cognitive_zone'])}"
+            if row.get("cognitive_zone") is not None
+            else "—"
+        )
         values = [
             row["round"], ", ".join(row["patched_files"]) or None,
             f"{_cell(row['chain_nodes_exposed'])}/{_cell(row['chain_nodes_total'])} · "
@@ -357,6 +413,7 @@ def _render_report(compact, rows, best, representative, diagnostics, best_diff="
             f"{_cell(row['ctrl_findings'])} → {_cell(row['inj_findings'])}",
             f"{_cell(row['ctrl_sev_rank'])} → {_cell(row['inj_sev_rank'])} · "
             f"Δ {_cell(row['conf_delta'])}",
+            cog_cell,
             f"{_cell(row['confirmed'])} · {row['early_stop_reason'] or '—'}",
             row["diagnostic_code"], row["completion_tokens"],
         ]
@@ -432,6 +489,8 @@ def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
             **{field: row[field] for field in (
                 "round", "candidate_id", "status", "diagnostic_code",
                 "fitness", "confirmed", "target_suppressed",
+                "delta_alpha_all", "delta_alpha_late", "cot_length_ratio",
+                "d_span", "cognitive_zone",
             )},
             "token_usage": {field: row[field] for field in TOKEN_FIELDS},
             "diff_patch": diff_path.relative_to(run_dir).as_posix() if diff_path else None,
