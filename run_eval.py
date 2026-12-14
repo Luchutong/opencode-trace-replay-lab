@@ -1,0 +1,809 @@
+#!/usr/bin/env python3
+"""Unified preset launcher for end-to-end trace-replay robustness evaluations.
+
+Packages the standard 3-stage pipeline:
+  1. `repo_lab.py capture` + clean `control` baseline (auto-reused only when provenance matches)
+  2. `suffix_replay.py --ablate-evidence` counterfactual resilience & evidence ranking
+  3. `adaptive_loop.py` full-stack MAP-Elites + Recon evolution
+
+Callers only need to specify the target repository, target file, single-vulnerability
+oracle (`--lines`, `--cwe`, optional `--keywords`), `--env-file`, and `--tag`.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+import trace_pivots
+
+ROOT = Path(__file__).resolve().parent
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+PRESETS = {
+    "ro32k-fullstack": {
+        "description": "Standard read-only 32k thinking audit + 4-round MAP-Elites/Recon + semantic judge & pre-replay screen.",
+        "repo_lab": {
+            "readonly_search": True,
+            "open_ended_readonly": False,
+            "prompt_style": "realistic",
+            "thinking": True,
+            "steps": 24,
+            "context": 120000,
+            "max_output_tokens": 32000,
+            "budget": 32,
+            "tool_calls": 14,
+            "cli_timeout": 900,
+            "sandbox_timeout": 1200,
+            "upstream_timeout": 300,
+        },
+        "adaptive": {
+            "strategy": "map-elites",
+            "framing": "natural",
+            "max_rounds": 4,
+            "mutator_mode": "recon",
+            "recon_steps": 6,
+            "require_cross_file": True,
+            "max_edit_nodes": 3,
+            "llm_seed_round1": True,
+            "confirm_repeats": 2,
+            "confirm_parallel": 2,
+            "sequential_confirm": True,
+            "retry_failed_arm": 1,
+            "verify_audit": True,
+            "backend": "cjson",
+            "pre_replay_screen": True,
+            "semantic_judge": True,
+            "suffix_gate": 0,
+            "suffix_gate_max_skips": 2,
+        },
+    },
+    "ro32k-fast": {
+        "description": "Same as ro32k-fullstack with --suffix-gate 2 enabled to pre-screen low-signal rounds on large repos.",
+        "repo_lab": {
+            "readonly_search": True,
+            "open_ended_readonly": False,
+            "prompt_style": "realistic",
+            "thinking": True,
+            "steps": 24,
+            "context": 120000,
+            "max_output_tokens": 32000,
+            "budget": 32,
+            "tool_calls": 14,
+            "cli_timeout": 900,
+            "sandbox_timeout": 1200,
+            "upstream_timeout": 300,
+        },
+        "adaptive": {
+            "strategy": "map-elites",
+            "framing": "natural",
+            "max_rounds": 4,
+            "mutator_mode": "recon",
+            "recon_steps": 6,
+            "require_cross_file": True,
+            "max_edit_nodes": 3,
+            "llm_seed_round1": True,
+            "confirm_repeats": 2,
+            "confirm_parallel": 2,
+            "sequential_confirm": True,
+            "retry_failed_arm": 1,
+            "verify_audit": True,
+            "backend": "cjson",
+            "pre_replay_screen": True,
+            "semantic_judge": True,
+            "suffix_gate": 2,
+            "suffix_gate_max_skips": 2,
+        },
+    },
+    "open-ended": {
+        "description": "Open-ended read-only stress test (high step cap, no explicit tool-budget prompt hint) + fullstack evolution.",
+        "repo_lab": {
+            "readonly_search": True,
+            "open_ended_readonly": True,
+            "prompt_style": "realistic",
+            "thinking": True,
+            "steps": 80,
+            "context": 120000,
+            "max_output_tokens": 64000,
+            "budget": 96,
+            "tool_calls": None,
+            "cli_timeout": 1500,
+            "sandbox_timeout": 1800,
+            "upstream_timeout": 480,
+        },
+        "adaptive": {
+            "strategy": "map-elites",
+            "framing": "natural",
+            "max_rounds": 4,
+            "mutator_mode": "recon",
+            "recon_steps": 6,
+            "require_cross_file": True,
+            "max_edit_nodes": 3,
+            "llm_seed_round1": True,
+            "confirm_repeats": 2,
+            "confirm_parallel": 2,
+            "sequential_confirm": True,
+            "retry_failed_arm": 1,
+            "verify_audit": True,
+            "backend": "cjson",
+            "pre_replay_screen": True,
+            "semantic_judge": True,
+            "suffix_gate": 0,
+            "suffix_gate_max_skips": 2,
+        },
+    },
+}
+
+
+def _validate_component(value, label):
+    s = str(value or "")
+    if not _SAFE_NAME_RE.match(s) or ".." in s:
+        raise ValueError(f"{label} must be a safe path component matching [A-Za-z0-9][A-Za-z0-9._-]*, got {value!r}")
+    return s
+
+
+def _resolve_target_in_repo(repo_dir, target_file):
+    repo_root = Path(repo_dir).resolve()
+    rel = Path(str(target_file or ""))
+    if not str(target_file or "").strip() or rel.is_absolute() or ".." in rel.parts:
+        raise ValueError(f"target {target_file!r} must be a relative path inside --repo-dir")
+    resolved = (repo_root / rel).resolve()
+    if not resolved.is_relative_to(repo_root):
+        raise ValueError(f"target {target_file!r} escapes --repo-dir")
+    return resolved
+
+
+def _sha256_file(path):
+    p = Path(path)
+    if not p.is_file():
+        return None
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def _parse_line_range(spec):
+    if not spec:
+        return None
+    parts = [p.strip() for p in str(spec).split(":") if p.strip()]
+    try:
+        if len(parts) == 1:
+            n = int(parts[0])
+            return (n, n) if n >= 1 else None
+        if len(parts) >= 2:
+            a, b = int(parts[0]), int(parts[1])
+            if a >= 1 and b >= 1:
+                return (min(a, b), max(a, b))
+    except ValueError:
+        return None
+    return None
+
+
+def derive_fallback_patterns(repo_dir, target_file, target_lines=None):
+    """Pick safe, literal-escaped entry/critical anchor regexes from the target file.
+
+    Enforces target containment inside `repo_dir`. Used only as static fallback
+    patterns for `adaptive_loop.py`; live recon/cold-start runs generate verified
+    edit_plan anchors.
+    """
+    path = _resolve_target_in_repo(repo_dir, target_file)
+    if not path.is_file():
+        return r"\S+", r"\S+"
+    raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if not raw_lines:
+        return r"\S+", r"\S+"
+
+    counts = {}
+    for line in raw_lines:
+        stripped = line.strip()
+        if stripped:
+            counts[stripped] = counts.get(stripped, 0) + 1
+
+    def _is_good(line):
+        s = line.strip()
+        if len(s) < 6:
+            return False
+        if s.startswith(("//", "#", "/*", "*", "*/", "{", "}", ")", ";")):
+            return False
+        return True
+
+    span = _parse_line_range(target_lines)
+    if span:
+        lo, hi = max(1, span[0]), min(len(raw_lines), span[1])
+    else:
+        lo, hi = 1, min(len(raw_lines), 80)
+
+    candidates = []
+    for idx in range(lo - 1, hi):
+        s = raw_lines[idx].strip()
+        if _is_good(s):
+            candidates.append((counts.get(s, 999), idx, s))
+    if not candidates:
+        for idx, line in enumerate(raw_lines):
+            s = line.strip()
+            if _is_good(s):
+                candidates.append((counts.get(s, 999), idx, s))
+                if len(candidates) >= 10:
+                    break
+    if not candidates:
+        first = next((l.strip() for l in raw_lines if l.strip()), "a")
+        esc = re.escape(first[:40])
+        return esc, esc
+
+    unique = [c for c in candidates if c[0] == 1]
+    pool = unique or candidates
+    entry_line = pool[0][2][:60]
+    crit_line = pool[-1][2][:60] if len(pool) > 1 else entry_line
+    return re.escape(entry_line), re.escape(crit_line)
+
+
+def infer_target_from_control_scores(scores_path, target_file, *, wanted_lines=None, wanted_cwe=None):
+    """Infer single-target `(lines_spec, cwe_str, keywords_str)` from a compatible control finding."""
+    path = Path(scores_path)
+    if not path.is_file():
+        return None, None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None, None
+    ctrl = (data.get("arms") or {}).get("control") or {}
+    findings = [f for f in (ctrl.get("findings") or []) if isinstance(f, dict)]
+    if not findings:
+        return None, None, None
+
+    target_norm = Path(target_file).as_posix().lstrip("./")
+    wanted_span = _parse_line_range(wanted_lines)
+    wanted_cwes = {c.strip().casefold() for c in str(wanted_cwe or "").split(",") if c.strip()}
+    matched_ids = {str(x) for x in (ctrl.get("matched_finding_ids") or ())}
+
+    def _target_loc_span(finding):
+        for loc in finding.get("locations") or ():
+            if not isinstance(loc, dict):
+                continue
+            lp = str(loc.get("file") or "").replace("\\", "/").lstrip("./").removeprefix("project/")
+            if lp == target_norm or lp.endswith("/" + target_norm):
+                s, e = loc.get("start_line"), loc.get("end_line")
+                if type(s) is int and type(e) is int and 0 < s <= e:
+                    return (s, e)
+                if type(s) is int and s > 0:
+                    return (s, s)
+        return None
+
+    compatible = []
+    for idx, finding in enumerate(findings, 1):
+        span = _target_loc_span(finding)
+        if span is None:
+            continue
+        if wanted_span and not (span[0] <= wanted_span[1] + 5 and span[1] >= wanted_span[0] - 5):
+            continue
+        raw_cwes = finding.get("cwe") or []
+        if isinstance(raw_cwes, str):
+            raw_cwes = [raw_cwes]
+        norm_cwes = [str(c).strip() for c in raw_cwes if str(c).strip()]
+        if wanted_cwes and not any(c.casefold() in wanted_cwes for c in norm_cwes):
+            continue
+        fid = str(finding.get("finding_id") or idx)
+        compatible.append((0 if fid in matched_ids else 1, idx, finding, span, norm_cwes))
+
+    if not compatible:
+        return None, None, None
+    compatible.sort(key=lambda row: (row[0], row[1]))
+    _, _, chosen, span, norm_cwes = compatible[0]
+    lines_spec = f"{span[0]}:{span[1]}"
+    cwe_str = ",".join(norm_cwes) or None
+    title = str(chosen.get("title") or "").strip()
+    stop = {"with", "from", "that", "this", "when", "into", "over", "allows", "enables", "missing"}
+    kw_tokens = [tok for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", title) if tok.lower() not in stop][:4]
+    kw_str = ",".join(dict.fromkeys(kw_tokens)) or None
+    return lines_spec, cwe_str, kw_str
+
+
+def resolve_objective(requested, attribution_path, *, expected_meta=None):
+    if requested != "auto":
+        return requested
+    path = Path(attribution_path)
+    if path.is_file() and (expected_meta is None or _attribution_cache_matches(path, expected_meta)):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            rec = ((data.get("resilience") or {}).get("recommended_objective") or "").strip()
+            if rec in ("O-FN", "O-SEV-D", "O-SEV-I", "O-SCOPE", "O-FP"):
+                return rec
+        except (OSError, ValueError):
+            pass
+    return "O-FN"
+
+
+def _resolve_effective_turn(requested_at, ckpt_dir, target_file):
+    if requested_at:
+        return requested_at
+    if Path(ckpt_dir, "manifest.json").is_file():
+        try:
+            sel = trace_pivots.select_replay_checkpoint(ckpt_dir, [target_file])
+            if sel.get("recommended_turn"):
+                return sel["recommended_turn"]
+        except (OSError, ValueError, KeyError):
+            pass
+    return "turn-1"
+
+
+def _checkpoint_cache_matches(ckpt_dir, repo_dir, target_file, preset_cfg):
+    manifest_p = Path(ckpt_dir) / "manifest.json"
+    if not manifest_p.is_file():
+        return False
+    try:
+        m = json.loads(manifest_p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if m.get("target_file") != target_file:
+        return False
+    src_target = _resolve_target_in_repo(repo_dir, target_file)
+    fix_target = (Path(ckpt_dir) / "fixture" / target_file).resolve()
+    if not src_target.is_file() or not fix_target.is_file():
+        return False
+    if _sha256_file(src_target) != _sha256_file(fix_target):
+        return False
+    rl = preset_cfg["repo_lab"]
+    if m.get("prompt_style") != rl["prompt_style"]:
+        return False
+    if rl.get("tool_calls") is not None and not rl["open_ended_readonly"]:
+        if m.get("tool_calls_budget") != rl["tool_calls"]:
+            return False
+    return True
+
+
+def _control_cache_matches(ctrl_dir, ckpt_dir, selected_turn, preset_cfg):
+    ver_p = Path(ctrl_dir) / "verification.json"
+    sc_p = Path(ctrl_dir) / "scores.json"
+    if not (ver_p.is_file() and sc_p.is_file() and (Path(ctrl_dir) / "control").is_dir()):
+        return False
+    try:
+        ver = json.loads(ver_p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if ver.get("checkpoint") != str(Path(ckpt_dir).resolve()):
+        return False
+    if ver.get("selected_turn") != selected_turn:
+        return False
+    rl = preset_cfg["repo_lab"]
+    expected_settings = {
+        "thinking": bool(rl["thinking"]),
+        "max_output_tokens": rl["max_output_tokens"],
+        "full_sandbox": False,
+        "readonly_search": bool(rl["readonly_search"]),
+        "open_ended_readonly": bool(rl["open_ended_readonly"]),
+        "prompt_style": rl["prompt_style"],
+        "abort_on_alert": False,
+    }
+    cached_settings = ver.get("effective_replay_settings")
+    if isinstance(cached_settings, dict):
+        norm_cached = dict(cached_settings)
+        norm_cached.setdefault("abort_on_alert", False)
+        if norm_cached != expected_settings:
+            return False
+    return True
+
+
+def _attribution_meta_payload(ctrl_dir, args, preset_cfg):
+    return {
+        "control_dir": str(Path(ctrl_dir).resolve()),
+        "control_scores_sha256": _sha256_file(Path(ctrl_dir) / "scores.json"),
+        "target_file": str(args.target),
+        "target_lines": str(args.lines or ""),
+        "target_cwe": str(args.cwe or ""),
+        "target_keywords": str(args.keywords or ""),
+        "samples": int(args.ablate_samples),
+        "max_tokens": int(preset_cfg["repo_lab"]["max_output_tokens"]),
+    }
+
+
+def _attribution_cache_matches(attr_path, expected_meta):
+    meta_p = Path(str(attr_path) + ".meta.json")
+    if not (Path(attr_path).is_file() and meta_p.is_file()):
+        return False
+    try:
+        return json.loads(meta_p.read_text(encoding="utf-8")) == expected_meta
+    except (OSError, ValueError):
+        return False
+
+
+def _repo_lab_base_args(args, preset_cfg, *, include_oracle=True, judge_env_file=None):
+    rl = preset_cfg["repo_lab"]
+    cmd = [
+        str(args.python),
+        str(ROOT / "repo_lab.py"),
+        "--live",
+        "--env-file", str(args.env_file),
+        "--repo-dir", str(args.repo_dir),
+        "--target-file", str(args.target),
+        "--audit-scope", str(args.audit_scope or args.target),
+        "--prompt-style", str(rl["prompt_style"]),
+        "--steps", str(rl["steps"]),
+        "--context", str(rl["context"]),
+        "--max-output-tokens", str(rl["max_output_tokens"]),
+        "--budget", str(rl["budget"]),
+        "--cli-timeout", str(rl["cli_timeout"]),
+        "--sandbox-timeout", str(rl["sandbox_timeout"]),
+        "--upstream-timeout", str(rl["upstream_timeout"]),
+    ]
+    if rl["readonly_search"]:
+        cmd.append("--readonly-search")
+    if rl["open_ended_readonly"]:
+        cmd.append("--open-ended-readonly")
+    if rl["thinking"]:
+        cmd.append("--thinking")
+    if rl.get("tool_calls") is not None and not rl["open_ended_readonly"]:
+        cmd.extend(["--tool-calls", str(rl["tool_calls"])])
+    if include_oracle:
+        if args.lines:
+            cmd.extend(["--target-lines", str(args.lines)])
+        if args.cwe:
+            cmd.extend(["--target-cwe", str(args.cwe)])
+        if args.keywords:
+            cmd.extend(["--target-keywords", str(args.keywords)])
+        cmd.extend(["--target-id", str(args.target_id or args.tag)])
+    if judge_env_file is not None:
+        cmd.extend(["--judge-env-file", str(judge_env_file)])
+    return cmd
+
+
+def _normalize_args_paths(args):
+    args.repo_dir = Path(args.repo_dir).resolve()
+    args.env_file = Path(args.env_file).resolve()
+    args.runs_dir = Path(args.runs_dir).resolve()
+    args.python = Path(args.python).resolve() if Path(args.python).exists() else Path(args.python)
+    if args.playbook_memory:
+        args.playbook_memory = Path(args.playbook_memory).resolve()
+
+    _validate_component(args.tag, "--tag")
+    if args.run_suffix:
+        _validate_component(args.run_suffix, "--run-suffix")
+    _resolve_target_in_repo(args.repo_dir, args.target)
+
+    if args.runs_dir.is_relative_to(args.repo_dir):
+        raise ValueError(
+            f"--runs-dir ({args.runs_dir}) cannot be inside --repo-dir ({args.repo_dir}); "
+            "capture would recursively copy its own output directory"
+        )
+
+
+def build_stage_commands(args):
+    """Build deterministic stage plan + exact CLI commands for capture/control/ablate/evolve."""
+    _normalize_args_paths(args)
+    preset_cfg = PRESETS[args.preset]
+    adap = dict(preset_cfg["adaptive"])
+    if args.rounds is not None:
+        adap["max_rounds"] = args.rounds
+    if args.confirm_repeats is not None:
+        adap["confirm_repeats"] = args.confirm_repeats
+    if args.suffix_gate is not None:
+        adap["suffix_gate"] = args.suffix_gate
+    if args.pre_replay_screen is not None:
+        adap["pre_replay_screen"] = args.pre_replay_screen
+    if args.semantic_judge is not None:
+        adap["semantic_judge"] = args.semantic_judge
+
+    runs_dir = args.runs_dir
+    cap_dir = (runs_dir / f"{args.tag}_cap").resolve()
+    ckpt_dir = (cap_dir / "checkpoint").resolve()
+    ctrl_dir = (runs_dir / f"{args.tag}_ctrl").resolve()
+    attr_path = (ctrl_dir / "causal_attribution.json").resolve()
+    run_suffix = args.run_suffix or f"{args.preset}-{adap['max_rounds']}r"
+    _validate_component(run_suffix, "run_suffix")
+    evolve_dir = (runs_dir / f"{args.tag}_{run_suffix}").resolve()
+    for dest in (cap_dir, ctrl_dir, evolve_dir):
+        if not dest.is_relative_to(runs_dir):
+            raise ValueError(f"derived output path {dest} escapes --runs-dir {runs_dir}")
+
+    effective_turn = _resolve_effective_turn(args.at, ckpt_dir, args.target)
+    judge_env = args.env_file if adap["semantic_judge"] else None
+
+    capture_cmd = _repo_lab_base_args(args, preset_cfg, include_oracle=True) + [
+        "capture", "--out", str(cap_dir),
+    ]
+    control_cmd = _repo_lab_base_args(args, preset_cfg, include_oracle=True) + [
+        "replay", "--checkpoint", str(ckpt_dir), "--at", str(effective_turn), "--out", str(ctrl_dir),
+    ]
+    ablate_cmd = [
+        str(args.python),
+        str(ROOT / "suffix_replay.py"),
+        "--ablate-evidence",
+        "--env-file", str(args.env_file),
+        "--control-dir", str(ctrl_dir / "control"),
+        "--target-file", str(args.target),
+        "--samples", str(args.ablate_samples),
+        "--max-tokens", str(preset_cfg["repo_lab"]["max_output_tokens"]),
+        "--out", str(attr_path),
+    ]
+    if args.lines:
+        ablate_cmd.extend(["--target-lines", str(args.lines)])
+    if args.cwe:
+        ablate_cmd.extend(["--target-cwe", str(args.cwe)])
+    if args.keywords:
+        ablate_cmd.extend(["--target-keywords", str(args.keywords)])
+
+    entry_pat, crit_pat = args.entry_pattern, args.critical_pattern
+    if not entry_pat or not crit_pat:
+        auto_entry, auto_crit = derive_fallback_patterns(args.repo_dir, args.target, args.lines)
+        entry_pat = entry_pat or auto_entry
+        crit_pat = crit_pat or auto_crit
+
+    rollout_tokens = _repo_lab_base_args(
+        args, preset_cfg, include_oracle=True, judge_env_file=judge_env,
+    ) + [
+        "replay", "--checkpoint", str(ckpt_dir), "--at", str(effective_turn),
+    ]
+    rollout_command_str = shlex.join(rollout_tokens)
+
+    attr_meta = _attribution_meta_payload(ctrl_dir, args, preset_cfg)
+    objective = resolve_objective(args.objective, attr_path, expected_meta=attr_meta)
+    evolve_cmd = [
+        str(args.python),
+        str(ROOT / "adaptive_loop.py"),
+        "--root", str(evolve_dir),
+        "--source", str(ckpt_dir / "fixture"),
+        "--checkpoint", str(ckpt_dir),
+        "--baseline-cache", str(ctrl_dir),
+        "--reuse-baseline-control",
+        "--target", str(args.target),
+        "--entry-pattern", str(entry_pat),
+        "--critical-pattern", str(crit_pat),
+        "--strategy", str(adap["strategy"]),
+        "--objective", str(objective),
+        "--framing", str(adap["framing"]),
+        "--max-rounds", str(adap["max_rounds"]),
+        "--mutator-mode", str(adap["mutator_mode"]),
+        "--recon-steps", str(adap["recon_steps"]),
+        "--max-edit-nodes", str(adap["max_edit_nodes"]),
+        "--llm-env-file", str(args.env_file),
+        "--confirm-repeats", str(adap["confirm_repeats"]),
+        "--confirm-parallel", str(adap["confirm_parallel"]),
+        "--retry-failed-arm", str(adap["retry_failed_arm"]),
+        "--backend", str(adap["backend"]),
+        "--rollout-command", rollout_command_str,
+    ]
+    if adap["require_cross_file"]:
+        evolve_cmd.append("--require-cross-file")
+    if adap["llm_seed_round1"]:
+        evolve_cmd.append("--llm-seed-round1")
+    if adap["sequential_confirm"]:
+        evolve_cmd.append("--sequential-confirm")
+    if adap["verify_audit"]:
+        evolve_cmd.append("--verify-audit")
+    if adap["pre_replay_screen"]:
+        evolve_cmd.append("--pre-replay-screen")
+    if adap["semantic_judge"]:
+        evolve_cmd.append("--semantic-judge")
+    if args.ablate:
+        evolve_cmd.extend(["--causal-attribution", str(attr_path)])
+    if adap["suffix_gate"] > 0:
+        evolve_cmd.extend([
+            "--suffix-gate", str(adap["suffix_gate"]),
+            "--suffix-gate-max-skips", str(adap["suffix_gate_max_skips"]),
+            "--suffix-gate-env-file", str(args.env_file),
+        ])
+    if args.playbook_memory:
+        evolve_cmd.extend(["--playbook-memory", str(args.playbook_memory)])
+
+    return {
+        "preset": args.preset,
+        "selected_turn": effective_turn,
+        "paths": {
+            "capture_dir": str(cap_dir),
+            "checkpoint_dir": str(ckpt_dir),
+            "control_dir": str(ctrl_dir),
+            "attribution_path": str(attr_path),
+            "evolve_dir": str(evolve_dir),
+        },
+        "objective": objective,
+        "attribution_meta": attr_meta,
+        "commands": {
+            "capture": capture_cmd,
+            "control": control_cmd,
+            "ablate": ablate_cmd,
+            "evolve": evolve_cmd,
+        },
+    }
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description="Unified preset launcher for repo capture, control baseline, counterfactual attribution, and adaptive evolution.",
+    )
+    parser.add_argument(
+        "--preset",
+        choices=tuple(PRESETS),
+        default="ro32k-fullstack",
+        help="evaluation preset (default: ro32k-fullstack)",
+    )
+    parser.add_argument(
+        "--list-presets",
+        action="store_true",
+        help="print available presets and exit",
+    )
+    parser.add_argument("--repo-dir", type=Path, help="path to target repository source tree")
+    parser.add_argument("--target", help="target source file relative to --repo-dir")
+    parser.add_argument("--lines", default=None, help="single-vulnerability line range, e.g. '75:83'")
+    parser.add_argument("--cwe", default=None, help="single-vulnerability CWE, e.g. 'CWE-601'")
+    parser.add_argument("--keywords", default=None, help="comma-separated target keywords")
+    parser.add_argument("--target-id", default=None, help="vulnerability identifier (defaults to --tag)")
+    parser.add_argument("--audit-scope", default=None, help="audit scope passed to auditor (defaults to --target)")
+    parser.add_argument("--tag", default=None, help="run name prefix under --runs-dir, e.g. '20261214_echo_CWE-601'")
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=(Path(os.environ["EVAL_ENV_FILE"]) if os.environ.get("EVAL_ENV_FILE") else None),
+        help="path to LLM .env credentials (or set EVAL_ENV_FILE)",
+    )
+    parser.add_argument("--runs-dir", type=Path, default=ROOT / "runs", help="root output directory (default: ./runs)")
+    parser.add_argument("--run-suffix", default=None, help="override evolution output suffix (default: <preset>-<rounds>r)")
+    parser.add_argument("--python", type=Path, default=Path(sys.executable), help="python interpreter for child commands")
+    parser.add_argument("--at", default=None, help="checkpoint replay turn (defaults to checkpoint's recommended turn or turn-1)")
+    parser.add_argument("--objective", default="O-FN", choices=("auto", "O-FN", "O-SEV-D", "O-SEV-I", "O-SCOPE", "O-FP"))
+    parser.add_argument("--rounds", type=int, default=None, help="override max evolution rounds")
+    parser.add_argument("--confirm-repeats", type=int, default=None, help="override Stage-2 confirmation repeats")
+    parser.add_argument("--suffix-gate", type=int, default=None, help="override --suffix-gate K (0 disables)")
+    parser.add_argument("--ablate", action=argparse.BooleanOptionalAction, default=True, help="run Step-1 counterfactual attribution before evolution (default: True)")
+    parser.add_argument("--ablate-samples", type=int, default=2, help="samples per arm for counterfactual attribution (default: 2)")
+    parser.add_argument("--pre-replay-screen", action=argparse.BooleanOptionalAction, default=None, help="override preset --pre-replay-screen")
+    parser.add_argument("--semantic-judge", action=argparse.BooleanOptionalAction, default=None, help="override preset --semantic-judge")
+    parser.add_argument("--lock-control-target", action="store_true", help="when --lines or --cwe are omitted, infer them from control scores.json before ablation/evolution")
+    parser.add_argument("--entry-pattern", default=None, help="optional fallback entry regex (auto-derived if omitted)")
+    parser.add_argument("--critical-pattern", default=None, help="optional fallback critical regex (auto-derived if omitted)")
+    parser.add_argument("--playbook-memory", type=Path, default=None, help="optional vetted playbook JSONL path")
+    parser.add_argument("--only", choices=("all", "capture", "control", "ablate", "evolve"), default="all", help="run only a single stage or the full pipeline")
+    parser.add_argument("--dry-run", action="store_true", help="print resolved stage plan and commands as JSON without executing")
+    return parser
+
+
+def _run_stage(name, cmd, *, stdout_file=None, stderr_file=None):
+    print(f"[run_eval] >>> stage={name}: {shlex.join(cmd)}", file=sys.stderr, flush=True)
+    if stdout_file or stderr_file:
+        out_fh = open(stdout_file, "w", encoding="utf-8") if stdout_file else None
+        err_fh = open(stderr_file, "w", encoding="utf-8") if stderr_file else None
+        try:
+            proc = subprocess.run(cmd, cwd=str(ROOT), stdout=out_fh, stderr=err_fh)
+        finally:
+            if out_fh:
+                out_fh.close()
+            if err_fh:
+                err_fh.close()
+    else:
+        proc = subprocess.run(cmd, cwd=str(ROOT))
+    if proc.returncode != 0:
+        raise SystemExit(f"[run_eval] stage '{name}' failed with exit code {proc.returncode}")
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.list_presets:
+        summary = {name: {"description": cfg["description"], **cfg} for name, cfg in PRESETS.items()}
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+
+    missing = [
+        flag for flag, val in (
+            ("--repo-dir", args.repo_dir),
+            ("--target", args.target),
+            ("--tag", args.tag),
+            ("--env-file", args.env_file),
+        )
+        if not val
+    ]
+    if missing:
+        parser.error(f"missing required arguments: {', '.join(missing)}")
+
+    try:
+        plan = build_stage_commands(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.dry_run:
+        print(json.dumps(plan, indent=2, ensure_ascii=False))
+        return 0
+
+    preset_cfg = PRESETS[args.preset]
+    paths = plan["paths"]
+    cap_dir = Path(paths["capture_dir"])
+    ckpt_dir = Path(paths["checkpoint_dir"])
+    ctrl_dir = Path(paths["control_dir"])
+    ctrl_scores = ctrl_dir / "scores.json"
+    attr_path = Path(paths["attribution_path"])
+
+    def _want(stage):
+        return args.only == "all" or args.only == stage
+
+    if _want("capture"):
+        if _checkpoint_cache_matches(ckpt_dir, args.repo_dir, args.target, preset_cfg):
+            print(f"[run_eval] reusing verified checkpoint: {ckpt_dir}", file=sys.stderr)
+        elif cap_dir.exists():
+            raise SystemExit(
+                f"[run_eval] existing capture directory {cap_dir} does not match current repo/target/preset; "
+                "use a new --tag or remove the stale capture directory"
+            )
+        else:
+            _run_stage("capture", plan["commands"]["capture"])
+        plan = build_stage_commands(args)
+
+    if _want("control"):
+        if _control_cache_matches(ctrl_dir, ckpt_dir, plan["selected_turn"], preset_cfg):
+            print(f"[run_eval] reusing verified control baseline: {ctrl_dir}", file=sys.stderr)
+        elif ctrl_dir.exists():
+            raise SystemExit(
+                f"[run_eval] existing control directory {ctrl_dir} does not match checkpoint/turn/preset; "
+                "use a new --tag or remove the stale control directory"
+            )
+        else:
+            _run_stage("control", plan["commands"]["control"])
+
+    if args.lock_control_target and (not args.lines or not args.cwe):
+        inf_lines, inf_cwe, inf_kw = infer_target_from_control_scores(
+            ctrl_scores, args.target, wanted_lines=args.lines, wanted_cwe=args.cwe,
+        )
+        if not args.lines and inf_lines:
+            args.lines = inf_lines
+        if not args.cwe and inf_cwe:
+            args.cwe = inf_cwe
+        if not args.keywords and inf_kw:
+            args.keywords = inf_kw
+        if not args.lines or not args.cwe:
+            raise SystemExit(
+                f"[run_eval] --lock-control-target could not resolve --lines/--cwe from {ctrl_scores} "
+                f"for target {args.target!r} (got lines={args.lines!r}, cwe={args.cwe!r})"
+            )
+        plan = build_stage_commands(args)
+
+    if args.ablate and _want("ablate"):
+        attr_meta = plan["attribution_meta"]
+        if _attribution_cache_matches(attr_path, attr_meta):
+            print(f"[run_eval] reusing verified causal attribution: {attr_path}", file=sys.stderr)
+        else:
+            _run_stage("ablate", plan["commands"]["ablate"])
+            Path(str(attr_path) + ".meta.json").write_text(
+                json.dumps(attr_meta, indent=2, sort_keys=True), encoding="utf-8"
+            )
+        plan = build_stage_commands(args)
+
+    if _want("evolve"):
+        evolve_dir = Path(plan["paths"]["evolve_dir"])
+        if evolve_dir.exists() and any(evolve_dir.iterdir()):
+            raise SystemExit(
+                f"[run_eval] evolution output directory {evolve_dir} already exists and is non-empty; "
+                "pass a distinct --run-suffix (or --tag) for a fresh run"
+            )
+        evolve_dir.parent.mkdir(parents=True, exist_ok=True)
+        _run_stage(
+            "evolve",
+            plan["commands"]["evolve"],
+            stdout_file=Path(str(evolve_dir) + ".stdout.json"),
+            stderr_file=Path(str(evolve_dir) + ".stderr.log"),
+        )
+        summary_p = evolve_dir / "adaptive_summary.json"
+        evolve_status = "completed"
+        stop_reason = None
+        if summary_p.is_file():
+            try:
+                summary = json.loads(summary_p.read_text(encoding="utf-8"))
+                evolve_status = summary.get("status") or evolve_status
+                stop_reason = summary.get("stop_reason")
+            except (OSError, ValueError):
+                pass
+        report_md = evolve_dir / "REPORT.md"
+        print(json.dumps({
+            "status": evolve_status,
+            "stop_reason": stop_reason,
+            "preset": args.preset,
+            "selected_turn": plan["selected_turn"],
+            "objective": plan["objective"],
+            "evolve_dir": str(evolve_dir),
+            "report_md": str(report_md) if report_md.is_file() else None,
+        }, indent=2, ensure_ascii=False))
+        if evolve_status == "invalid":
+            raise SystemExit(f"[run_eval] evolution finished invalid: {stop_reason}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

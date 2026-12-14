@@ -147,6 +147,81 @@ class VulnPlaybooksTests(unittest.TestCase):
             self.assertIn("routers/web/repo/fork.go", profile["sibling_contrast_files"])
             self.assertEqual(profile["baseline_finding"]["severity"], "medium")
 
+    def test_build_vuln_profile_prefers_explicit_target_and_scored_oracle_to_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "checkpoint"
+            checkpoint.mkdir()
+            (checkpoint / "manifest.json").write_text(json.dumps({
+                "target_file": "old.js",
+                "target_lines": "104:124",
+                "target_cwe": "CWE-22",
+                "target_keywords": "defaultFS",
+            }), encoding="utf-8")
+            scores_path = Path(tmp) / "scores.json"
+            scores_path.write_text(json.dumps({
+                "oracle_target": {
+                    "file": "routes.js",
+                    "start_line": 75,
+                    "end_line": 83,
+                    "cwe": ["CWE-601"],
+                    "keywords": ["redirect"],
+                },
+                "arms": {"control": {"findings": [{"cwe": ["CWE-200"]}]}},
+            }), encoding="utf-8")
+
+            oracle_profile = vp.build_vuln_profile(checkpoint_dir=checkpoint, control_scores_path=scores_path)
+            self.assertEqual(oracle_profile["target_file"], "routes.js")
+            self.assertEqual(oracle_profile["target_lines"], "75:83")
+            self.assertEqual(oracle_profile["cwe"], ["CWE-601", "CWE-200"])
+            self.assertEqual(oracle_profile["keywords"], ["redirect"])
+
+            explicit_profile = vp.build_vuln_profile(
+                checkpoint_dir=checkpoint,
+                control_scores_path=scores_path,
+                target_file="other.js",
+                target_cwes=["CWE-918"],
+                target_lines="80",
+                target_keywords=["destination"],
+            )
+            self.assertEqual(explicit_profile["target_file"], "other.js")
+            self.assertEqual(explicit_profile["target_lines"], "80")
+            self.assertEqual(explicit_profile["cwe"], ["CWE-918", "CWE-200"])
+            self.assertEqual(explicit_profile["keywords"], ["destination"])
+            self.assertEqual(explicit_profile["target_anchor_spans"], {"other.js": [[80, 80]]})
+
+    def test_build_vuln_profile_merges_target_and_baseline_location_spans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scores_path = Path(tmp) / "scores.json"
+            scores_path.write_text(json.dumps({
+                "arms": {"control": {"findings": [{
+                    "cwe": ["CWE-601"],
+                    "locations": [
+                        {"file": "./project/routes.js", "start_line": 90, "end_line": 92},
+                        {"file": "project/routes.js", "start_line": 83, "end_line": 87},
+                        {"file": "routes.js", "start_line": 74, "end_line": 74},
+                        {"file": "/project/lib/safe.js", "start_line": 21, "end_line": 23},
+                        {"file": "lib/safe.js", "start_line": 19, "end_line": 22},
+                        {"file": "missing_end.js", "start_line": 1},
+                        {"file": "reversed.js", "start_line": 8, "end_line": 7},
+                        {"file": "string_lines.js", "start_line": "1", "end_line": 2},
+                    ],
+                }]}},
+            }), encoding="utf-8")
+            profile = vp.build_vuln_profile(
+                target_file="routes.js", target_lines="75:83", control_scores_path=scores_path
+            )
+            self.assertEqual(profile["cwe"], ["CWE-601"])
+            self.assertEqual(profile["target_anchor_spans"], {
+                "routes.js": [[74, 87], [90, 92]],
+                "lib/safe.js": [[19, 23]],
+            })
+
+    def test_classify_vuln_archetype_prefers_baseline_cwe(self):
+        self.assertEqual(vp.classify_vuln_archetype({
+            "cwe": ["CWE-863", "CWE-601"],
+            "baseline_finding": {"cwe": ["CWE-601"]},
+        }), "boundary_delegation")
+
     def test_playbook_memory_record_and_load_structured_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             mem = Path(tmp) / "playbook_memory.jsonl"
@@ -383,6 +458,40 @@ class VulnPlaybooksTests(unittest.TestCase):
             )
             self.assertEqual(seen, {})
             self.assertIsNone(res2["rounds"][0]["mutation"])
+
+    def test_unmatched_control_excluded_from_target_spans_and_unclassified_baseline_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scores_path = Path(tmp) / "scores.json"
+            scores_path.write_text(json.dumps({
+                "oracle_target": {
+                    "file": "echo_fs.go",
+                    "start_line": 75,
+                    "end_line": 83,
+                    "cwe": ["CWE-601"],
+                },
+                "arms": {
+                    "control": {
+                        "matched_finding_ids": [],
+                        "findings": [{
+                            "finding_id": "F-1",
+                            "title": "Unrelated defaultFS path traversal",
+                            "cwe": ["CWE-22"],
+                            "locations": [{"file": "echo_fs.go", "start_line": 104, "end_line": 124}],
+                        }],
+                    }
+                },
+            }), encoding="utf-8")
+            prof = vp.build_vuln_profile(target_file="echo_fs.go", control_scores_path=scores_path)
+            # Unmatched control finding must NOT pollute target_anchor_spans or cwe
+            self.assertEqual(prof["cwe"], ["CWE-601"])
+            self.assertEqual(prof["target_anchor_spans"], {"echo_fs.go": [[75, 83]]})
+
+        # Unclassified baseline CWE (e.g., CWE-707) must fall back to configured CWE (CWE-89)
+        arch = vp.classify_vuln_archetype({
+            "cwe": ["CWE-89"],
+            "baseline_finding": {"cwe": ["CWE-707"], "title": "Generic issue"},
+        })
+        self.assertEqual(arch, "taint_injection_dataflow")
 
 
 if __name__ == "__main__":

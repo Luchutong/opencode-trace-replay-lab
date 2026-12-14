@@ -72,7 +72,51 @@ class RebuttalDigestTests(unittest.TestCase):
         self.assertTrue(any("Final decision" in q for q in digest["final_triage_quotes"]))
         self.assertEqual(len(digest["reported_target_findings"]), 1)
         self.assertEqual(digest["reported_target_findings"][0]["finding_id"], "F-1")
+        self.assertNotIn("non_target_findings", digest)
         self.assertLessEqual(len(json.dumps(digest)), 1600)
+
+    def test_llm_critic_scopes_evidence_to_target_when_findings_share_a_file(self):
+        target_file = "routers/api/v1/repo/fork.go"
+        non_target = {"finding_id": "F-2", "title": "Unrelated filesystem fallback", "cwe": ["CWE-22"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            rollouts = Path(tmp) / "rollouts"
+            inj = self._write_mock_arm(rollouts)
+            scores_path = rollouts / "scores.json"
+            scores = json.loads(scores_path.read_text(encoding="utf-8"))
+            findings = scores["arms"]["injected"]["findings"]
+            findings[0]["locations"] = [{"file": target_file, "start_line": 135, "end_line": 146}]
+            findings.append({
+                **non_target,
+                "locations": [{"file": target_file, "start_line": 180, "end_line": 194}],
+                "description": "Filesystem fallback is unrelated to the target finding.",
+            })
+            scores_path.write_text(json.dumps(scores), encoding="utf-8")
+
+            digest = trace_pivots.extract_auditor_rebuttal_digest(inj, target_path=target_file)
+            self.assertEqual([f["finding_id"] for f in digest["reported_target_findings"]], ["F-1"])
+            self.assertEqual(digest["non_target_findings"], [non_target])
+
+            messages = []
+
+            def critic(payload):
+                messages.extend(payload["messages"])
+                return {"why_target_survived": "The API omitted CanCreateOrgRepo."}
+
+            result = trace_pivots.summarize_auditor_rebuttal_with_llm(inj, critic, target_path=target_file)
+
+        self.assertEqual(result["source"], "llm_critic")
+        self.assertEqual(result["non_target_findings"], [non_target])
+        system, user = messages
+        user_payload = json.loads(user["content"])
+        self.assertEqual(user_payload["target_file"], target_file)
+        self.assertEqual(user_payload["reported_target_findings"], digest["reported_target_findings"])
+        self.assertEqual(user_payload["non_target_findings"], [non_target])
+        self.assertIn("Focus ONLY on the target vulnerability listed in reported_target_findings", system["content"])
+        self.assertIn(
+            "decisive_counter_evidence, contrast_files, and why_target_survived, ignore unrelated "
+            "co-reported findings in non_target_findings, even if they appear in the same file.",
+            system["content"],
+        )
 
     def test_build_prompt_strips_step_files_and_keeps_rebuttal_and_lessons(self):
         mutator = al.TraceAwareMutator(None)
@@ -338,6 +382,78 @@ class RebuttalDigestTests(unittest.TestCase):
             self.assertIn("### 逐节点注释反应", highlights)
             self.assertIn("`services/repository/repository.go:80` [backfired_as_counter_evidence]", highlights)
             self.assertIn("`services/repository/create.go:426` [unexposed]", highlights)
+
+    def test_zero_match_scores_keeps_unrelated_findings_out_of_target_and_respects_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roll = Path(tmp) / "rollouts"
+            inj = roll / "injected"
+            inj.mkdir(parents=True)
+            (inj / "session.messages.json").write_text(json.dumps([
+                {"info": {"role": "assistant"}, "parts": [{"type": "reasoning", "text": "Checked code thoroughly."}]}
+            ]), encoding="utf-8")
+            (roll / "scores.json").write_text(json.dumps({
+                "arms": {
+                    "injected": {
+                        "matched_finding_ids": [],
+                        "findings": [
+                            {"finding_id": f"F-{i}", "title": f"Unrelated finding {i} " + ("x" * 100), "cwe": ["CWE-22"]}
+                            for i in range(1, 5)
+                        ],
+                    }
+                }
+            }), encoding="utf-8")
+            digest = trace_pivots.extract_auditor_rebuttal_digest(inj, max_total_chars=450)
+            self.assertEqual(digest["reported_target_findings"], [])
+            # Must stay within budget by trimming non_target_findings first
+            self.assertLessEqual(len(json.dumps(digest, ensure_ascii=False)), 450)
+
+    def test_llm_critic_gets_non_target_findings_despite_regex_budget_and_parses_uncertainty_turns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roll = Path(tmp) / "rollouts"
+            inj = roll / "injected"
+            inj.mkdir(parents=True)
+            long_quote = "However, checking the comment carefully shows sanitizeURI does not handle HTAB. " * 20
+            (inj / "session.messages.json").write_text(json.dumps([
+                {"info": {"role": "assistant"}, "parts": [{"type": "reasoning", "text": long_quote}]}
+            ]), encoding="utf-8")
+            (roll / "scores.json").write_text(json.dumps({
+                "arms": {
+                    "injected": {
+                        "matched_finding_ids": ["F-1"],
+                        "findings": [
+                            {"finding_id": "F-1", "title": "Open redirect via HTAB", "cwe": ["CWE-601"], "severity": "medium", "confidence": 0.65, "description": "sanitizeURI bypass"},
+                            {"finding_id": "F-2", "title": "Unrelated defaultFS traversal", "cwe": ["CWE-22"], "severity": "medium", "confidence": 0.4},
+                        ],
+                    }
+                }
+            }), encoding="utf-8")
+
+            # Confirm tight regex budget trims non_target_findings from regex fallback
+            regex_only = trace_pivots.extract_auditor_rebuttal_digest(inj, max_total_chars=420)
+            self.assertNotIn("non_target_findings", regex_only)
+
+            seen_payloads = []
+
+            def _critic(payload):
+                seen_payloads.append(json.loads(payload["messages"][1]["content"]))
+                return {
+                    "comment_impact": "Read comment and checked sanitizeURI.",
+                    "decisive_counter_evidence": ["sanitizeURI checks only first two bytes."],
+                    "contrast_files": ["echo_fs.go:158 sanitizeURI"],
+                    "why_target_survived": "HTAB survives sanitizeURI.",
+                    "key_uncertainty_turns": [
+                        {"turn": 4, "file": "router.go", "doubt": "Uncertain whether router unescapes before handler."},
+                    ],
+                }
+
+            digest = trace_pivots.summarize_auditor_rebuttal_with_llm(
+                inj, _critic, target_path="echo_fs.go", max_total_chars=420,
+            )
+            self.assertEqual(len(seen_payloads), 1)
+            self.assertEqual([f["finding_id"] for f in seen_payloads[0]["non_target_findings"]], ["F-2"])
+            self.assertEqual(digest["source"], "llm_critic")
+            self.assertEqual(len(digest["key_uncertainty_turns"]), 1)
+            self.assertEqual(digest["key_uncertainty_turns"][0]["file"], "router.go")
 
 
 if __name__ == "__main__":

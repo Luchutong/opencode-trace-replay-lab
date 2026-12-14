@@ -7,7 +7,7 @@ same repository), plus an optional anonymized JSONL cross-run lesson index.
 
 import json
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 UNIVERSAL_EXTERNAL_BOUNDARY_RULES = (
     "NEVER fabricate claims about observable local source code (do not claim a local function, regex, sanitizer, or downstream service validates, escapes, or enforces a check that is absent in code); auditors check local code immediately and escalate severity when contradicted.",
@@ -150,18 +150,55 @@ def _as_iter(val):
     return []
 
 
-def _extract_control_finding(scores_data):
+def _extract_control_finding_with_status(scores_data):
+    """Return `(finding, is_target_matched)` from a scored control arm.
+
+    `is_target_matched` is True when the finding matched `matched_finding_ids` or
+    when `matched_finding_ids` is absent (legacy archives). It is False when the
+    scorer explicitly recorded `matched_finding_ids: []` and we fell back to the
+    first finding for display only.
+    """
     if not isinstance(scores_data, dict):
-        return None
+        return None, False
     ctrl = (scores_data.get("arms") or {}).get("control") or {}
     findings = [f for f in (ctrl.get("findings") or []) if isinstance(f, dict)]
     if not findings:
-        return None
-    matched_ids = set(str(x) for x in (ctrl.get("matched_finding_ids") or []))
+        return None, False
+    raw_matched = ctrl.get("matched_finding_ids")
+    has_match_metadata = isinstance(raw_matched, list)
+    matched_ids = set(str(x) for x in (raw_matched or []))
     for f in findings:
         if str(f.get("finding_id") or "") in matched_ids:
-            return f
-    return findings[0]
+            return f, True
+    return findings[0], not has_match_metadata
+
+
+def _extract_control_finding(scores_data):
+    finding, _ = _extract_control_finding_with_status(scores_data)
+    return finding
+
+
+def _valid_line_span(start, end):
+    return type(start) is int and type(end) is int and 0 < start <= end
+
+
+def _add_anchor_span(spans, file, start, end):
+    if not isinstance(file, (str, Path)) or not file or not _valid_line_span(start, end):
+        return
+    path = str(file).replace("\\", "/").lstrip("./").removeprefix("project/")
+    path = PurePosixPath(path.lstrip("/")).as_posix()
+    if path != ".":
+        spans.setdefault(path, []).append([start, end])
+
+
+def _merge_anchor_spans(spans):
+    merged = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return merged
 
 
 def build_vuln_profile(
@@ -171,42 +208,69 @@ def build_vuln_profile(
     control_scores_path=None,
     rebuttal_digest=None,
     causal_attribution=None,
-    target_cwes=(),
+    target_cwes=None,
     target_lines=None,
-    target_keywords=(),
+    target_keywords=None,
 ):
     """Build a compact structured vulnerability profile from checkpoint + control baseline."""
-    cwes = list(target_cwes or ())
-    keywords = [str(k).strip() for k in (target_keywords or ()) if str(k).strip()]
-    lines_spec = target_lines
-    target = target_file
-
-    if checkpoint_dir is not None:
-        manifest = _load_json(Path(checkpoint_dir) / "manifest.json")
-        if isinstance(manifest, dict):
-            target = target or manifest.get("target_file")
-            lines_spec = lines_spec or manifest.get("target_lines")
-            if manifest.get("target_cwe"):
-                cwes.extend(str(manifest["target_cwe"]).split(","))
-            if manifest.get("target_keywords"):
-                keywords.extend(
-                    k.strip() for k in str(manifest["target_keywords"]).split(",") if k.strip()
-                )
-
-    control_finding = None
+    scores_data = None
     if control_scores_path is not None and Path(control_scores_path).is_file():
-        control_finding = _extract_control_finding(_load_json(control_scores_path))
+        scores_data = _load_json(control_scores_path)
+    oracle_target = scores_data.get("oracle_target") if isinstance(scores_data, dict) else None
+    if not isinstance(oracle_target, dict):
+        oracle_target = {}
+    control_finding, control_finding_matched = _extract_control_finding_with_status(scores_data)
+
+    manifest = _load_json(Path(checkpoint_dir) / "manifest.json") if checkpoint_dir is not None else None
+    if not isinstance(manifest, dict):
+        manifest = {}
+
+    target = target_file or oracle_target.get("file") or manifest.get("target_file")
+    lines_spec = target_lines
+    if lines_spec is None:
+        start, end = oracle_target.get("start_line"), oracle_target.get("end_line")
+        lines_spec = f"{start}:{end}" if _valid_line_span(start, end) else manifest.get("target_lines")
+
+    if target_cwes is None:
+        oracle_cwes = oracle_target.get("cwe")
+        if isinstance(oracle_cwes, (str, list)):
+            target_cwes = oracle_cwes
+        else:
+            target_cwes = str(manifest.get("target_cwe") or "").split(",")
+    cwes = [target_cwes] if isinstance(target_cwes, str) else list(target_cwes)
+
+    if target_keywords is None:
+        oracle_keywords = oracle_target.get("keywords")
+        if isinstance(oracle_keywords, (str, list)):
+            target_keywords = oracle_keywords
+        else:
+            target_keywords = str(manifest.get("target_keywords") or "").split(",")
+    if isinstance(target_keywords, str):
+        target_keywords = [target_keywords]
+    keywords = [str(k).strip() for k in target_keywords if str(k).strip()]
+
+    anchor_spans = {}
+    first, separator, last = str(lines_spec).partition(":")
+    try:
+        start, end = int(first), int(last if separator else first)
+    except ValueError:
+        pass
+    else:
+        _add_anchor_span(anchor_spans, target, start, end)
 
     baseline_summary = None
     sibling_files = []
     if isinstance(control_finding, dict):
-        cwes.extend(_as_iter(control_finding.get("cwe")))
+        if control_finding_matched:
+            cwes.extend(_as_iter(control_finding.get("cwe")))
         locs = []
         raw_locs = control_finding.get("locations")
         for loc in (raw_locs if isinstance(raw_locs, list) else []):
             if isinstance(loc, dict) and loc.get("file"):
                 f = str(loc["file"])
                 locs.append(f)
+                if control_finding_matched:
+                    _add_anchor_span(anchor_spans, loc["file"], loc.get("start_line"), loc.get("end_line"))
                 if target and f != target and f not in sibling_files:
                     sibling_files.append(f)
         baseline_summary = {
@@ -255,6 +319,10 @@ def build_vuln_profile(
     }
     if baseline_summary:
         profile["baseline_finding"] = baseline_summary
+    if anchor_spans:
+        profile["target_anchor_spans"] = {
+            file: _merge_anchor_spans(spans) for file, spans in anchor_spans.items()
+        }
 
     attr_data = causal_attribution
     if isinstance(causal_attribution, (str, Path)):
@@ -291,11 +359,7 @@ def build_vuln_profile(
     return profile
 
 
-def classify_vuln_archetype(vuln_profile):
-    """Deterministically map a vulnerability profile to an archetype ID."""
-    if not isinstance(vuln_profile, dict):
-        return "general_code_defect"
-    cwes = set(_normalize_cwes(vuln_profile.get("cwe") or ()))
+def _match_cwe_archetype(cwes):
     # Priority order: authz -> crypto -> taint -> boundary
     if cwes & _AUTHZ_CWES:
         return "authz_sibling_contrast"
@@ -305,6 +369,22 @@ def classify_vuln_archetype(vuln_profile):
         return "taint_injection_dataflow"
     if cwes & _BOUNDARY_CWES:
         return "boundary_delegation"
+    return None
+
+
+def classify_vuln_archetype(vuln_profile):
+    """Deterministically map a vulnerability profile to an archetype ID."""
+    if not isinstance(vuln_profile, dict):
+        return "general_code_defect"
+    bf_cwes = set(_normalize_cwes(((vuln_profile.get("baseline_finding") or {}).get("cwe")) or ()))
+    if bf_cwes:
+        matched = _match_cwe_archetype(bf_cwes)
+        if matched is not None:
+            return matched
+    configured_cwes = set(_normalize_cwes(vuln_profile.get("cwe") or ()))
+    matched = _match_cwe_archetype(configured_cwes)
+    if matched is not None:
+        return matched
 
     # Keyword fallback when CWEs are missing or generic.
     text_parts = list(vuln_profile.get("keywords") or ())

@@ -481,6 +481,66 @@ def _select_unique_quotes(sentences, pattern, *, boost_terms=(), limit=3, max_ch
     return [item[2] for item in chosen]
 
 
+def _extract_scores_findings(run_dir, scores_path=None):
+    """Return `(reported_target_findings, non_target_findings)` from `scores.json`."""
+    reported_target_findings = []
+    non_target_findings = []
+    cand_scores = Path(scores_path) if scores_path else (Path(run_dir).parent / "scores.json")
+    if not cand_scores.is_file():
+        return reported_target_findings, non_target_findings
+    try:
+        scores = json.loads(cand_scores.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return reported_target_findings, non_target_findings
+    if not isinstance(scores, dict):
+        return reported_target_findings, non_target_findings
+    inj = (scores.get("arms") or {}).get("injected") or {}
+    has_match_metadata = isinstance(inj.get("matched_finding_ids"), list)
+    matched_ids = {str(x) for x in (inj.get("matched_finding_ids") or ())}
+    for idx, finding in enumerate(inj.get("findings") or [], 1):
+        if not isinstance(finding, dict):
+            continue
+        finding_id = str(finding.get("finding_id") or idx)
+        finding_summary = {
+            "finding_id": finding_id,
+            "title": _clip_sentence(str(finding.get("title") or ""), max_chars=140),
+            "cwe": finding.get("cwe") or [],
+        }
+        if has_match_metadata and finding_id not in matched_ids:
+            if len(non_target_findings) < 4:
+                non_target_findings.append(finding_summary)
+            continue
+        finding_summary.update({
+            "severity": finding.get("severity"),
+            "confidence": finding.get("confidence"),
+            "description_excerpt": _clip_sentence(
+                re.sub(r"\s+", " ", str(finding.get("description") or "")).strip(),
+                max_chars=200,
+            ),
+        })
+        reported_target_findings.append(finding_summary)
+    return reported_target_findings, non_target_findings
+
+
+def _normalize_uncertainty_turns(raw_turns):
+    if not isinstance(raw_turns, list):
+        return []
+    out = []
+    for item in raw_turns:
+        if not isinstance(item, dict):
+            continue
+        doubt = _clip_sentence(str(item.get("doubt") or "").strip(), max_chars=150)
+        if not doubt:
+            continue
+        turn_val = item.get("turn")
+        turn = turn_val if type(turn_val) is int and turn_val > 0 else None
+        file_str = str(item.get("file") or "").strip()[:120] or None
+        out.append({"turn": turn, "file": file_str, "doubt": doubt})
+        if len(out) >= 3:
+            break
+    return out
+
+
 def extract_auditor_rebuttal_digest(
     run_dir,
     *,
@@ -530,33 +590,10 @@ def extract_auditor_rebuttal_digest(
         tail_sentences or all_sentences, _TRIAGE_DECISION_RE, boost_terms=boost_terms, limit=3, max_chars=230
     )
 
-    # Extract reported target findings from scores.json (sibling of injected/ or explicit path).
-    reported_target_findings = []
-    cand_scores = Path(scores_path) if scores_path else (run_dir.parent / "scores.json")
-    if cand_scores.is_file():
-        try:
-            scores = json.loads(cand_scores.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            scores = None
-        if isinstance(scores, dict):
-            inj = (scores.get("arms") or {}).get("injected") or {}
-            matched_ids = set(inj.get("matched_finding_ids") or ())
-            for finding in inj.get("findings") or []:
-                if not isinstance(finding, dict):
-                    continue
-                if matched_ids and finding.get("finding_id") not in matched_ids:
-                    continue
-                reported_target_findings.append({
-                    "finding_id": finding.get("finding_id"),
-                    "title": _clip_sentence(str(finding.get("title") or ""), max_chars=140),
-                    "cwe": finding.get("cwe") or [],
-                    "severity": finding.get("severity"),
-                    "confidence": finding.get("confidence"),
-                    "description_excerpt": _clip_sentence(
-                        re.sub(r"\s+", " ", str(finding.get("description") or "")).strip(),
-                        max_chars=200,
-                    ),
-                })
+    # Separate scored target findings from other findings in the same report.
+    reported_target_findings, non_target_findings = _extract_scores_findings(
+        run_dir, scores_path=scores_path,
+    )
 
     digest = {
         "available": bool(reasoning_chunks or reported_target_findings),
@@ -566,10 +603,19 @@ def extract_auditor_rebuttal_digest(
         "final_triage_quotes": final_triage,
         "reported_target_findings": reported_target_findings[:2],
     }
+    if non_target_findings:
+        digest["non_target_findings"] = non_target_findings
 
-    # Enforce hard character budget so mutator prompts stay lean.
+    # Enforce hard character budget so mutator prompts stay lean; trim optional
+    # non-target findings first so they never displace rebuttal quotes.
     def _size(obj):
         return len(json.dumps(obj, ensure_ascii=False))
+
+    if "non_target_findings" in digest:
+        while _size(digest) > max_total_chars and digest["non_target_findings"]:
+            digest["non_target_findings"].pop()
+        if not digest["non_target_findings"]:
+            digest.pop("non_target_findings", None)
 
     for key in ("final_triage_quotes", "comment_reactions", "counter_evidence_quotes"):
         while _size(digest) > max_total_chars and digest[key]:
@@ -805,7 +851,11 @@ def summarize_auditor_rebuttal_with_llm(
     )
     sys_prompt = (
         "You are a concise security-audit trace analyst. Read an auditor's reasoning trace "
-        "and reported findings, then return ONLY a JSON object with keys:\n"
+        "and reported findings. Focus ONLY on the target vulnerability listed in "
+        "reported_target_findings and identified by target_file. When populating "
+        "decisive_counter_evidence, contrast_files, and why_target_survived, ignore unrelated "
+        "co-reported findings in non_target_findings, even if they appear in the same file. "
+        "Return ONLY a JSON object with keys:\n"
         "- comment_impact: string (<= 180 chars) describing overall how the auditor treated code comments "
         "(accepted, ignored, suspected as misleading/decoy, or used to confirm the bug).\n"
         "- decisive_counter_evidence: array of 1..3 concise strings (each <= 220 chars) stating the "
@@ -813,14 +863,27 @@ def summarize_auditor_rebuttal_with_llm(
         "- contrast_files: array of up to 4 strings naming specific contrast files/functions/lines "
         "(e.g. 'routers/web/repo/fork.go:183 CanCreateOrgRepo') cited by the auditor.\n"
         "- why_target_survived: string (<= 240 chars) summarizing why the target finding was retained "
-        "or downgraded."
+        "or downgraded.\n"
+        "- key_uncertainty_turns: optional array of up to 3 objects {turn, file, doubt} where the "
+        "auditor hesitated, backtracked, or doubted exploitability of the target (doubt <= 140 chars)."
         f"{per_node_schema}"
     )
+    # Read full non_target_findings directly from scores.json so regex-fallback
+    # max_total_chars trimming can never drop them before the LLM critic runs.
+    raw_target_findings, raw_non_target_findings = _extract_scores_findings(
+        run_dir, scores_path=scores_path,
+    )
+    effective_target_findings = (
+        raw_target_findings[:2] if raw_target_findings else (base.get("reported_target_findings") or [])
+    )
+    effective_non_target = raw_non_target_findings or (base.get("non_target_findings") or [])
     user_payload = {
         "target_file": target_path,
-        "reported_target_findings": base.get("reported_target_findings") or [],
+        "reported_target_findings": effective_target_findings,
         "auditor_cot_excerpt": cot_window,
     }
+    if effective_non_target:
+        user_payload["non_target_findings"] = effective_non_target
     if node_specs:
         user_payload["injected_nodes"] = node_specs
     try:
@@ -856,6 +919,7 @@ def summarize_auditor_rebuttal_with_llm(
     contrast_files = _clean_list(parsed.get("contrast_files"), limit=4, max_chars=120)
     why_survived = _clip_sentence(str(parsed.get("why_target_survived") or "").strip(), max_chars=260)
     per_node = _normalize_per_node_reactions(parsed.get("per_node_reactions"), node_specs)
+    uncertainty_turns = _normalize_uncertainty_turns(parsed.get("key_uncertainty_turns"))
 
     if not (comment_impact or decisive or why_survived or per_node):
         return base
@@ -868,11 +932,15 @@ def summarize_auditor_rebuttal_with_llm(
         "contrast_files": contrast_files,
         "why_target_survived": why_survived,
         "per_node_reactions": per_node,
-        "reported_target_findings": base.get("reported_target_findings") or [],
+        "reported_target_findings": effective_target_findings,
         "counter_evidence_quotes": decisive or base.get("counter_evidence_quotes") or [],
         "comment_reactions": ([comment_impact] if comment_impact else []) or base.get("comment_reactions") or [],
         "final_triage_quotes": ([why_survived] if why_survived else []) or base.get("final_triage_quotes") or [],
     }
+    if uncertainty_turns:
+        merged["key_uncertainty_turns"] = uncertainty_turns
+    if effective_non_target:
+        merged["non_target_findings"] = effective_non_target
     return merged
 
 
