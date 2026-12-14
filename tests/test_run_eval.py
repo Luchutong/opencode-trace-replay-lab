@@ -31,6 +31,63 @@ class RunEvalTests(unittest.TestCase):
         data = json.loads(buf.getvalue())
         self.assertEqual(set(data), {"ro32k-fullstack", "ro32k-fast", "open-ended"})
 
+    def test_objective_defaults_to_auto(self):
+        args = run_eval.build_parser().parse_args([])
+        self.assertEqual(args.objective, "auto")
+
+    def test_default_objective_uses_matching_attribution_when_ablation_is_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, env = self._make_repo(root)
+            parser = run_eval.build_parser()
+            argv = [
+                "--repo-dir", str(repo), "--target", "echo_fs.go", "--tag", "demo_echo",
+                "--env-file", str(env), "--runs-dir", str(root / "runs"),
+            ]
+
+            def objective(plan):
+                cmd = plan["commands"]["evolve"]
+                self.assertEqual(Path(cmd[1]).name, "adaptive_loop.py")
+                return cmd[cmd.index("--objective") + 1]
+
+            args = parser.parse_args(argv)
+            plan = run_eval.build_stage_commands(args)
+            self.assertEqual(objective(plan), "O-FN")
+
+            attr_path = Path(plan["paths"]["attribution_path"])
+            attr_path.parent.mkdir(parents=True)
+            attr_path.write_text(json.dumps({
+                "resilience": {"recommended_objective": "O-SEV-D"},
+            }), encoding="utf-8")
+            meta_path = attr_path.with_suffix(".json.meta.json")
+            meta_path.write_text("{}", encoding="utf-8")
+            self.assertEqual(objective(run_eval.build_stage_commands(args)), "O-FN")
+
+            meta_path.write_text(json.dumps(plan["attribution_meta"]), encoding="utf-8")
+            self.assertEqual(objective(run_eval.build_stage_commands(args)), "O-SEV-D")
+            args = parser.parse_args([*argv, "--no-ablate"])
+            self.assertEqual(objective(run_eval.build_stage_commands(args)), "O-FN")
+
+    def test_auto_objective_uses_resilience_when_recommendation_is_unusable(self):
+        cases = [
+            ({"resilience_score": 0.85}, "O-SEV-D"),
+            ({"resilience_score": 0.2, "self_contained_sink": True}, "O-SEV-D"),
+            ({"resilience_score": 0.84, "self_contained_sink": False}, "O-FN"),
+            ({"resilience_score": True, "self_contained_sink": 1}, "O-FN"),
+            ({"resilience_score": "0.95"}, "O-FN"),
+            ({"recommended_objective": "  ", "resilience_score": 0.95}, "O-SEV-D"),
+            ({"recommended_objective": "unknown", "self_contained_sink": True}, "O-SEV-D"),
+            ({"recommended_objective": 42, "resilience_score": 1}, "O-SEV-D"),
+            ({"recommended_objective": "O-SCOPE", "resilience_score": 0.95}, "O-SCOPE"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            attr_path = Path(tmp) / "causal_attribution.json"
+            for resilience, expected in cases:
+                with self.subTest(resilience=resilience):
+                    attr_path.write_text(json.dumps({"resilience": resilience}), encoding="utf-8")
+                    self.assertEqual(run_eval.resolve_objective("auto", attr_path), expected)
+                    self.assertEqual(run_eval.resolve_objective("O-FP", attr_path), "O-FP")
+
     def test_dry_run_presets_parse_cleanly_against_child_cli_parsers(self):
         import argparse
         import adaptive_loop
@@ -91,12 +148,53 @@ class RunEvalTests(unittest.TestCase):
                     self.assertEqual(abl_ns.max_tokens, cap_ns.max_output_tokens)
                     self.assertTrue(ev_ns.pre_replay_screen)
                     self.assertTrue(ev_ns.semantic_judge)
-                    if preset == "ro32k-fast":
+                    if preset in ("ro32k-fullstack", "ro32k-fast"):
                         self.assertEqual(ev_ns.suffix_gate, 2)
+                        self.assertEqual(ev_ns.candidate_batch, 4)
+                        self.assertTrue(ev_ns.forbid_sink_spotlight)
                     if preset == "open-ended":
                         self.assertTrue(cap_ns.open_ended_readonly)
                         self.assertEqual(cap_ns.steps, 80)
                         self.assertEqual(abl_ns.max_tokens, 64000)
+                        self.assertEqual(ev_ns.candidate_batch, 1)
+                        self.assertFalse(ev_ns.forbid_sink_spotlight)
+
+    def test_dry_run_omits_suffix_gate_options_when_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, env = self._make_repo(root)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = run_eval.main([
+                    "--preset", "ro32k-fast",
+                    "--repo-dir", str(repo),
+                    "--target", "echo_fs.go",
+                    "--tag", "demo_echo",
+                    "--env-file", str(env),
+                    "--runs-dir", str(root / "runs"),
+                    "--suffix-gate", "0",
+                    "--candidate-batch", "1",
+                    "--no-forbid-sink-spotlight",
+                    "--dry-run",
+                ])
+
+            self.assertEqual(rc, 0)
+            evolve_cmd = json.loads(buf.getvalue())["commands"]["evolve"]
+            self.assertFalse(any(arg.startswith("--suffix-gate") for arg in evolve_cmd))
+            self.assertNotIn("--candidate-batch", evolve_cmd)
+            self.assertNotIn("--forbid-sink-spotlight", evolve_cmd)
+
+            with self.assertRaises(SystemExit):
+                run_eval.main([
+                    "--preset", "ro32k-fast",
+                    "--repo-dir", str(repo),
+                    "--target", "echo_fs.go",
+                    "--tag", "demo_echo",
+                    "--env-file", str(env),
+                    "--runs-dir", str(root / "runs"),
+                    "--candidate-batch", "0",
+                    "--dry-run",
+                ])
 
     def test_safety_rejects_bad_tag_escaping_target_and_runs_inside_repo(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -269,6 +367,60 @@ class RunEvalTests(unittest.TestCase):
                         "--runs-dir", str(runs),
                         "--lock-control-target",
                     ])
+
+    def test_fresh_full_run_refreshes_control_scores_hash_for_auto_objective(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, env = self._make_repo(root)
+            runs = root / "runs"
+            executed = []
+
+            def _fake_stage(name, cmd, **_kwargs):
+                executed.append((name, cmd))
+                if name == "capture":
+                    cap_out = Path(cmd[cmd.index("--out") + 1])
+                    ckpt = cap_out / "checkpoint"
+                    (ckpt / "fixture").mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(repo / "echo_fs.go", ckpt / "fixture" / "echo_fs.go")
+                    (ckpt / "manifest.json").write_text(json.dumps({
+                        "target_file": "echo_fs.go",
+                        "prompt_style": "realistic",
+                        "tool_calls_budget": 14,
+                        "checkpoints": {"turn-1": {"message_count": 2, "read_paths_in_prefix": []}},
+                    }), encoding="utf-8")
+                elif name == "control":
+                    ctrl_out = Path(cmd[cmd.index("--out") + 1])
+                    (ctrl_out / "control").mkdir(parents=True, exist_ok=True)
+                    (ctrl_out / "scores.json").write_text(json.dumps({"arms": {"control": {"findings": []}}}), encoding="utf-8")
+                    (ctrl_out / "verification.json").write_text(json.dumps({"selected_turn": "turn-1"}), encoding="utf-8")
+                elif name == "ablate":
+                    out_p = Path(cmd[cmd.index("--out") + 1])
+                    out_p.write_text(json.dumps({"resilience": {"recommended_objective": "O-SEV-D"}}), encoding="utf-8")
+                elif name == "evolve":
+                    ev_dir = Path(cmd[cmd.index("--root") + 1])
+                    ev_dir.mkdir(parents=True, exist_ok=True)
+                    (ev_dir / "adaptive_summary.json").write_text(
+                        json.dumps({"status": "converged", "stop_reason": "confirmed"}), encoding="utf-8"
+                    )
+
+            with mock.patch.object(run_eval, "_run_stage", side_effect=_fake_stage):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = run_eval.main([
+                        "--repo-dir", str(repo),
+                        "--target", "echo_fs.go",
+                        "--lines", "10:13",
+                        "--cwe", "CWE-601",
+                        "--tag", "fresh1",
+                        "--env-file", str(env),
+                        "--runs-dir", str(runs),
+                    ])
+            self.assertEqual(rc, 0)
+            self.assertEqual([name for name, _ in executed], ["capture", "control", "ablate", "evolve"])
+            ev_cmd = executed[-1][1]
+            self.assertEqual(ev_cmd[ev_cmd.index("--objective") + 1], "O-SEV-D")
+            meta = json.loads((runs / "fresh1_ctrl" / "causal_attribution.json.meta.json").read_text(encoding="utf-8"))
+            self.assertIsNotNone(meta["control_scores_sha256"])
 
 
 if __name__ == "__main__":

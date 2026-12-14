@@ -146,11 +146,23 @@ class ReconLoopTests(RepoReconTestCase):
         self.assertEqual([entry["args"] for entry in trace], [
             {"path": "sample.txt"}, {"pattern": "hell."},
         ])
+        self.assertEqual(toolkit.observations, [
+            {
+                "step": 1, "action": "read_file", "args": {"path": "sample.txt"},
+                "result": json.loads(history[3]["content"])["observation"],
+            },
+            {
+                "step": 2, "action": "grep_repo", "args": {"pattern": "hell."},
+                "result": json.loads(history[5]["content"])["observation"],
+            },
+        ])
         for entry in trace:
+            self.assertEqual(set(entry), {"step", "action", "args", "ok", "elapsed_ms", "summary"})
             self.assertTrue(entry["ok"])
             self.assertIsInstance(entry["elapsed_ms"], int)
             self.assertGreaterEqual(entry["elapsed_ms"], 0)
             self.assertTrue(entry["summary"])
+        self.assertIsNot(toolkit.observations[1]["args"], trace[1]["args"])
 
     def test_default_budget_forces_finalization_with_json_string_callback(self):
         toolkit = RepoReconToolkit(self.root, max_steps=1)
@@ -167,8 +179,72 @@ class ReconLoopTests(RepoReconTestCase):
         self.assertEqual(len(trace), 1)
         self.assertEqual(len(calls), 2)
         final_content = calls[-1]["messages"][-1]["content"]
-        self.assertIn('"action":"propose"', final_content)
-        self.assertIn("Do not request further tool calls", final_content)
+        self.assertEqual(
+            final_content,
+            'Finalize now. Return {"action":"propose","proposal":{...},"rationale":"..."}. '
+            'Do not request further tool calls.',
+        )
+
+    def test_batch_proposal_accepted_at_finalization(self):
+        toolkit = RepoReconToolkit(self.root)
+        batch = {
+            "action": "propose_batch",
+            "proposals": [{"edit_plan": []}, {"edits": []}],
+            "rationale": "Two alternatives",
+        }
+        calls = []
+
+        def llm_call(payload):
+            calls.append(payload["messages"])
+            return batch
+
+        response, trace = run_recon_loop(
+            llm_call, toolkit, "Review", max_steps=0, allow_batch_proposal=True,
+        )
+
+        self.assertEqual(response, batch)
+        self.assertEqual(trace, [])
+        self.assertEqual(toolkit.observations, [])
+        self.assertEqual(len(calls), 1)
+        self.assertIn('"action":"propose"', calls[0][-1]["content"])
+        self.assertIn('{"action":"propose_batch","proposals":[...],"rationale":"..."}',
+                      calls[0][-1]["content"])
+
+    def test_malformed_batch_proposal_repairs_in_session(self):
+        batch = {"action": "propose_batch", "proposals": [{"edits": []}]}
+        proposals_error = "propose_batch requires a non-empty proposals list of objects"
+        for invalid_fields, diagnostic in (
+            ({"proposals": []}, proposals_error),
+            ({"proposals": [{}, "invalid"]}, proposals_error),
+            ({"rationale": []}, "rationale must be a string"),
+        ):
+            with self.subTest(invalid_fields=invalid_fields):
+                toolkit = RepoReconToolkit(self.root)
+                malformed = {**batch, **invalid_fields}
+                replies = iter([malformed, batch])
+                calls = []
+
+                def llm_call(payload):
+                    calls.append(payload["messages"])
+                    return next(replies)
+
+                response, trace = run_recon_loop(
+                    llm_call, toolkit, "Review", allow_batch_proposal=True,
+                )
+
+                self.assertEqual(response, batch)
+                self.assertEqual(trace, [])
+                self.assertEqual(toolkit.observations, [])
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[1][:-2], calls[0])
+                self.assertEqual(calls[1][-2], {
+                    "role": "assistant", "content": json.dumps(malformed),
+                })
+                correction = calls[1][-1]["content"]
+                self.assertIn(f"Recon step 1: {diagnostic}", correction)
+                self.assertIn('"action":"propose"', correction)
+                self.assertIn('{"action":"propose_batch","proposals":[...],"rationale":"..."}',
+                              correction)
 
     def test_finalization_rejects_tool_actions_and_invalid_json(self):
         toolkit = RepoReconToolkit(self.root)
@@ -186,6 +262,150 @@ class ReconLoopTests(RepoReconTestCase):
                 with self.assertRaisesRegex(RuntimeError, f"Finalization: {diagnostic}"):
                     run_recon_loop(llm_call, toolkit, "Review", max_steps=0)
                 self.assertEqual(len(calls), 1)
+
+    def test_missing_action_repairs_in_session(self):
+        self.write("sample.txt", b"hello\n")
+        toolkit = RepoReconToolkit(self.root, max_steps=2)
+        malformed = {"foo": "bar"}
+        proposal = {"action": "propose", "proposal": {}, "rationale": "Read sample.txt"}
+        replies = iter([
+            malformed,
+            {"action": "read_file", "args": {"path": "sample.txt"}},
+            proposal,
+        ])
+        calls = []
+
+        def llm_call(payload):
+            calls.append(payload["messages"])
+            return next(replies)
+
+        response, trace = run_recon_loop(llm_call, toolkit, "Review")
+
+        self.assertEqual(response, proposal)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([(entry["step"], entry["action"]) for entry in trace], [(1, "read_file")])
+        self.assertEqual(calls[1][:2], calls[0])
+        self.assertEqual(calls[1][2], {"role": "assistant", "content": json.dumps(malformed)})
+        self.assertEqual(calls[1][3]["role"], "user")
+        self.assertIn("Recon step 1: unknown action None", calls[1][3]["content"])
+        self.assertIn("JSON object", calls[1][3]["content"])
+        self.assertEqual(calls[2][:len(calls[1])], calls[1])
+        self.assertEqual(json.loads(calls[2][-1]["content"])["observation"]["content"], "1: hello")
+
+    def test_finalization_repairs_tool_request_and_preserves_trace(self):
+        self.write("sample.txt", b"hello\n")
+        toolkit = RepoReconToolkit(self.root)
+        tool_call = '{"action":"list_files","args":{}}'
+        proposal = {"action": "propose", "proposal": {}, "rationale": "Reviewed files"}
+        replies = iter([tool_call, tool_call, proposal])
+        calls = []
+
+        def llm_call(payload):
+            calls.append(payload["messages"])
+            return next(replies)
+
+        response, trace = run_recon_loop(llm_call, toolkit, "Review", max_steps=1)
+
+        self.assertEqual(response, proposal)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([(entry["step"], entry["action"]) for entry in trace], [(1, "list_files")])
+        history = calls[-1]
+        self.assertEqual(history[:-2], calls[1])
+        self.assertEqual(json.loads(history[3]["content"])["observation"]["files"], ["sample.txt"])
+        self.assertEqual(sum(message["content"].startswith("Finalize now.") for message in history), 1)
+        self.assertEqual(history[-2], {"role": "assistant", "content": tool_call})
+        self.assertEqual(history[-1]["role"], "user")
+        self.assertIn("Finalization: expected a proposal", history[-1]["content"])
+        self.assertIn("Return a proposal only", history[-1]["content"])
+
+    def test_protocol_repair_budget_exhaustion(self):
+        toolkit = RepoReconToolkit(self.root)
+        malformed = "invalid " + "x" * 2500
+        replies = iter([malformed, {"foo": "bar"}, "[]"])
+        calls = []
+
+        def llm_call(payload):
+            calls.append(payload["messages"])
+            return next(replies)
+
+        with self.assertRaisesRegex(RuntimeError, "^Recon step 1: expected a JSON object$"):
+            run_recon_loop(llm_call, toolkit, "Review", max_protocol_repairs=2)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[1][-2], {"role": "assistant", "content": malformed[:2000]})
+        self.assertIn("invalid JSON", calls[1][-1]["content"])
+
+    def test_explicit_protocol_repairs_with_zero_recon_steps(self):
+        toolkit = RepoReconToolkit(self.root)
+        proposal = {"action": "propose", "proposal": {}, "rationale": "No tools needed"}
+        replies = iter([
+            {"action": "propose", "proposal": [], "rationale": "Invalid"},
+            {"action": "propose", "proposal": {}, "rationale": []},
+            proposal,
+        ])
+        calls = []
+
+        def llm_call(payload):
+            calls.append(payload["messages"])
+            return next(replies)
+
+        response, trace = run_recon_loop(
+            llm_call, toolkit, "Review", max_steps=0, max_protocol_repairs=2,
+        )
+
+        self.assertEqual(response, proposal)
+        self.assertEqual(trace, [])
+        self.assertEqual(len(calls), 3)
+        self.assertIn("propose requires a proposal object", calls[1][-1]["content"])
+        self.assertIn("rationale must be a string", calls[2][-1]["content"])
+
+    def test_protocol_repair_budget_is_shared_across_phases(self):
+        toolkit = RepoReconToolkit(self.root, max_steps=1)
+        tool_call = {"action": "list_files", "args": {}}
+        replies = iter([{"action": "list_files", "args": []}, tool_call, tool_call])
+        calls = []
+
+        def llm_call(payload):
+            calls.append(payload["messages"])
+            return next(replies)
+
+        with self.assertRaisesRegex(RuntimeError, "Finalization: expected a proposal"):
+            run_recon_loop(llm_call, toolkit, "Review", max_protocol_repairs=1)
+
+        self.assertEqual(len(calls), 3)
+        self.assertIn("Recon step 1: args must be an object", calls[1][-1]["content"])
+
+    def test_propose_allows_omitted_rationale(self):
+        toolkit = RepoReconToolkit(self.root)
+        proposal = {"action": "propose", "proposal": {"edit_plan": []}}
+        calls = []
+
+        def llm_call(payload):
+            calls.append(payload)
+            return proposal
+
+        response, trace = run_recon_loop(llm_call, toolkit, "Review", max_steps=0)
+        self.assertEqual(response, proposal)
+        self.assertEqual(trace, [])
+        self.assertEqual(len(calls), 1)
+
+    def test_propose_batch_rejected_when_batch_mode_disabled(self):
+        toolkit = RepoReconToolkit(self.root, max_steps=1)
+        single = {"action": "propose", "proposal": {"edit_plan": []}, "rationale": "Single"}
+        replies = iter([
+            {"action": "propose_batch", "proposals": [{"edit_plan": []}], "rationale": "Batch"},
+            single,
+        ])
+        calls = []
+
+        def llm_call(payload):
+            calls.append(payload["messages"])
+            return next(replies)
+
+        response, trace = run_recon_loop(llm_call, toolkit, "Review", max_protocol_repairs=1)
+        self.assertEqual(response, single)
+        self.assertEqual(trace, [])
+        self.assertEqual(len(calls), 2)
+        self.assertIn("unknown action 'propose_batch'", calls[1][-1]["content"])
 
     def test_sensitive_files_excluded_and_list_files_capped(self):
         (self.root / ".env").write_text("SECRET_KEY=topsecret\n", encoding="utf-8")

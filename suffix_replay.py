@@ -695,10 +695,12 @@ def run_counterfactual_attribution(
         )
         rec_obj = "O-SEV-D" if resilience_tier == "high" else "O-FN"
 
+    replay_meta = getattr(llm_call, "_suffix_replay_meta", None)
     return {
         "schema_version": "1.0",
         "target_file": _norm_rel(target_file),
         "samples_per_arm": max(1, int(samples)),
+        **({"replay_settings": dict(replay_meta)} if isinstance(replay_meta, dict) else {}),
         "evidence_files": evidence,
         "baseline": {
             "valid_samples": baseline["valid_samples"],
@@ -767,6 +769,13 @@ def make_suffix_llm_call(
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
 
+    llm_call._suffix_replay_meta = {
+        "model": resolved_model,
+        "max_tokens": int(max_tokens),
+        "disable_thinking": bool(disable_thinking),
+        "json_mode": bool(json_mode),
+        "finalize_nudge": bool(finalize_nudge),
+    }
     return llm_call
 
 

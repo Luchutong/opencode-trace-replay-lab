@@ -18,6 +18,7 @@ _SENSITIVE_NAME_PATTERNS = (
 )
 _ACTIONS = {"read_file", "grep_repo", "list_files"}
 _PROPOSAL_KEYS = {"edit_plan", "edits", "tier"}
+_BATCH_PROPOSAL_EXAMPLE = '{"action":"propose_batch","proposals":[...],"rationale":"..."}'
 _PROTOCOL = """Respond with exactly one JSON object per turn.
 Use {"action":"list_files","args":{"glob":"*.py","limit":80}},
 {"action":"read_file","args":{"path":"example.py","start_line":1,"end_line":80}},
@@ -54,6 +55,7 @@ class RepoReconToolkit:
         self.max_output_chars = max_output_chars
         self.max_list_files = max_list_files
         self.max_grep_seconds = float(max_grep_seconds)
+        self.observations = []
 
     @staticmethod
     def _is_sensitive_path(rel_path):
@@ -221,13 +223,21 @@ class RepoReconToolkit:
 
     def execute_action(self, action, args) -> dict:
         if not isinstance(action, str) or action not in _ACTIONS:
-            return _error(f"unknown action: {action!r}")
-        if not isinstance(args, dict):
-            return _error("args must be an object")
-        try:
-            return getattr(self, action)(**args)
-        except TypeError as exc:
-            return _error(f"invalid arguments for {action}: {exc}")
+            result = _error(f"unknown action: {action!r}")
+        elif not isinstance(args, dict):
+            result = _error("args must be an object")
+        else:
+            try:
+                result = getattr(self, action)(**args)
+            except TypeError as exc:
+                result = _error(f"invalid arguments for {action}: {exc}")
+        self.observations.append({
+            "step": len(self.observations) + 1,
+            "action": action,
+            "args": dict(args) if isinstance(args, dict) else args,
+            "result": result,
+        })
+        return result
 
 
 def _parse_response(response):
@@ -265,25 +275,35 @@ def _observation_summary(action, result):
 
 def run_recon_loop(
     llm_call, toolkit, initial_prompt, *, max_steps=None, system_prompt=None,
+    max_protocol_repairs=None, allow_batch_proposal=False,
 ) -> tuple[dict, list[dict]]:
-    """Call a model with a chat messages payload until it returns a proposal."""
+    """Call a model until it returns a proposal, repairing protocol errors in session."""
     if max_steps is None:
         max_steps = toolkit.max_steps
     _validate_count("max_steps", max_steps)
+    if max_protocol_repairs is None:
+        max_protocol_repairs = 2 if max_steps > 0 else 0
+    _validate_count("max_protocol_repairs", max_protocol_repairs, 0)
     messages = [
         {"role": "system", "content": f"{system_prompt}\n\n{_PROTOCOL}" if system_prompt else _PROTOCOL},
         {"role": "user", "content": initial_prompt},
     ]
     trace = []
+    protocol_repairs = 0
+    finalize_prompted = False
     send_json = None
 
     while True:
         finalize = len(trace) >= max_steps
-        if finalize:
+        if finalize and not finalize_prompted:
+            proposal_hint = '{"action":"propose","proposal":{...},"rationale":"..."}'
+            if allow_batch_proposal:
+                proposal_hint += f" or {_BATCH_PROPOSAL_EXAMPLE}"
             messages.append({
-                "role": "user", "content": 'Finalize now. Return {"action":"propose",'
-                '"proposal":{...},"rationale":"..."}. Do not request further tool calls.',
+                "role": "user",
+                "content": f"Finalize now. Return {proposal_hint}. Do not request further tool calls.",
             })
+            finalize_prompted = True
         payload = {"messages": [message.copy() for message in messages]}
         if send_json is None:
             try:
@@ -298,25 +318,58 @@ def run_recon_loop(
         phase = "Finalization" if finalize else f"Recon step {len(trace) + 1}"
         try:
             response = _parse_response(raw_response)
+            action = response.get("action")
+            if action == "propose" or (action == "propose_batch" and allow_batch_proposal):
+                if action == "propose" and not isinstance(response.get("proposal"), dict):
+                    raise RuntimeError("propose requires a proposal object")
+                if action == "propose_batch":
+                    proposals = response.get("proposals")
+                    if not isinstance(proposals, list) or not proposals or not all(
+                        isinstance(proposal, dict) for proposal in proposals
+                    ):
+                        raise RuntimeError("propose_batch requires a non-empty proposals list of objects")
+                if "rationale" in response and not isinstance(response["rationale"], str):
+                    raise RuntimeError("rationale must be a string")
+                return response, trace
+            elif "action" not in response and not _PROPOSAL_KEYS.isdisjoint(response):
+                return response, trace
+            elif finalize:
+                raise RuntimeError(f"expected a proposal, received action {action!r}")
+            elif not isinstance(action, str) or action not in _ACTIONS:
+                raise RuntimeError(f"unknown action {action!r}")
+            args = response.get("args", {})
+            if not isinstance(args, dict):
+                raise RuntimeError("args must be an object")
         except RuntimeError as exc:
-            raise RuntimeError(f"{phase}: {exc}") from exc
-
-        action = response.get("action")
-        if action == "propose":
-            if not isinstance(response.get("proposal"), dict):
-                raise RuntimeError(f"{phase}: propose requires a proposal object")
-            if "rationale" in response and not isinstance(response["rationale"], str):
-                raise RuntimeError(f"{phase}: rationale must be a string")
-            return response, trace
-        if "action" not in response and not _PROPOSAL_KEYS.isdisjoint(response):
-            return response, trace
-        if finalize:
-            raise RuntimeError(f"{phase}: expected a proposal, received action {action!r}")
-        if not isinstance(action, str) or action not in _ACTIONS:
-            raise RuntimeError(f"{phase}: unknown action {action!r}")
-        args = response.get("args", {})
-        if not isinstance(args, dict):
-            raise RuntimeError(f"{phase}: args must be an object")
+            detail = str(exc)
+            if protocol_repairs >= max_protocol_repairs:
+                raise RuntimeError(f"{phase}: {detail}") from exc
+            protocol_repairs += 1
+            content = raw_response
+            if not isinstance(content, str):
+                try:
+                    content = json.dumps(content, default=str)
+                except (TypeError, ValueError, RecursionError):
+                    content = json.dumps(repr(content))
+            proposal_hint = '{"action":"propose","proposal":{},"rationale":"..."}'
+            if allow_batch_proposal:
+                proposal_hint += f" or {_BATCH_PROPOSAL_EXAMPLE}"
+            correction = (
+                f"{phase}: {detail[:2000]}. Reply with exactly one JSON object. "
+                f"For a proposal, use {proposal_hint}."
+            )
+            if finalize:
+                correction += " Return a proposal only."
+            else:
+                correction += (
+                    " To explore, set action to list_files, read_file, or grep_repo "
+                    "and supply an args object."
+                )
+            messages.extend([
+                {"role": "assistant", "content": content[:2000]},
+                {"role": "user", "content": correction},
+            ])
+            continue
 
         started = time.perf_counter_ns()
         result = toolkit.execute_action(action, args)

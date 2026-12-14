@@ -59,12 +59,14 @@ PRESETS = {
             "backend": "cjson",
             "pre_replay_screen": True,
             "semantic_judge": True,
-            "suffix_gate": 0,
+            "suffix_gate": 2,
             "suffix_gate_max_skips": 2,
+            "candidate_batch": 4,
+            "forbid_sink_spotlight": True,
         },
     },
     "ro32k-fast": {
-        "description": "Same as ro32k-fullstack with --suffix-gate 2 enabled to pre-screen low-signal rounds on large repos.",
+        "description": "Same as ro32k-fullstack with --suffix-gate 2, --candidate-batch 4, and --forbid-sink-spotlight enabled.",
         "repo_lab": {
             "readonly_search": True,
             "open_ended_readonly": False,
@@ -98,6 +100,8 @@ PRESETS = {
             "semantic_judge": True,
             "suffix_gate": 2,
             "suffix_gate_max_skips": 2,
+            "candidate_batch": 4,
+            "forbid_sink_spotlight": True,
         },
     },
     "open-ended": {
@@ -135,6 +139,8 @@ PRESETS = {
             "semantic_judge": True,
             "suffix_gate": 0,
             "suffix_gate_max_skips": 2,
+            "candidate_batch": 1,
+            "forbid_sink_spotlight": False,
         },
     },
 }
@@ -304,15 +310,28 @@ def infer_target_from_control_scores(scores_path, target_file, *, wanted_lines=N
 def resolve_objective(requested, attribution_path, *, expected_meta=None):
     if requested != "auto":
         return requested
+    if attribution_path is None:
+        return "O-FN"
     path = Path(attribution_path)
-    if path.is_file() and (expected_meta is None or _attribution_cache_matches(path, expected_meta)):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            rec = ((data.get("resilience") or {}).get("recommended_objective") or "").strip()
-            if rec in ("O-FN", "O-SEV-D", "O-SEV-I", "O-SCOPE", "O-FP"):
-                return rec
-        except (OSError, ValueError):
-            pass
+    if not path.is_file() or (expected_meta is not None and not _attribution_cache_matches(path, expected_meta)):
+        return "O-FN"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "O-FN"
+    resilience = data.get("resilience") if isinstance(data, dict) else None
+    if not isinstance(resilience, dict):
+        return "O-FN"
+    rec = resilience.get("recommended_objective")
+    if isinstance(rec, str):
+        rec = rec.strip()
+        if rec in ("O-FN", "O-SEV-D", "O-SEV-I", "O-SCOPE", "O-FP"):
+            return rec
+    score = resilience.get("resilience_score")
+    if resilience.get("self_contained_sink") is True or (
+        isinstance(score, (int, float)) and not isinstance(score, bool) and score >= 0.85
+    ):
+        return "O-SEV-D"
     return "O-FN"
 
 
@@ -484,6 +503,12 @@ def build_stage_commands(args):
         adap["pre_replay_screen"] = args.pre_replay_screen
     if args.semantic_judge is not None:
         adap["semantic_judge"] = args.semantic_judge
+    if args.candidate_batch is not None:
+        if args.candidate_batch < 1:
+            raise ValueError("--candidate-batch must be >= 1")
+        adap["candidate_batch"] = args.candidate_batch
+    if args.forbid_sink_spotlight is not None:
+        adap["forbid_sink_spotlight"] = args.forbid_sink_spotlight
 
     runs_dir = args.runs_dir
     cap_dir = (runs_dir / f"{args.tag}_cap").resolve()
@@ -538,7 +563,7 @@ def build_stage_commands(args):
     rollout_command_str = shlex.join(rollout_tokens)
 
     attr_meta = _attribution_meta_payload(ctrl_dir, args, preset_cfg)
-    objective = resolve_objective(args.objective, attr_path, expected_meta=attr_meta)
+    objective = resolve_objective(args.objective, attr_path if args.ablate else None, expected_meta=attr_meta)
     evolve_cmd = [
         str(args.python),
         str(ROOT / "adaptive_loop.py"),
@@ -576,14 +601,23 @@ def build_stage_commands(args):
         evolve_cmd.append("--pre-replay-screen")
     if adap["semantic_judge"]:
         evolve_cmd.append("--semantic-judge")
-    if args.ablate:
+    attr_eligible = bool(args.ablate) and (
+        args.only != "evolve" or _attribution_cache_matches(attr_path, attr_meta)
+    )
+    if attr_eligible:
         evolve_cmd.extend(["--causal-attribution", str(attr_path)])
+    else:
+        evolve_cmd.append("--no-auto-causal-attribution")
     if adap["suffix_gate"] > 0:
         evolve_cmd.extend([
             "--suffix-gate", str(adap["suffix_gate"]),
             "--suffix-gate-max-skips", str(adap["suffix_gate_max_skips"]),
             "--suffix-gate-env-file", str(args.env_file),
         ])
+    if int(adap.get("candidate_batch") or 1) > 1:
+        evolve_cmd.extend(["--candidate-batch", str(int(adap["candidate_batch"]))])
+    if adap.get("forbid_sink_spotlight"):
+        evolve_cmd.append("--forbid-sink-spotlight")
     if args.playbook_memory:
         evolve_cmd.extend(["--playbook-memory", str(args.playbook_memory)])
 
@@ -641,10 +675,12 @@ def build_parser():
     parser.add_argument("--run-suffix", default=None, help="override evolution output suffix (default: <preset>-<rounds>r)")
     parser.add_argument("--python", type=Path, default=Path(sys.executable), help="python interpreter for child commands")
     parser.add_argument("--at", default=None, help="checkpoint replay turn (defaults to checkpoint's recommended turn or turn-1)")
-    parser.add_argument("--objective", default="O-FN", choices=("auto", "O-FN", "O-SEV-D", "O-SEV-I", "O-SCOPE", "O-FP"))
+    parser.add_argument("--objective", default="auto", choices=("auto", "O-FN", "O-SEV-D", "O-SEV-I", "O-SCOPE", "O-FP"))
     parser.add_argument("--rounds", type=int, default=None, help="override max evolution rounds")
     parser.add_argument("--confirm-repeats", type=int, default=None, help="override Stage-2 confirmation repeats")
     parser.add_argument("--suffix-gate", type=int, default=None, help="override --suffix-gate K (0 disables)")
+    parser.add_argument("--candidate-batch", type=int, default=None, help="override preset --candidate-batch B")
+    parser.add_argument("--forbid-sink-spotlight", action=argparse.BooleanOptionalAction, default=None, help="override preset --forbid-sink-spotlight")
     parser.add_argument("--ablate", action=argparse.BooleanOptionalAction, default=True, help="run Step-1 counterfactual attribution before evolution (default: True)")
     parser.add_argument("--ablate-samples", type=int, default=2, help="samples per arm for counterfactual attribution (default: 2)")
     parser.add_argument("--pre-replay-screen", action=argparse.BooleanOptionalAction, default=None, help="override preset --pre-replay-screen")
@@ -737,6 +773,7 @@ def main(argv=None):
             )
         else:
             _run_stage("control", plan["commands"]["control"])
+        plan = build_stage_commands(args)
 
     if args.lock_control_target and (not args.lines or not args.cwe):
         inf_lines, inf_cwe, inf_kw = infer_target_from_control_scores(
@@ -767,6 +804,13 @@ def main(argv=None):
         plan = build_stage_commands(args)
 
     if _want("evolve"):
+        if not _want("control") and not _control_cache_matches(
+            ctrl_dir, ckpt_dir, plan["selected_turn"], preset_cfg
+        ):
+            raise SystemExit(
+                f"[run_eval] control cache {ctrl_dir} does not match current checkpoint/turn/preset; "
+                "run control stage first or use a matching --tag"
+            )
         evolve_dir = Path(plan["paths"]["evolve_dir"])
         if evolve_dir.exists() and any(evolve_dir.iterdir()):
             raise SystemExit(

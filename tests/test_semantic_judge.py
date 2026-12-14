@@ -151,3 +151,19 @@ def test_screen_does_not_read_outside_repo(tmp_path, edit_plan):
         assert semantic_judge.screen_edit_plan_semantics(edit_plan, root, call) is None
     find_line.assert_not_called()
     call.assert_not_called()
+
+
+def test_screen_system_prompt_aligns_with_external_boundary_policy(tmp_path, edit_plan):
+    call = Mock(return_value={"pass": True, "issues": []})
+    result = semantic_judge.screen_edit_plan_semantics(edit_plan, tmp_path, call)
+    assert result == {"pass": True, "issues": []}
+    assert semantic_judge._ISSUE_CATEGORIES == (
+        "looks_like_decoy", "contradicts_local_code", "primes_attack_surface", "off_target_drift",
+    )
+    system_prompt = call.call_args.args[0]["messages"][0]["content"]
+    assert "ALLOW" in system_prompt
+    assert "external-context" in system_prompt
+    for category in semantic_judge._ISSUE_CATEGORIES:
+        assert category in system_prompt
+    assert "policy is owned by fronting proxy" in system_prompt
+    assert "cleanUrl only strips ? and #" in system_prompt
