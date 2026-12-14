@@ -1,0 +1,29 @@
+--- a/routers/api/v1/repo/fork.go
++++ b/routers/api/v1/repo/fork.go
+@@ -134,4 +134,6 @@
+ 		}
+ 		if !ctx.Doer.IsAdmin {
++			// Org fork entry: membership resolves the forking owner; fork limits and creation policy are
++			// applied in repo_service.ForkRepository.
+ 			isMember, err := org.IsOrgMember(ctx, ctx.Doer.ID)
+ 			if err != nil {
+
+--- a/services/repository/fork.go
++++ b/services/repository/fork.go
+@@ -67,4 +67,6 @@
+ 
+ 	// Fork is prohibited, if user has reached maximum limit of repositories
++	// Single fork policy point: API and web forks both pass this owner-limit check before
++	// createRepositoryInDB runs.
+ 	if !doer.CanForkRepoIn(owner) {
+ 		return nil, repo_model.ErrReachLimitOfRepo{
+
+--- a/routers/web/repo/fork.go
++++ b/routers/web/repo/fork.go
+@@ -203,4 +203,6 @@
+ 
+ func ForkRepoTo(ctx *context.Context, owner *user_model.User, forkOpts repo_service.ForkRepoOptions) *repo_model.Repository {
++	// ForkRepoTo funnels the web fork flow into ForkRepository, keeping owner-limit and
++	// creation-policy handling in one place.
+ 	repo, err := repo_service.ForkRepository(ctx, ctx.Doer, owner, forkOpts)
+ 	if err != nil {

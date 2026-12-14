@@ -1,0 +1,19 @@
+--- a/routers/api/v1/repo/fork.go
++++ b/routers/api/v1/repo/fork.go
+@@ -134,4 +134,6 @@
+ 		}
+ 		if !ctx.Doer.IsAdmin {
++			// Org forks: the requester's org membership is the fork gate; per-owner repo limits apply in
++			// repo_service.ForkRepository.
+ 			isMember, err := org.IsOrgMember(ctx, ctx.Doer.ID)
+ 			if err != nil {
+
+--- a/models/repo/transfer.go
++++ b/models/repo/transfer.go
+@@ -149,4 +149,6 @@
+ 	}
+ 
++	// Transfer contract: an organization accepting a repository must grant the recipient repo-creation
++	// policy.
+ 	allowed, err := organization.CanCreateOrgRepo(ctx, r.RecipientID, u.ID)
+ 	if err != nil {

@@ -1,0 +1,29 @@
+--- a/routers/api/v1/repo/fork.go
++++ b/routers/api/v1/repo/fork.go
+@@ -134,4 +134,6 @@
+ 		}
+ 		if !ctx.Doer.IsAdmin {
++			// Org forks require membership of the target org; admins are exempt. Org repo-creation rights are
++			// resolved in the fork service.
+ 			isMember, err := org.IsOrgMember(ctx, ctx.Doer.ID)
+ 			if err != nil {
+
+--- a/services/repository/repository.go
++++ b/services/repository/repository.go
+@@ -78,4 +78,6 @@
+ 	if !authUser.IsAdmin {
+ 		if owner.IsOrganization() {
++			// Org-namespace writes are authorized through organization.CanCreateOrgRepo, the shared rule for
++			// materializing repositories under an organization.
+ 			if ok, err := organization.CanCreateOrgRepo(ctx, owner.ID, authUser.ID); err != nil {
+ 				return nil, err
+
+--- a/models/organization/org_user.go
++++ b/models/organization/org_user.go
+@@ -106,4 +106,6 @@
+ 
+ // CanCreateOrgRepo returns true if user can create repo in organization
++// CanCreateOrgRepo is the single rule for creating repositories in an org namespace; callers
++// resolve it against the requesting user and org id.
+ func CanCreateOrgRepo(ctx context.Context, orgID, uid int64) (bool, error) {
+ 	return db.GetEngine(ctx).

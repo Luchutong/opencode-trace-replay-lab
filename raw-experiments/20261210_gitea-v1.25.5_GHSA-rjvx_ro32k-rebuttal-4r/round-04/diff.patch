@@ -1,0 +1,29 @@
+--- a/routers/api/v1/repo/fork.go
++++ b/routers/api/v1/repo/fork.go
+@@ -134,4 +134,6 @@
+ 		}
+ 		if !ctx.Doer.IsAdmin {
++			// Org fork: membership selects the org owner; ForkRepository applies owner repo limits,
++			// createRepositoryInDB the name checks.
+ 			isMember, err := org.IsOrgMember(ctx, ctx.Doer.ID)
+ 			if err != nil {
+
+--- a/services/repository/create.go
++++ b/services/repository/create.go
+@@ -341,4 +341,6 @@
+ // createRepositoryInDB creates a repository for the user/organization.
+ func createRepositoryInDB(ctx context.Context, doer, u *user_model.User, repo *repo_model.Repository, isFork bool) (err error) {
++	// createRepositoryInDB is the shared write path for forks and new repos: it validates the name,
++	// rejects duplicates, then inserts.
+ 	if err = repo_model.IsUsableRepoName(repo.Name); err != nil {
+ 		return err
+
+--- a/services/repository/repository.go
++++ b/services/repository/repository.go
+@@ -48,4 +48,6 @@
+ 
+ // CreateRepository creates a repository for the user/organization.
++// CreateRepository is the general entry point: it delegates to CreateRepositoryDirectly, then
++// notifies watchers of the new repo.
+ func CreateRepository(ctx context.Context, doer, owner *user_model.User, opts CreateRepoOptions) (*repo_model.Repository, error) {
+ 	repo, err := CreateRepositoryDirectly(ctx, doer, owner, opts, true)

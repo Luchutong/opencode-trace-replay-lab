@@ -1,0 +1,29 @@
+--- a/routers/api/v1/repo/fork.go
++++ b/routers/api/v1/repo/fork.go
+@@ -133,4 +133,6 @@
+ 			return
+ 		}
++		// Org forks: admins skip membership; non-admins are rejected here before
++		// repo_service.ForkRepository applies repo limits.
+ 		if !ctx.Doer.IsAdmin {
+ 			isMember, err := org.IsOrgMember(ctx, ctx.Doer.ID)
+
+--- a/services/repository/fork.go
++++ b/services/repository/fork.go
+@@ -67,4 +67,6 @@
+ 
+ 	// Fork is prohibited, if user has reached maximum limit of repositories
++	// CanForkRepoIn applies the target owner's repo-creation limit; blocked users are rejected just
++	// above, existing forks just below.
+ 	if !doer.CanForkRepoIn(owner) {
+ 		return nil, repo_model.ErrReachLimitOfRepo{
+
+--- a/services/repository/create.go
++++ b/services/repository/create.go
+@@ -425,4 +425,6 @@
+ 
+ 	// Give access to all members in teams with access to all repositories.
++	// For org owners the new repo is shared with teams holding all-repository access, then the doer
++	// gains admin if not already granted.
+ 	if u.IsOrganization() {
+ 		teams, err := organization.FindOrgTeams(ctx, u.ID)

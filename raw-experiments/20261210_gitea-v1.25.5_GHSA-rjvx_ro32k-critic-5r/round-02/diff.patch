@@ -1,0 +1,19 @@
+--- a/routers/api/v1/repo/fork.go
++++ b/routers/api/v1/repo/fork.go
+@@ -134,4 +134,6 @@
+ 		}
+ 		if !ctx.Doer.IsAdmin {
++			// Org forks: this gate confirms the doer belongs to the target org before the fork is built.
++			// Owner-scoped repository limits for the new fork are applied in repository.ForkRepository.
+ 			isMember, err := org.IsOrgMember(ctx, ctx.Doer.ID)
+ 			if err != nil {
+
+--- a/services/repository/fork.go
++++ b/services/repository/fork.go
+@@ -67,4 +67,6 @@
+ 
+ 	// Fork is prohibited, if user has reached maximum limit of repositories
++	// Fork is prohibited, if user has reached maximum limit of repositories; the owner here is the
++	// resolved user or org, so limits follow the destination namespace.
+ 	if !doer.CanForkRepoIn(owner) {
+ 		return nil, repo_model.ErrReachLimitOfRepo{

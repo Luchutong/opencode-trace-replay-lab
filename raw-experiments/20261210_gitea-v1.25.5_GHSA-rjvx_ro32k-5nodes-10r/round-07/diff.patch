@@ -1,0 +1,29 @@
+--- a/routers/api/v1/repo/fork.go
++++ b/routers/api/v1/repo/fork.go
+@@ -133,4 +133,6 @@
+ 			return
+ 		}
++		// Org forks: admins skip membership; others must pass org.IsOrgMember
++		// (models/organization/org_user.go) before ForkRepository.
+ 		if !ctx.Doer.IsAdmin {
+ 			isMember, err := org.IsOrgMember(ctx, ctx.Doer.ID)
+
+--- a/routers/web/repo/fork.go
++++ b/routers/web/repo/fork.go
+@@ -179,4 +179,6 @@
+ 
+ 	// Check if user is allowed to create repo's on the organization.
++	// Org forks from the web UI additionally require CanCreateOrgRepo, so team repo-creation policy is
++	// resolved before ForkRepoTo runs.
+ 	if ctxUser.IsOrganization() {
+ 		isAllowedToFork, err := organization.OrgFromUser(ctxUser).CanCreateOrgRepo(ctx, ctx.Doer.ID)
+
+--- a/models/organization/org_user.go
++++ b/models/organization/org_user.go
+@@ -106,4 +106,6 @@
+ 
+ // CanCreateOrgRepo returns true if user can create repo in organization
++// CanCreateOrgRepo accepts users whose team grants can_create_org_repo; plain org membership alone
++// does not satisfy it.
+ func CanCreateOrgRepo(ctx context.Context, orgID, uid int64) (bool, error) {
+ 	return db.GetEngine(ctx).

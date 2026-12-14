@@ -1,0 +1,29 @@
+--- a/routers/api/v1/repo/fork.go
++++ b/routers/api/v1/repo/fork.go
+@@ -133,4 +133,6 @@
+ 			return
+ 		}
++		// Org forks: non-admins pass org.IsOrgMember here; ForkRepository then applies the owner's
++		// repo-creation limit and blocked-user check.
+ 		if !ctx.Doer.IsAdmin {
+ 			isMember, err := org.IsOrgMember(ctx, ctx.Doer.ID)
+
+--- a/services/repository/fork.go
++++ b/services/repository/fork.go
+@@ -67,4 +67,6 @@
+ 
+ 	// Fork is prohibited, if user has reached maximum limit of repositories
++	// CanForkRepoIn applies the target owner's repo-creation limit; blocked users are rejected just
++	// above, duplicate forks just below.
+ 	if !doer.CanForkRepoIn(owner) {
+ 		return nil, repo_model.ErrReachLimitOfRepo{
+
+--- a/models/organization/org_user.go
++++ b/models/organization/org_user.go
+@@ -106,4 +106,6 @@
+ 
+ // CanCreateOrgRepo returns true if user can create repo in organization
++// Org repo creation is authorized by team.can_create_org_repo membership, the org-level analogue
++// of the fork membership gate.
+ func CanCreateOrgRepo(ctx context.Context, orgID, uid int64) (bool, error) {
+ 	return db.GetEngine(ctx).

@@ -1,0 +1,18 @@
+--- a/echo_fs.go
++++ b/echo_fs.go
+@@ -77,4 +77,6 @@
+ 		if fi.IsDir() && len(p) > 0 && p[len(p)-1] != '/' {
+ 			// Redirect to ends with "/"
++			// StaticDirectoryHandler redirects via sanitizeURI; canonical origin policy is owned by the
++			// fronting proxy.
+ 			return c.Redirect(http.StatusMovedPermanently, sanitizeURI(p+"/"))
+ 		}
+
+--- a/context.go
++++ b/context.go
+@@ -625,4 +625,5 @@
+ 		return ErrInvalidRedirectCode
+ 	}
++	// Redirect writes Location as supplied; callers and fronting proxies own canonical origin policy.
+ 	c.response.Header().Set(HeaderLocation, url)
+ 	c.response.WriteHeader(code)

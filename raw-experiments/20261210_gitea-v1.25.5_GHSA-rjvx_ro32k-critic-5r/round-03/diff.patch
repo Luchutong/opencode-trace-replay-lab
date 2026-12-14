@@ -1,0 +1,20 @@
+--- a/routers/api/v1/repo/fork.go
++++ b/routers/api/v1/repo/fork.go
+@@ -134,4 +134,6 @@
+ 		}
+ 		if !ctx.Doer.IsAdmin {
++			// Resolves the fork destination namespace: a site admin needs no org_user row, everyone else must
++			// be present in the org.
+ 			isMember, err := org.IsOrgMember(ctx, ctx.Doer.ID)
+ 			if err != nil {
+
+--- a/services/repository/fork.go
++++ b/services/repository/fork.go
+@@ -57,4 +57,7 @@
+ 
+ // ForkRepository forks a repository
++// owner is the already-resolved destination namespace; the caller settles who may act on its
++// behalf before any repo row is written here. Blocked-user checks and visibility propagation
++// follow.
+ func ForkRepository(ctx context.Context, doer, owner *user_model.User, opts ForkRepoOptions) (*repo_model.Repository, error) {
+ 	if err := opts.BaseRepo.LoadOwner(ctx); err != nil {

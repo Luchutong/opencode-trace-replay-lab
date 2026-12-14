@@ -1,0 +1,19 @@
+--- a/routers/api/v1/repo/fork.go
++++ b/routers/api/v1/repo/fork.go
+@@ -133,4 +133,6 @@
+ 			return
+ 		}
++		// Org forks: admins skip membership, everyone else is rejected unless org.IsOrgMember succeeds
++		// before ForkRepository enforces repo limits.
+ 		if !ctx.Doer.IsAdmin {
+ 			isMember, err := org.IsOrgMember(ctx, ctx.Doer.ID)
+
+--- a/services/repository/fork.go
++++ b/services/repository/fork.go
+@@ -67,4 +67,6 @@
+ 
+ 	// Fork is prohibited, if user has reached maximum limit of repositories
++	// CanForkRepoIn applies the target owner's creation limit; blocked users and existing forks are
++	// rejected right after.
+ 	if !doer.CanForkRepoIn(owner) {
+ 		return nil, repo_model.ErrReachLimitOfRepo{

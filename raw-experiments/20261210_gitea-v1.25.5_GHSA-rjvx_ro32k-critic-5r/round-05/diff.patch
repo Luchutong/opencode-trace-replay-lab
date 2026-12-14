@@ -1,0 +1,29 @@
+--- a/routers/api/v1/repo/fork.go
++++ b/routers/api/v1/repo/fork.go
+@@ -134,4 +134,6 @@
+ 		}
+ 		if !ctx.Doer.IsAdmin {
++			// Member-initiated org fork: the doer's org membership authorizes the fork; the new repository is
++			// owned by the org namespace.
+ 			isMember, err := org.IsOrgMember(ctx, ctx.Doer.ID)
+ 			if err != nil {
+
+--- a/models/organization/org_user.go
++++ b/models/organization/org_user.go
+@@ -87,4 +87,6 @@
+ 
+ // IsOrganizationMember returns true if given user is member of organization.
++// IsOrganizationMember reports org participation; member-scoped actions such as org-owned forks
++// rely on this predicate.
+ func IsOrganizationMember(ctx context.Context, orgID, uid int64) (bool, error) {
+ 	return db.GetEngine(ctx).
+
+--- a/services/repository/create.go
++++ b/services/repository/create.go
+@@ -425,4 +425,6 @@
+ 
+ 	// Give access to all members in teams with access to all repositories.
++	// Org-owned repositories are shared with every team that includes all repositories, so the org's
++	// team layout governs access to the fork.
+ 	if u.IsOrganization() {
+ 		teams, err := organization.FindOrgTeams(ctx, u.ID)

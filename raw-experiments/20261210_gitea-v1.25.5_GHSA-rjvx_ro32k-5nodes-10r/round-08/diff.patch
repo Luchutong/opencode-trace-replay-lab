@@ -1,0 +1,29 @@
+--- a/routers/api/v1/repo/fork.go
++++ b/routers/api/v1/repo/fork.go
+@@ -133,4 +133,6 @@
+ 			return
+ 		}
++		// Org forks: non-admins pass org.IsOrgMember (models/organization/org.go) here; admins skip
++		// straight to the same service-side limits.
+ 		if !ctx.Doer.IsAdmin {
+ 			isMember, err := org.IsOrgMember(ctx, ctx.Doer.ID)
+
+--- a/services/repository/fork.go
++++ b/services/repository/fork.go
+@@ -67,4 +67,6 @@
+ 
+ 	// Fork is prohibited, if user has reached maximum limit of repositories
++	// CanForkRepoIn applies the target owner's repo-creation limit; blocked forkers are rejected just
++	// above, existing forks just below.
+ 	if !doer.CanForkRepoIn(owner) {
+ 		return nil, repo_model.ErrReachLimitOfRepo{
+
+--- a/models/organization/org.go
++++ b/models/organization/org.go
+@@ -99,4 +99,6 @@
+ 
+ // IsOrgMember returns true if given user is member of organization.
++// IsOrgMember resolves org_user membership; the fork handler treats it as the sole gate for
++// non-admin forkers.
+ func (org *Organization) IsOrgMember(ctx context.Context, uid int64) (bool, error) {
+ 	return IsOrganizationMember(ctx, org.ID, uid)
