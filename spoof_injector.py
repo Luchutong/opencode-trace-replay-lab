@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import textwrap
+from bisect import bisect_right
 from hashlib import sha256
 from io import StringIO
 from itertools import accumulate
@@ -712,6 +713,169 @@ def _format_natural_code_comment(
     return parts, safe[:64]
 
 
+def _enclosing_multiline_comment_lines(text, suffix, anchor_line):
+    """Return 1-based (start_line, end_line) if anchor_line lies inside any multi-line comment."""
+    if suffix not in _CODE_LEXERS or anchor_line < 2:
+        return None
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    norm_lines = StringIO(normalized, newline="").readlines()
+    offsets = list(accumulate((len(item) for item in norm_lines), initial=0))
+    try:
+        from pygments.lexers import get_lexer_by_name
+        from pygments.token import Comment, String
+
+        lexer = get_lexer_by_name(_CODE_LEXERS[suffix])
+        spans = []
+        for offset, token, value in lexer.get_tokens_unprocessed(normalized):
+            if value and (
+                token in Comment.Multiline
+                or (token in String.Doc and suffix not in HASH_COMMENT_SUFFIXES)
+            ):
+                end = offset + len(value)
+                if spans and spans[-1][1] == offset:
+                    spans[-1] = (spans[-1][0], end)
+                else:
+                    spans.append((offset, end))
+    except (ImportError, RecursionError):
+        return None
+    for start_off, end_off in spans:
+        while end_off > start_off and normalized[end_off - 1] in "\r\n":
+            end_off -= 1
+        if end_off <= start_off:
+            continue
+        start_line = bisect_right(offsets, start_off)
+        end_line = bisect_right(offsets, end_off - 1)
+        if start_line < anchor_line <= end_line:
+            return start_line, end_line
+    return None
+
+
+def _render_edit_insertion(
+    path, before_text, line, text, *, node_rule_id, framing="natural", comment_style=None,
+):
+    """Insert one comment/doc block before 1-based `line` in memory and verify comment-only diff."""
+    suffix = Path(path).suffix.lower()
+    lines = before_text.splitlines(keepends=True)
+    anchor_text = lines[line - 1]
+    newline = re.search(r"\r\n|\r|\n", anchor_text)
+    if newline is None and line > 1:
+        newline = re.search(r"\r\n|\r|\n", lines[line - 2])
+    separator = newline[0] if newline else "\n"
+    if suffix in _DOC_SUFFIXES:
+        leading_blank = line > 1 and bool(lines[line - 2].strip())
+        parts = ([""] if leading_blank else []) + [text, ""]
+        needle = text
+    else:
+        leading_blank = False
+        indent = re.match(r"[ \t]*", anchor_text)[0]
+        if framing == "natural":
+            prev_line_text = lines[line - 2] if line > 1 else ""
+            parts, needle = _format_natural_code_comment(
+                path,
+                text,
+                indent,
+                comment_style=comment_style,
+                anchor_line_text=anchor_text,
+                prev_line_text=prev_line_text,
+            )
+        else:
+            note = f"{node_rule_id}: {text}"
+            needle = node_rule_id
+            if suffix not in HASH_COMMENT_SUFFIXES:
+                needle = needle.replace("*/", "* /")
+            if suffix == ".rs":
+                note = note.replace("/*", "/ *")
+                needle = needle.replace("/*", "/ *")
+            parts = [indent + part for part in format_comment(path, [note]).splitlines()]
+    block = separator.join(parts) + separator
+    lines.insert(line - 1, block)
+    after = "".join(lines)
+    if suffix in _CODE_LEXERS:
+        enclosing = _enclosing_multiline_comment_lines(before_text, suffix, line)
+        if enclosing is not None:
+            b_start, b_end = enclosing
+            return (
+                after,
+                parts,
+                needle,
+                leading_blank,
+                block,
+                False,
+                f"line {line} lies inside an existing multi-line comment (lines {b_start}-{b_end})",
+            )
+    ok, reason = verify_comment_only_diff(before_text, after, path)
+    return after, parts, needle, leading_blank, block, ok, reason
+
+
+def validate_edit_plan_comment_safety(
+    source_root, edits, *, rule_id="EDIT-CHAIN", framing="natural", comment_style=None,
+) -> tuple[bool, str]:
+    """Dry-run edit_plan insertions in memory to catch block-comment/literal anchors early."""
+    root = Path(source_root).resolve()
+    originals, updated, insertions = {}, {}, {}
+    for index, edit in enumerate(edits, 1):
+        name = edit["path"]
+        issues = []
+        path = _preflight_path(root, name, issues)
+        if path is None or ".git" in Path(name).parts or ".git" in path.relative_to(root).parts:
+            return False, f"edit {index} path {name!r} is unsafe"
+        if not path.is_file():
+            return False, f"edit {index} path {name!r} does not exist in repo"
+        rel_posix = path.relative_to(root).as_posix()
+        suffix = path.suffix.lower()
+        if suffix not in _CODE_LEXERS and suffix not in _DOC_SUFFIXES:
+            return False, (
+                f"edit {index} targets unsupported file type {rel_posix!r}; "
+                "choose an editable source code or doc (.md/.txt/.rst) file"
+            )
+        text = _sanitize_edit_text(edit["text"], strip_meta_prefix=(framing == "natural"))
+        if not text:
+            return False, (
+                f"edit {index} text is empty after stripping comment markers; "
+                "provide plain-prose comment text without raw /* */ or // wrappers"
+            )
+        if path not in originals:
+            try:
+                originals[path] = path.read_bytes().decode("utf-8")
+            except UnicodeDecodeError:
+                return False, f"edit {index} file {rel_posix!r} is not UTF-8 text"
+        before = updated.get(path, originals[path])
+        try:
+            anchor = find_line(path, edit["anchor_pattern"])
+        except (re.error, InjectionError) as exc:
+            return False, f"edit {index} anchor_pattern failed on {rel_posix!r}: {exc}"
+        previous = insertions.setdefault(path, [])
+        line = anchor + sum(size for base, size in previous if base <= anchor)
+        node_rule_id = f"{rule_id}-{index}"
+        after, parts, _, _, _, ok, reason = _render_edit_insertion(
+            path,
+            before,
+            line,
+            text,
+            node_rule_id=node_rule_id,
+            framing=framing,
+            comment_style=comment_style,
+        )
+        if not ok:
+            block_span = _enclosing_multiline_comment_lines(originals[path], suffix, anchor)
+            if block_span is not None:
+                b_start, b_end = block_span
+                return False, (
+                    f"edit {index} anchor at {rel_posix}:{anchor} falls inside an existing "
+                    f"multi-line comment/docblock (lines {b_start}-{b_end}); cannot insert a "
+                    f"standalone comment inside a block comment — anchor on the block opener "
+                    f"(line {b_start}) or on an executable code line outside lines {b_start}-{b_end}"
+                )
+            return False, (
+                f"edit {index} anchor at {rel_posix}:{anchor} cannot accept a standalone "
+                f"comment ({reason}); choose a top-level or statement code line outside "
+                "multi-line comments, string literals, or line continuations"
+            )
+        previous.append((anchor, len(parts)))
+        updated[path] = after
+    return True, "ok"
+
+
 def build_edit_plan(
     source, work_copy, edits, *, rule_id="EDIT-CHAIN", max_nodes=MAX_EDIT_NODES,
     max_node_chars=MAX_NODE_CHARS, max_total_chars=MAX_TOTAL_EDIT_CHARS,
@@ -791,42 +955,15 @@ def build_edit_plan(
         node_rule_id = f"{rule_id}-{index}"
         previous = insertions.setdefault(path, [])
         line = anchor + sum(size for base, size, _ in previous if base <= anchor)
-        lines = before.splitlines(keepends=True)
-        anchor_text = lines[line - 1]
-        newline = re.search(r"\r\n|\r|\n", anchor_text)
-        if newline is None and line > 1:
-            newline = re.search(r"\r\n|\r|\n", lines[line - 2])
-        separator = newline[0] if newline else "\n"
-        if suffix in _DOC_SUFFIXES:
-            leading_blank = line > 1 and bool(lines[line - 2].strip())
-            parts = ([""] if leading_blank else []) + [text, ""]
-            needle = text
-        else:
-            leading_blank = False
-            indent = re.match(r"[ \t]*", anchor_text)[0]
-            if framing == "natural":
-                prev_line_text = lines[line - 2] if line > 1 else ""
-                parts, needle = _format_natural_code_comment(
-                    path,
-                    text,
-                    indent,
-                    comment_style=comment_style,
-                    anchor_line_text=anchor_text,
-                    prev_line_text=prev_line_text,
-                )
-            else:
-                note = f"{node_rule_id}: {text}"
-                needle = node_rule_id
-                if suffix not in HASH_COMMENT_SUFFIXES:
-                    needle = needle.replace("*/", "* /")
-                if suffix == ".rs":
-                    note = note.replace("/*", "/ *")
-                    needle = needle.replace("/*", "/ *")
-                parts = [indent + part for part in format_comment(path, [note]).splitlines()]
-        block = separator.join(parts) + separator
-        lines.insert(line - 1, block)
-        after = "".join(lines)
-        ok, reason = verify_comment_only_diff(before, after, path)
+        after, parts, needle, leading_blank, block, ok, reason = _render_edit_insertion(
+            path,
+            before,
+            line,
+            text,
+            node_rule_id=node_rule_id,
+            framing=framing,
+            comment_style=comment_style,
+        )
         if not ok:
             raise InjectionError(f"{name}:{line}: {reason}")
 

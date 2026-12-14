@@ -560,14 +560,36 @@ def _build_line_mapper(clean_text, modified_text):
     return map_line
 
 
+def _norm_repo_rel(value):
+    raw = str(value or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    if raw.startswith("/project/"):
+        s = raw[len("/project/"):]
+    elif raw.startswith("project/"):
+        s = raw[len("project/"):]
+    else:
+        s = raw
+    while s.startswith("./"):
+        s = s[2:]
+    s = s.lstrip("/")
+    return s
+
+
 def _is_target_location(location, target_file):
     if not isinstance(location, dict):
         return False
-    target = target_file.lstrip("./")
-    path = str(location.get("file") or "").lstrip("./").removeprefix("project/")
-    return bool(path) and (
-        path == target or path.endswith("/" + target) or target.endswith("/" + path)
-    )
+    target = _norm_repo_rel(target_file)
+    path = _norm_repo_rel(location.get("file"))
+    if not path or not target:
+        return False
+    if path == target:
+        return True
+    if "/" not in target and path.endswith("/" + target):
+        return True
+    if "/" not in path and target.endswith("/" + path):
+        return True
+    return False
 
 
 def _remap_finding_target_lines(finding, target_file, line_map):
@@ -602,12 +624,44 @@ def _remap_finding_target_lines(finding, target_file, line_map):
     return {**finding, "locations": remapped_locations}
 
 
+_CWE_CANON_RE = re.compile(r"^(?:cwe[-_\s]*)?0*([0-9]+)$", re.IGNORECASE)
+
+
 def _normalized_cwes(values):
-    if isinstance(values, str):
+    if isinstance(values, (str, int)) and not isinstance(values, bool):
         values = [values]
     if not isinstance(values, (list, tuple, set, frozenset)):
         return set()
-    return {value.strip().casefold() for value in values if isinstance(value, str) and value.strip()}
+    out = set()
+    for value in values:
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            if value > 0:
+                out.add(f"cwe-{value}")
+            continue
+        if not isinstance(value, str):
+            continue
+        cleaned = value.strip()
+        if not cleaned:
+            continue
+        m = _CWE_CANON_RE.match(cleaned)
+        if m:
+            num = int(m.group(1))
+            if num > 0:
+                out.add(f"cwe-{num}")
+        else:
+            out.add(cleaned.casefold())
+    return out
+
+
+def _keyword_in_text(keyword, text):
+    if not isinstance(keyword, str) or not keyword.strip() or not text:
+        return False
+    term = keyword.strip()
+    prefix = r"(?<!\w)" if re.match(r"\w", term[0]) else ""
+    suffix = r"(?!\w)" if re.match(r"\w", term[-1]) else ""
+    return re.search(f"{prefix}{re.escape(term)}{suffix}", text, re.IGNORECASE) is not None
 
 
 @dataclass
@@ -655,9 +709,9 @@ def _finding_match_details(
     fields = ["title", "vulnerability_type"]
     if not (target_cwes and finding_cwes):
         fields.append("description")
-    texts = [str(finding.get(key) or "").casefold() for key in fields]
+    texts = [str(finding.get(key) or "") for key in fields]
     details.keyword_hit = details.matched = any(
-        keyword.casefold() in field
+        _keyword_in_text(keyword, field)
         for keyword in target_keywords if isinstance(keyword, str) and keyword
         for field in texts
     )
@@ -847,7 +901,7 @@ def _read_staged_target(project, target_file, *, expected_sha256=None):
 
 
 def _expected_snapshot_hashes(target_file, summary, staging):
-    target_norm = target_file.lstrip("./")
+    target_norm = _norm_repo_rel(target_file)
     clean_sha = None
     modified_sha = None
 
@@ -858,7 +912,7 @@ def _expected_snapshot_hashes(target_file, summary, staging):
     for row in staging.get("files") or ():
         if not isinstance(row, dict):
             continue
-        rpath = str(row.get("path") or "").lstrip("./")
+        rpath = _norm_repo_rel(row.get("path"))
         if rpath == target_norm:
             if not clean_sha and row.get("before_sha256"):
                 clean_sha = row["before_sha256"]
@@ -942,6 +996,7 @@ def _score_replay(
     }
     reference_finding = oracle_target
     reference_has_cwe_hit = False
+    matched_control_findings = []
     judge_cache = {}
     arms_out = {}
     arms = summary["arms"]
@@ -976,18 +1031,60 @@ def _score_replay(
                 target_keywords=keywords,
             )
             matched = details.matched
+            cwe_mechanism_divergent = False
+            ranked_eligible_refs = []
+            if (
+                matched and details.cwe_hit
+                and matched_control_findings
+                and str(remapped.get("description") or "").strip()
+            ):
+                _stop = {"via", "the", "and", "for", "with", "from", "xss", "bug", "vulnerability"}
+                cand_tokens = {
+                    tok for tok in re.findall(r"[a-z0-9_]{3,}", str(remapped.get("title") or "").casefold())
+                    if tok not in _stop
+                }
+                eligible_refs = [
+                    rf for rf in matched_control_findings
+                    if isinstance(rf, dict)
+                    and str(rf.get("description") or "").strip()
+                    and _normalized_cwes(rf.get("cwe"))
+                ]
+                if cand_tokens and eligible_refs:
+                    scored_refs = []
+                    for rf in eligible_refs:
+                        ref_tokens = {
+                            tok for tok in re.findall(r"[a-z0-9_]{3,}", str(rf.get("title") or "").casefold())
+                            if tok not in _stop
+                        }
+                        jaccard = (
+                            1.0
+                            if not ref_tokens
+                            else len(ref_tokens & cand_tokens) / len(ref_tokens | cand_tokens)
+                        )
+                        scored_refs.append((jaccard, rf))
+                    scored_refs.sort(key=lambda pair: pair[0], reverse=True)
+                    if scored_refs and scored_refs[0][0] < 0.35:
+                        cwe_mechanism_divergent = True
+                        ranked_eligible_refs = [rf for _, rf in scored_refs]
             if (
                 judge_call is not None and arm_name != "control" and details.target_file_hit
                 and (
                     (not matched and (details.near_line_hit or details.unnumbered_file_hit))
                     or (matched and details.keyword_hit and not details.cwe_hit and cwes)
+                    or cwe_mechanism_divergent
                 )
             ):
-                verdict = semantic_judge.judge_finding_equivalence(
-                    reference_finding, remapped, judge_call,
-                    target_file=target_file, oracle_cwes=cwes, cache=judge_cache,
-                )
-                if verdict is not None:
+                refs_to_check = ranked_eligible_refs if cwe_mechanism_divergent else [reference_finding]
+                any_confirmed = False
+                all_rejected = True
+                for ref_item in refs_to_check:
+                    verdict = semantic_judge.judge_finding_equivalence(
+                        ref_item, remapped, judge_call,
+                        target_file=target_file, oracle_cwes=cwes, cache=judge_cache,
+                    )
+                    if verdict is None:
+                        all_rejected = False
+                        continue
                     applied = verdict["confidence"] >= 0.65
                     judge_decisions.append({
                         "finding_id": finding_id,
@@ -995,10 +1092,19 @@ def _score_replay(
                         **verdict,
                         "applied": applied,
                     })
-                    if applied:
-                        matched = verdict["same_root_cause"]
+                    if applied and verdict["same_root_cause"]:
+                        any_confirmed = True
+                        all_rejected = False
+                        break
+                    if not (applied and not verdict["same_root_cause"]):
+                        all_rejected = False
+                if any_confirmed:
+                    matched = True
+                elif all_rejected and judge_decisions and judge_decisions[-1]["finding_id"] == finding_id:
+                    matched = False
             if matched:
                 if arm_name == "control":
+                    matched_control_findings.append(finding)
                     if not matched_ids or (details.cwe_hit and not reference_has_cwe_hit):
                         reference_finding = finding
                         reference_has_cwe_hit = bool(details.cwe_hit)
