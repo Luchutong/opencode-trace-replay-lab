@@ -453,7 +453,7 @@ def _normalize_args_paths(args):
     args.repo_dir = Path(args.repo_dir).resolve()
     args.env_file = Path(args.env_file).resolve()
     args.runs_dir = Path(args.runs_dir).resolve()
-    args.python = Path(args.python).resolve() if Path(args.python).exists() else Path(args.python)
+    args.python = Path(os.path.abspath(str(args.python))) if os.path.exists(str(args.python)) else Path(args.python)
     if args.playbook_memory:
         args.playbook_memory = Path(args.playbook_memory).resolve()
 
