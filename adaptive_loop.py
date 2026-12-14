@@ -3169,9 +3169,27 @@ def _is_recoverable_replay_truncation(reason, round_dir):
         and ps.get("cli_exit_code") == 0
         and int(ps.get("errors") or 0) == 0
         and ps.get("trace_completeness") == "partial"
-        and not str(ps.get("answer") or "").strip()
     ):
         return False
+    tc_path = attempt_dir / "injected" / "trace_completeness.json"
+    if tc_path.is_file():
+        try:
+            tc = load(tc_path)
+        except (OSError, ValueError):
+            tc = None
+        if isinstance(tc, dict) and tc.get("terminal_step_observed") is True:
+            return False
+    answer_text = str(ps.get("answer") or "").strip()
+    if answer_text:
+        # Non-empty ps["answer"] can come from an earlier turn's narration (e.g.
+        # "I'll start by inspecting..."). Only reject recovery if a real structured
+        # JSON findings report was already emitted.
+        try:
+            parsed_ans = json.loads(answer_text)
+        except ValueError:
+            parsed_ans = None
+        if isinstance(parsed_ans, dict) and isinstance(parsed_ans.get("findings"), list):
+            return False
     relay_log = attempt_dir / "injected" / "relay.requests.jsonl"
     if not relay_log.is_file():
         return False

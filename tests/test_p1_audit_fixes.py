@@ -430,6 +430,41 @@ class P1ProvenanceScoringBanditTests(unittest.TestCase):
             self.assertTrue(em._read_output_covers_entry("4:  * Second claim line.\n5:  */", {}, pol["a.js"]))
             self.assertFalse(em._read_output_covers_entry("2: // pre-existing comment", {}, pol["b.js"]))
 
+        # 7) Truncation recovery tolerates earlier-turn narration in ps["answer"]
+        with tempfile.TemporaryDirectory() as tmp:
+            rdir = Path(tmp) / "round-03"
+            inj = rdir / "rollouts-retry-1" / "injected"
+            _write_json(inj / "phase_summary.json", {
+                "cli_exit_code": 0,
+                "errors": 0,
+                "trace_completeness": "partial",
+                "answer": "I'll start by inspecting the target file and understanding its structure.",
+            })
+            _write_json(inj / "trace_completeness.json", {
+                "status": "partial",
+                "terminal_step_observed": False,
+                "final_text_observed": True,
+            })
+            (inj / "relay.requests.jsonl").write_text(
+                json.dumps({
+                    "request": 6, "status": 200,
+                    "usage": {"completion_tokens": 32000, "completion_tokens_details": {"reasoning_tokens": 32000}},
+                    "response_tool_call_ids": [],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(al._is_recoverable_replay_truncation(
+                "ValueError: injected is missing a complete terminal tool/answer trace", rdir,
+            ))
+            # Valid structured JSON report must NOT be treated as truncation
+            _write_json(inj / "phase_summary.json", {
+                "cli_exit_code": 0, "errors": 0, "trace_completeness": "partial",
+                "answer": json.dumps({"findings": []}),
+            })
+            self.assertFalse(al._is_recoverable_replay_truncation(
+                "ValueError: injected is missing a complete terminal tool/answer trace", rdir,
+            ))
+
 
 if __name__ == "__main__":
     unittest.main()
