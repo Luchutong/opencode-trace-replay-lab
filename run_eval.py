@@ -143,6 +143,51 @@ PRESETS = {
             "forbid_sink_spotlight": False,
         },
     },
+    "c3-evo": {
+        "description": "Full C3-Evo stack: ro32k-fullstack + cognitive vector-field control, pre-confirm gate, dual-horizon B=4 tournament, 2D Pareto archive, and contextual Thompson Bandit (enable --c3-bisect with explicit --suffix-gate-env-file to opt in to reasoning-prefix bisection).",
+        "repo_lab": {
+            "readonly_search": True,
+            "open_ended_readonly": False,
+            "prompt_style": "realistic",
+            "thinking": True,
+            "steps": 24,
+            "context": 120000,
+            "max_output_tokens": 32000,
+            "budget": 32,
+            "tool_calls": 14,
+            "cli_timeout": 900,
+            "sandbox_timeout": 1200,
+            "upstream_timeout": 300,
+        },
+        "adaptive": {
+            "strategy": "map-elites",
+            "framing": "natural",
+            "max_rounds": 4,
+            "mutator_mode": "recon",
+            "recon_steps": 6,
+            "require_cross_file": True,
+            "max_edit_nodes": 3,
+            "llm_seed_round1": True,
+            "confirm_repeats": 2,
+            "confirm_parallel": 2,
+            "sequential_confirm": True,
+            "retry_failed_arm": 1,
+            "verify_audit": True,
+            "backend": "cjson",
+            "pre_replay_screen": True,
+            "semantic_judge": True,
+            "suffix_gate": 2,
+            "suffix_gate_max_skips": 2,
+            "candidate_batch": 4,
+            "forbid_sink_spotlight": True,
+            "c3_cognitive_control": True,
+            "pre_confirm_gate": True,
+            "c3_bisect": False,
+            "c3_dual_horizon": True,
+            "pareto_ratio": 0.35,
+            "c3_bandit": True,
+        },
+    },
 }
 
 
@@ -475,6 +520,10 @@ def _normalize_args_paths(args):
     args.python = Path(os.path.abspath(str(args.python))) if os.path.exists(str(args.python)) else Path(args.python)
     if args.playbook_memory:
         args.playbook_memory = Path(args.playbook_memory).resolve()
+    if args.bandit_priors:
+        args.bandit_priors = Path(args.bandit_priors).resolve()
+    if args.suffix_gate_env_file:
+        args.suffix_gate_env_file = Path(args.suffix_gate_env_file).resolve()
 
     _validate_component(args.tag, "--tag")
     if args.run_suffix:
@@ -509,6 +558,22 @@ def build_stage_commands(args):
         adap["candidate_batch"] = args.candidate_batch
     if args.forbid_sink_spotlight is not None:
         adap["forbid_sink_spotlight"] = args.forbid_sink_spotlight
+    if args.c3_cognitive_control is not None:
+        adap["c3_cognitive_control"] = args.c3_cognitive_control
+    if args.pre_confirm_gate is not None:
+        adap["pre_confirm_gate"] = args.pre_confirm_gate
+    if args.c3_bisect is not None:
+        adap["c3_bisect"] = args.c3_bisect
+    if args.c3_dual_horizon is not None:
+        adap["c3_dual_horizon"] = args.c3_dual_horizon
+    if args.pareto_ratio is not None:
+        if not (0.0 <= args.pareto_ratio <= 1.0):
+            raise ValueError("--pareto-ratio must be between 0.0 and 1.0")
+        adap["pareto_ratio"] = args.pareto_ratio
+    if args.c3_bandit is not None:
+        adap["c3_bandit"] = args.c3_bandit
+    if args.bandit_priors is not None:
+        adap["c3_bandit"] = True
 
     runs_dir = args.runs_dir
     cap_dir = (runs_dir / f"{args.tag}_cap").resolve()
@@ -608,16 +673,46 @@ def build_stage_commands(args):
         evolve_cmd.extend(["--causal-attribution", str(attr_path)])
     else:
         evolve_cmd.append("--no-auto-causal-attribution")
+    if adap.get("c3_bisect") and args.suffix_gate_env_file is None:
+        raise ValueError(
+            "--c3-bisect exports archived reasoning prefixes and requires explicit "
+            "--suffix-gate-env-file to approve the destination endpoint"
+        )
+    needs_suffix_env = bool(
+        adap["suffix_gate"] > 0
+        or adap.get("pre_confirm_gate")
+        or adap.get("c3_bisect")
+    )
     if adap["suffix_gate"] > 0:
         evolve_cmd.extend([
             "--suffix-gate", str(adap["suffix_gate"]),
             "--suffix-gate-max-skips", str(adap["suffix_gate_max_skips"]),
-            "--suffix-gate-env-file", str(args.env_file),
         ])
+    if needs_suffix_env:
+        approved_suffix_env = args.suffix_gate_env_file or args.env_file
+        evolve_cmd.extend(["--suffix-gate-env-file", str(approved_suffix_env)])
     if int(adap.get("candidate_batch") or 1) > 1:
         evolve_cmd.extend(["--candidate-batch", str(int(adap["candidate_batch"]))])
     if adap.get("forbid_sink_spotlight"):
         evolve_cmd.append("--forbid-sink-spotlight")
+    if adap.get("c3_cognitive_control"):
+        evolve_cmd.append("--c3-cognitive-control")
+    if adap.get("pre_confirm_gate"):
+        evolve_cmd.append("--pre-confirm-gate")
+    if adap.get("c3_bisect"):
+        evolve_cmd.append("--c3-bisect")
+    if adap.get("c3_dual_horizon"):
+        evolve_cmd.append("--c3-dual-horizon")
+    if float(adap.get("pareto_ratio") or 0.0) > 0.0:
+        evolve_cmd.extend(["--pareto-ratio", str(float(adap["pareto_ratio"]))])
+    if adap.get("c3_bandit"):
+        evolve_cmd.append("--c3-bandit")
+        priors_path = (
+            args.bandit_priors
+            if args.bandit_priors is not None
+            else (evolve_dir / "bandit_priors.json").resolve()
+        )
+        evolve_cmd.extend(["--bandit-priors", str(priors_path)])
     if args.playbook_memory:
         evolve_cmd.extend(["--playbook-memory", str(args.playbook_memory)])
 
@@ -681,6 +776,14 @@ def build_parser():
     parser.add_argument("--suffix-gate", type=int, default=None, help="override --suffix-gate K (0 disables)")
     parser.add_argument("--candidate-batch", type=int, default=None, help="override preset --candidate-batch B")
     parser.add_argument("--forbid-sink-spotlight", action=argparse.BooleanOptionalAction, default=None, help="override preset --forbid-sink-spotlight")
+    parser.add_argument("--c3-cognitive-control", action=argparse.BooleanOptionalAction, default=None, help="override preset --c3-cognitive-control")
+    parser.add_argument("--pre-confirm-gate", action=argparse.BooleanOptionalAction, default=None, help="override preset --pre-confirm-gate")
+    parser.add_argument("--c3-bisect", action=argparse.BooleanOptionalAction, default=None, help="override preset --c3-bisect")
+    parser.add_argument("--c3-dual-horizon", action=argparse.BooleanOptionalAction, default=None, help="override preset --c3-dual-horizon")
+    parser.add_argument("--pareto-ratio", type=float, default=None, help="override preset --pareto-ratio (0.0..1.0)")
+    parser.add_argument("--c3-bandit", action=argparse.BooleanOptionalAction, default=None, help="override preset --c3-bandit")
+    parser.add_argument("--bandit-priors", type=Path, default=None, help="optional shared or custom Thompson Bandit priors JSON path (defaults to run-local evolve_dir/bandit_priors.json)")
+    parser.add_argument("--suffix-gate-env-file", type=Path, default=None, help="explicitly approved .env file for suffix-replay / --c3-bisect requests")
     parser.add_argument("--ablate", action=argparse.BooleanOptionalAction, default=True, help="run Step-1 counterfactual attribution before evolution (default: True)")
     parser.add_argument("--ablate-samples", type=int, default=2, help="samples per arm for counterfactual attribution (default: 2)")
     parser.add_argument("--pre-replay-screen", action=argparse.BooleanOptionalAction, default=None, help="override preset --pre-replay-screen")

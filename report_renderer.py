@@ -418,6 +418,36 @@ def _render_report(compact, rows, best, representative, diagnostics, best_diff="
             row["diagnostic_code"], row["completion_tokens"],
         ]
         lines.append("| " + " | ".join(map(_cell, values)) + " |")
+    tournaments = compact.get("tournament_summaries") or []
+    pareto_summary = compact.get("pareto_summary")
+    bandit_summary = compact.get("bandit_summary")
+    if tournaments or pareto_summary or bandit_summary:
+        lines.extend(["", "### C3-Evo 锦标赛、帕累托前沿与汤普森先验摘要", ""])
+        for t in tournaments:
+            lines.append(
+                f"- 轮次 {_cell(t.get('round'))} 锦标赛 ({'双视野' if t.get('dual_horizon') else '裁决步'}) · "
+                f"候选 {_cell(t.get('candidate_count'))} · 胜出 `{_cell(t.get('winner_strategy_family'))}` · "
+                f"Score {_cell(t.get('winner_tournament_score'))} · 放行 {_cell(t.get('winner_passed_gate'))}"
+            )
+        if isinstance(pareto_summary, dict) and pareto_summary.get("global_pareto_count"):
+            entries_txt = ", ".join(
+                f"{_cell(e.get('candidate_id'))}(f1={_cell((e.get('pareto_objectives') or [None, None])[0])},"
+                f"f2={_cell((e.get('pareto_objectives') or [None, None])[1])})"
+                for e in (pareto_summary.get("global_pareto_entries") or [])[:5]
+            )
+            lines.append(
+                f"- 全局帕累托前沿 · {pareto_summary['global_pareto_count']} 项 "
+                f"(pareto_ratio={_cell(pareto_summary.get('pareto_ratio'))}) · {entries_txt or '—'}"
+            )
+        if isinstance(bandit_summary, dict):
+            ctx_map = bandit_summary.get("contexts") or {}
+            for ctx_key, arms in list(ctx_map.items())[:3]:
+                top_txt = ", ".join(
+                    f"`{a.get('arm_id')}`={_cell(a.get('mean'))}(n={_cell(a.get('updates'))})"
+                    for a in (arms or [])[:4]
+                )
+                if top_txt:
+                    lines.append(f"- Thompson Bandit [`{ctx_key}`] · {top_txt}")
     lines.extend(["", "## 四、代表性轮次源码 Diff", ""])
     if best:
         lines.extend([f"轮次 {best_label} · Fitness {_cell(best['fitness'])}", ""])
@@ -505,6 +535,24 @@ def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
         for file in best["patched_files"]:
             available = (source_dir is not None and (source_dir / file).is_file())
             representative.append((file, available or (control_root / file).is_file()))
+    tournament_summaries = []
+    for record in records:
+        st = record.get("suffix_tournament")
+        if isinstance(st, dict):
+            tournament_summaries.append({
+                "round": record.get("round"),
+                "dual_horizon": st.get("dual_horizon"),
+                "candidate_count": st.get("candidate_count"),
+                "winner_strategy_family": st.get("winner_strategy_family"),
+                "winner_tournament_score": st.get("winner_tournament_score"),
+                "winner_passed_gate": st.get("winner_passed_gate"),
+            })
+    pareto_summary = (
+        (summary.get("pareto_summary") or (summary.get("archive_stats") or {}).get("pareto"))
+        if isinstance(summary, dict)
+        else None
+    )
+    bandit_summary = summary.get("bandit_summary") if isinstance(summary, dict) else None
     compact = {
         "status": summary.get("status"),
         "stop_reason": summary.get("stop_reason"),
@@ -517,6 +565,9 @@ def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
         ),
         "rounds": entries,
         "artifacts": artifacts,
+        **({"tournament_summaries": tournament_summaries} if tournament_summaries else {}),
+        **({"pareto_summary": pareto_summary} if isinstance(pareto_summary, dict) else {}),
+        **({"bandit_summary": bandit_summary} if isinstance(bandit_summary, dict) else {}),
     }
     paths = {key: run_dir / value for key, value in artifacts.items()}
     with paths["rounds_table_csv"].open("w", newline="", encoding="utf-8") as handle:

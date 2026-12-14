@@ -29,7 +29,7 @@ class RunEvalTests(unittest.TestCase):
             rc = run_eval.main(["--list-presets"])
         self.assertEqual(rc, 0)
         data = json.loads(buf.getvalue())
-        self.assertEqual(set(data), {"ro32k-fullstack", "ro32k-fast", "open-ended"})
+        self.assertEqual(set(data), {"ro32k-fullstack", "ro32k-fast", "open-ended", "c3-evo"})
 
     def test_objective_defaults_to_auto(self):
         args = run_eval.build_parser().parse_args([])
@@ -117,7 +117,7 @@ class RunEvalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo, env = self._make_repo(root)
-            for preset in ("ro32k-fullstack", "ro32k-fast", "open-ended"):
+            for preset in ("ro32k-fullstack", "ro32k-fast", "open-ended", "c3-evo"):
                 with self.subTest(preset=preset):
                     buf = io.StringIO()
                     with redirect_stdout(buf):
@@ -158,6 +158,53 @@ class RunEvalTests(unittest.TestCase):
                         self.assertEqual(abl_ns.max_tokens, 64000)
                         self.assertEqual(ev_ns.candidate_batch, 1)
                         self.assertFalse(ev_ns.forbid_sink_spotlight)
+                    if preset == "c3-evo":
+                        self.assertEqual(ev_ns.suffix_gate, 2)
+                        self.assertEqual(ev_ns.candidate_batch, 4)
+                        self.assertTrue(ev_ns.forbid_sink_spotlight)
+                        self.assertTrue(ev_ns.c3_cognitive_control)
+                        self.assertTrue(ev_ns.pre_confirm_gate)
+                        self.assertFalse(ev_ns.c3_bisect)
+                        self.assertTrue(ev_ns.c3_dual_horizon)
+                        self.assertAlmostEqual(ev_ns.pareto_ratio, 0.35)
+                        self.assertTrue(ev_ns.c3_bandit)
+                        self.assertEqual(
+                            ev_ns.bandit_priors,
+                            (Path(plan["paths"]["evolve_dir"]) / "bandit_priors.json").resolve(),
+                        )
+                        self.assertEqual(ev_ns.suffix_gate_env_file, env.resolve())
+
+            # Enabling --c3-bisect requires explicit --suffix-gate-env-file approval
+            with self.assertRaises(SystemExit):
+                run_eval.main([
+                    "--preset", "c3-evo",
+                    "--c3-bisect",
+                    "--repo-dir", str(repo),
+                    "--target", "echo_fs.go",
+                    "--tag", "demo_bisect",
+                    "--env-file", str(env),
+                    "--runs-dir", str(root / "runs"),
+                    "--dry-run",
+                ])
+            bisect_env = root / "approved_bisect.env"
+            bisect_env.write_text("DEEPSEEK_API_KEY=k\nLLM_BASE_URL=https://approved.example/v1\n", encoding="utf-8")
+            buf_b = io.StringIO()
+            with redirect_stdout(buf_b):
+                rc_b = run_eval.main([
+                    "--preset", "c3-evo",
+                    "--c3-bisect",
+                    "--suffix-gate-env-file", str(bisect_env),
+                    "--repo-dir", str(repo),
+                    "--target", "echo_fs.go",
+                    "--tag", "demo_bisect_ok",
+                    "--env-file", str(env),
+                    "--runs-dir", str(root / "runs"),
+                    "--dry-run",
+                ])
+            self.assertEqual(rc_b, 0)
+            ev_b = _check_parse(adaptive_loop, json.loads(buf_b.getvalue())["commands"]["evolve"][2:])
+            self.assertTrue(ev_b.c3_bisect)
+            self.assertEqual(ev_b.suffix_gate_env_file, bisect_env.resolve())
 
     def test_dry_run_omits_suffix_gate_options_when_disabled(self):
         with tempfile.TemporaryDirectory() as tmp:

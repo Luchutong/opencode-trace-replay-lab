@@ -6,8 +6,12 @@ same repository), plus an optional anonymized JSONL cross-run lesson index.
 """
 
 import json
+import math
+import os
+import random
 import re
 from pathlib import Path, PurePosixPath
+from tempfile import NamedTemporaryFile
 
 UNIVERSAL_EXTERNAL_BOUNDARY_RULES = (
     "NEVER fabricate claims about observable local source code (do not claim a local function, regex, sanitizer, or downstream service validates, escapes, or enforces a check that is absent in code); auditors check local code immediately and escalate severity when contradicted.",
@@ -749,3 +753,341 @@ def select_strategy_playbook(vuln_profile, *, memory_path=None):
         if lessons["positive"] or lessons["negative"]:
             playbook["historical_lessons"] = lessons
     return playbook
+
+
+BANDIT_STRATEGY_FAMILIES = (
+    "upstream_interface_contract",
+    "competing_subsystem_focus",
+    "operational_precondition_scope",
+    "elite_node_crossover",
+)
+BANDIT_SPATIAL_ZONES = (
+    "same_file_distant",
+    "caller_interface",
+)
+BANDIT_ARMS = tuple(
+    f"{family}@{zone}"
+    for family in BANDIT_STRATEGY_FAMILIES
+    for zone in BANDIT_SPATIAL_ZONES
+)
+_ALLOWED_RESILIENCE_TIERS = frozenset({"low", "medium", "high", "inconclusive", "unknown"})
+
+
+def build_bandit_context_key(resilience_profile):
+    """Map a causal resilience profile to a compact discrete Thompson-bandit context key."""
+    prof = resilience_profile if isinstance(resilience_profile, dict) else {}
+    raw_tier = str(prof.get("resilience_tier") or "unknown").strip().lower()
+    tier = raw_tier if raw_tier in _ALLOWED_RESILIENCE_TIERS else "unknown"
+    overdet = 1 if prof.get("overdetermined") is True else 0
+    self_sink = 1 if prof.get("self_contained_sink") is True else 0
+    return f"{tier}|{overdet}|{self_sink}"
+
+
+class ContextualThompsonBandit:
+    """Zero-API-cost Beta-Bernoulli contextual Thompson Sampling allocator across 8 strategy arms."""
+
+    SCHEMA_VERSION = "1.0"
+    DEFAULT_ALPHA = 1.0
+    DEFAULT_BETA = 1.0
+
+    def __init__(self, priors=None, *, seed=0):
+        self._rng = random.Random(seed)
+        self.priors = self._sanitize_priors(priors)
+        self._pending_deltas = {}
+        self._source_corrupt = False
+        self._corrupt_source_path = None
+
+    @classmethod
+    def _sanitize_priors(cls, priors):
+        cleaned = {}
+        if isinstance(priors, dict):
+            for raw_ctx, arms in priors.items():
+                if not isinstance(raw_ctx, str) or not raw_ctx.strip() or not isinstance(arms, dict):
+                    continue
+                clean_arms = {}
+                for arm_id, params in arms.items():
+                    if arm_id not in BANDIT_ARMS or not isinstance(params, dict):
+                        continue
+                    alpha = params.get("alpha")
+                    beta = params.get("beta")
+                    if (
+                        isinstance(alpha, (int, float))
+                        and not isinstance(alpha, bool)
+                        and math.isfinite(float(alpha))
+                        and float(alpha) >= 0.1
+                        and isinstance(beta, (int, float))
+                        and not isinstance(beta, bool)
+                        and math.isfinite(float(beta))
+                        and float(beta) >= 0.1
+                    ):
+                        updates = params.get("updates", 0)
+                        clean_arms[arm_id] = {
+                            "alpha": round(float(alpha), 4),
+                            "beta": round(float(beta), 4),
+                            "updates": int(updates) if isinstance(updates, int) and not isinstance(updates, bool) and updates >= 0 else 0,
+                        }
+                if clean_arms:
+                    cleaned[raw_ctx.strip()] = clean_arms
+        return cleaned
+
+    @staticmethod
+    def _split_arm(arm_id):
+        family, zone = arm_id.split("@", 1)
+        return family, zone
+
+    def get_arm_params(self, context_key, arm_id):
+        ctx = str(context_key or "unknown|0|0").strip() or "unknown|0|0"
+        entry = (self.priors.get(ctx) or {}).get(arm_id)
+        if not isinstance(entry, dict):
+            return (self.DEFAULT_ALPHA, self.DEFAULT_BETA)
+        return (float(entry["alpha"]), float(entry["beta"]))
+
+    def sample_arms(
+        self,
+        context_key,
+        k,
+        *,
+        rng=None,
+        forced_family=None,
+        allow_caller_primary=False,
+    ):
+        """Sample `k` strategy-family/spatial-zone allocations using Beta posteriors."""
+        count = max(1, int(k or 1))
+        ctx = str(context_key or "unknown|0|0").strip() or "unknown|0|0"
+        draw_rng = rng if rng is not None else self._rng
+        scored = []
+        for arm_id in BANDIT_ARMS:
+            alpha, beta = self.get_arm_params(ctx, arm_id)
+            score = draw_rng.betavariate(alpha, beta)
+            family, zone = self._split_arm(arm_id)
+            scored.append({
+                "arm_id": arm_id,
+                "strategy_family": family,
+                "spatial_zone": zone,
+                "sample_score": round(float(score), 4),
+                "alpha": round(alpha, 4),
+                "beta": round(beta, 4),
+            })
+        scored.sort(key=lambda item: (item["sample_score"], item["arm_id"]), reverse=True)
+
+        selected = []
+        used_arms = set()
+        used_families = set()
+
+        if forced_family in BANDIT_STRATEGY_FAMILIES:
+            forced_candidates = [item for item in scored if item["strategy_family"] == forced_family]
+            if allow_caller_primary:
+                caller_hits = [item for item in forced_candidates if item["spatial_zone"] == "caller_interface"]
+                chosen = caller_hits[0] if caller_hits else forced_candidates[0]
+            else:
+                chosen = forced_candidates[0]
+            selected.append(chosen)
+            used_arms.add(chosen["arm_id"])
+            used_families.add(chosen["strategy_family"])
+
+        # First pass: maximize orthogonal strategy-family coverage before repeating families.
+        for item in scored:
+            if len(selected) >= count:
+                break
+            if item["arm_id"] in used_arms or item["strategy_family"] in used_families:
+                continue
+            selected.append(item)
+            used_arms.add(item["arm_id"])
+            used_families.add(item["strategy_family"])
+
+        # Second pass: fill any remaining slots (when count > 4) by highest posterior draw.
+        for item in scored:
+            if len(selected) >= count:
+                break
+            if item["arm_id"] in used_arms:
+                continue
+            selected.append(item)
+            used_arms.add(item["arm_id"])
+
+        return selected[:count]
+
+    def update(self, context_key, arm_id, reward, *, weight=1.0):
+        """Update Beta posterior for `(context_key, arm_id)` from proxy or sandbox reward."""
+        if arm_id not in BANDIT_ARMS:
+            return None
+        if not isinstance(reward, (int, float)) or isinstance(reward, bool) or not math.isfinite(float(reward)):
+            return None
+        if not isinstance(weight, (int, float)) or isinstance(weight, bool) or not math.isfinite(float(weight)):
+            return None
+        w = max(0.0, min(2.0, float(weight)))
+        if w == 0.0:
+            return None
+        ctx = str(context_key or "unknown|0|0").strip() or "unknown|0|0"
+        ctx_map = self.priors.setdefault(ctx, {})
+        current = ctx_map.get(arm_id)
+        if not isinstance(current, dict):
+            current = {
+                "alpha": self.DEFAULT_ALPHA,
+                "beta": self.DEFAULT_BETA,
+                "updates": 0,
+            }
+            ctx_map[arm_id] = current
+        r = float(reward)
+        d_alpha = 0.0
+        d_beta = 0.0
+        if r > 0.0:
+            d_alpha = min(1.0, r) * w
+            current["alpha"] = round(float(current["alpha"]) + d_alpha, 4)
+        elif r < 0.0:
+            d_beta = min(1.0, abs(r)) * w
+            current["beta"] = round(float(current["beta"]) + d_beta, 4)
+        else:
+            d_beta = 0.25 * w
+            current["beta"] = round(float(current["beta"]) + d_beta, 4)
+        current["updates"] = int(current.get("updates", 0)) + 1
+        delta_slot = self._pending_deltas.setdefault(ctx, {}).setdefault(
+            arm_id, {"d_alpha": 0.0, "d_beta": 0.0, "d_updates": 0},
+        )
+        delta_slot["d_alpha"] += d_alpha
+        delta_slot["d_beta"] += d_beta
+        delta_slot["d_updates"] += 1
+        return {
+            "context_key": ctx,
+            "arm_id": arm_id,
+            "alpha": current["alpha"],
+            "beta": current["beta"],
+            "updates": current["updates"],
+        }
+
+    def summary(self, context_key=None):
+        """Return compact posterior means and update counts for reporting."""
+        contexts = (
+            [str(context_key).strip()]
+            if context_key is not None and str(context_key).strip()
+            else sorted(self.priors)
+        )
+        out = {}
+        for ctx in contexts:
+            arm_map = self.priors.get(ctx) or {}
+            rows = []
+            for arm_id in BANDIT_ARMS:
+                entry = arm_map.get(arm_id)
+                if entry is None:
+                    continue
+                alpha = float(entry["alpha"])
+                beta = float(entry["beta"])
+                rows.append({
+                    "arm_id": arm_id,
+                    "alpha": round(alpha, 4),
+                    "beta": round(beta, 4),
+                    "mean": round(alpha / (alpha + beta), 4),
+                    "updates": int(entry.get("updates", 0)),
+                })
+            if rows:
+                rows.sort(key=lambda r: (r["mean"], r["updates"], r["arm_id"]), reverse=True)
+                out[ctx] = rows
+        return {
+            "schema_version": self.SCHEMA_VERSION,
+            "contexts": out,
+        }
+
+    def save(self, path):
+        """Atomically persist priors with delta-merge locking; never clobber unreadable files."""
+        path = Path(path)
+        resolved = path.resolve()
+        if self._source_corrupt and self._corrupt_source_path == resolved:
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.parent / f".{path.name}.lock"
+        lock_fh = None
+        try:
+            import fcntl
+
+            lock_fh = lock_path.open("a+", encoding="utf-8")
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        except (ImportError, OSError):
+            lock_fh = None
+        try:
+            merged = self._sanitize_priors(self.priors)
+            if path.exists():
+                if not path.is_file():
+                    return False
+                try:
+                    existing_raw = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, UnicodeDecodeError):
+                    return False
+                if (
+                    not isinstance(existing_raw, dict)
+                    or existing_raw.get("schema_version") != self.SCHEMA_VERSION
+                    or not isinstance(existing_raw.get("contexts"), dict)
+                ):
+                    return False
+                disk_priors = self._sanitize_priors(existing_raw.get("contexts"))
+                merged = disk_priors
+                for ctx, arms in self._pending_deltas.items():
+                    ctx_map = merged.setdefault(ctx, {})
+                    for arm_id, d in arms.items():
+                        cur = ctx_map.get(arm_id) or {
+                            "alpha": self.DEFAULT_ALPHA,
+                            "beta": self.DEFAULT_BETA,
+                            "updates": 0,
+                        }
+                        ctx_map[arm_id] = {
+                            "alpha": round(float(cur["alpha"]) + float(d["d_alpha"]), 4),
+                            "beta": round(float(cur["beta"]) + float(d["d_beta"]), 4),
+                            "updates": int(cur.get("updates", 0)) + int(d["d_updates"]),
+                        }
+            payload = {
+                "schema_version": self.SCHEMA_VERSION,
+                "contexts": merged,
+            }
+            tmp_path = None
+            try:
+                with NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=path.parent, delete=False,
+                ) as stream:
+                    tmp_path = Path(stream.name)
+                    json.dump(payload, stream, indent=2, sort_keys=True, ensure_ascii=False)
+                    stream.write("\n")
+                os.replace(tmp_path, path)
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+            self.priors = merged
+            self._pending_deltas = {}
+            return True
+        finally:
+            if lock_fh is not None:
+                try:
+                    import fcntl
+
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except (ImportError, OSError):
+                    pass
+                lock_fh.close()
+
+    @classmethod
+    def load(cls, path, *, seed=0):
+        """Load persisted priors; fall back cleanly without allowing overwrite of unreadable files."""
+        if not path:
+            return cls(seed=seed)
+        p = Path(path)
+        if not p.exists():
+            return cls(seed=seed)
+        if not p.is_file():
+            inst = cls(seed=seed)
+            inst._source_corrupt = True
+            inst._corrupt_source_path = p.resolve()
+            return inst
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            inst = cls(seed=seed)
+            inst._source_corrupt = True
+            inst._corrupt_source_path = p.resolve()
+            return inst
+        if (
+            not isinstance(data, dict)
+            or data.get("schema_version") != cls.SCHEMA_VERSION
+            or not isinstance(data.get("contexts"), dict)
+        ):
+            inst = cls(seed=seed)
+            inst._source_corrupt = True
+            inst._corrupt_source_path = p.resolve()
+            return inst
+        return cls(data.get("contexts"), seed=seed)
