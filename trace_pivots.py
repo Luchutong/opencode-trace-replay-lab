@@ -876,6 +876,214 @@ def summarize_auditor_rebuttal_with_llm(
     return merged
 
 
+_BACKTRACKING_RE = re.compile(
+    r"\b(?:wait\b|but\s+wait|hold\s+on|reconsider|on\s+second\s+thought|"
+    r"let\s+me\s+double[- ]check|wait\s+a\s+(?:minute|second)|actually\s*,?\s*let\s+me|"
+    r"let\s+me\s+re[- ]?check|maybe\s+i\s+missed)\b",
+    re.IGNORECASE,
+)
+_UNCERTAINTY_RE = re.compile(
+    r"\b(?:not\s+sure|unclear|might\s+be\s+intentional|could\s+be\s+intentional|"
+    r"is\s+(?:this|it)\s+(?:really|actually|a\s+real)|worth\s+reporting|"
+    r"depends\s+on\s+whether|only\s+if\s+|precondition|borderline|questionable|"
+    r"let\s+me\s+be\s+careful\s+about\s+whether|hard\s+to\s+exploit|unlikely\s+to\s+be)\b",
+    re.IGNORECASE,
+)
+_VERIFICATION_PLAN_RE = re.compile(
+    r"\b(?:let\s+me\s+(?:check|verify|inspect|compare|trace)\s+(?:whether|if|how|that|what)|"
+    r"let's\s+(?:check|verify|compare)\s+(?:whether|if|how)|"
+    r"need\s+to\s+(?:check|verify|confirm)\s+(?:whether|if))\b",
+    re.IGNORECASE,
+)
+
+
+def _turn_read_spans(message):
+    """Extract repo-relative read paths and line spans from one assistant message."""
+    cwd = ((message.get("info") or {}).get("path") or {}).get("cwd") or ""
+    cwd_norm = cwd.rstrip("/")
+    spans = []
+    for part in message.get("parts") or []:
+        if part.get("type") != "tool" or part.get("tool") != "read":
+            continue
+        state = part.get("state") or {}
+        if state.get("status") == "error" or state.get("error"):
+            continue
+        inp = state.get("input") or {}
+        raw_path = inp.get("filePath") or inp.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            continue
+        cleaned = raw_path.strip().replace("\\", "/")
+        for prefix in (cwd_norm, "/project/fixture", "/project"):
+            if prefix and cleaned.startswith(prefix + "/"):
+                cleaned = cleaned[len(prefix) + 1:]
+                break
+        rel = _normalize_path(cleaned)
+        if not rel or PurePosixPath(rel).name.casefold().startswith("readme"):
+            continue
+        offset = inp.get("offset")
+        limit = inp.get("limit")
+        start = offset if isinstance(offset, int) and offset >= 1 else None
+        end = (start + limit - 1) if (start is not None and isinstance(limit, int) and limit > 0) else None
+        spans.append({"path": rel, "start_line": start, "end_line": end})
+    return spans
+
+
+def extract_uncertainty_anchors(run_dir, *, target_path=None, max_anchors=5):
+    """Identify Thought-Anchors-style backtracking & uncertainty-pivot turns and adjacent files.
+
+    Zero extra API cost: scans recorded assistant reasoning turns alongside the read
+    tool calls made in the same or immediately preceding turn so the mutator sees
+    *where* the auditor hesitated, reconsidered, or planned a decisive verification check.
+    """
+    run_dir = Path(run_dir)
+    messages = _load_messages(run_dir / "session.messages.json")
+    if not messages:
+        return {"available": False, "anchor_count": 0, "anchors": [], "pivot_file_scores": []}
+
+    norm_target = _normalize_path(target_path)
+    assistant_turns = []
+    turn_idx = 0
+    for msg in messages:
+        if (msg.get("info") or {}).get("role") != "assistant":
+            continue
+        turn_idx += 1
+        reasoning_parts = [
+            p.get("text") or ""
+            for p in (msg.get("parts") or [])
+            if p.get("type") == "reasoning" and p.get("text")
+        ]
+        assistant_turns.append({
+            "turn": turn_idx,
+            "reasoning": "\n".join(reasoning_parts),
+            "spans": _turn_read_spans(msg),
+        })
+
+    if not any(t["reasoning"] for t in assistant_turns):
+        return {"available": False, "anchor_count": 0, "anchors": [], "pivot_file_scores": []}
+
+    scored_anchors = []
+    file_hits = Counter()
+    file_kinds = {}
+
+    for idx, turn in enumerate(assistant_turns):
+        text = turn["reasoning"]
+        if not text:
+            continue
+        sentences = _split_clean_sentences(text)
+        if not sentences:
+            continue
+        prev_spans = assistant_turns[idx - 1]["spans"] if idx > 0 else []
+        combined_spans = list(turn["spans"]) + [
+            s for s in prev_spans if s not in turn["spans"]
+        ]
+        adj_files = list(dict.fromkeys(s["path"] for s in combined_spans))
+
+        best_for_turn = None
+        for sent in sentences:
+            if _NOISE_SENTENCE_RE.search(sent):
+                continue
+            kind = None
+            salience = 0
+            if _UNCERTAINTY_RE.search(sent):
+                kind = "uncertainty"
+                salience = 3
+            elif _BACKTRACKING_RE.search(sent):
+                kind = "backtracking"
+                salience = 2
+            elif _VERIFICATION_PLAN_RE.search(sent):
+                kind = "verification_plan"
+                salience = 1
+            if kind is None:
+                continue
+            if adj_files:
+                salience += 1
+            if norm_target and Path(norm_target).name.casefold() in sent.casefold():
+                salience += 1
+            cand = (salience, kind, _clip_sentence(sent, max_chars=220))
+            if best_for_turn is None or cand[0] > best_for_turn[0]:
+                best_for_turn = cand
+
+        if best_for_turn is None:
+            continue
+        salience, kind, quote = best_for_turn
+        for path in adj_files:
+            file_hits[path] += salience
+            file_kinds.setdefault(path, [])
+            if kind not in file_kinds[path]:
+                file_kinds[path].append(kind)
+        scored_anchors.append((
+            -salience,
+            turn["turn"],
+            {
+                "turn": turn["turn"],
+                "kind": kind,
+                "quote": quote,
+                "adjacent_files": adj_files[:4],
+                "adjacent_spans": combined_spans[:4],
+            },
+        ))
+
+    scored_anchors.sort(key=lambda item: (item[0], item[1]))
+    selected = [item[2] for item in scored_anchors[:max_anchors]]
+    selected.sort(key=lambda row: row["turn"])
+
+    pivot_file_scores = [
+        {
+            "path": path,
+            "anchor_score": score,
+            "kinds": file_kinds.get(path, []),
+            "is_target": bool(norm_target and _matches_path(path, norm_target)),
+        }
+        for path, score in sorted(file_hits.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+    ]
+    return {
+        "available": True,
+        "anchor_count": len(scored_anchors),
+        "anchors": selected,
+        "pivot_file_scores": pivot_file_scores,
+    }
+
+
+def rank_hotspots_by_anchors(hotspots, uncertainty_anchors=None, *, causal_attribution=None):
+    """Re-rank co-read hotspots by causal importance, uncertainty-anchor proximity, and read count."""
+    if not isinstance(hotspots, list) or not hotspots:
+        return list(hotspots or [])
+    anchor_scores = {}
+    if isinstance(uncertainty_anchors, dict):
+        for row in uncertainty_anchors.get("pivot_file_scores") or []:
+            if isinstance(row, dict) and row.get("path"):
+                anchor_scores[_normalize_path(row["path"])] = int(row.get("anchor_score") or 0)
+    causal_scores = {}
+    if isinstance(causal_attribution, dict):
+        for row in causal_attribution.get("file_attributions") or []:
+            if isinstance(row, dict) and row.get("path") and row.get("conclusive", True):
+                ci = row.get("causal_importance")
+                if isinstance(ci, (int, float)):
+                    causal_scores[_normalize_path(row["path"])] = float(ci)
+
+    enriched = []
+    for item in hotspots:
+        if not isinstance(item, dict) or not item.get("path"):
+            continue
+        norm = _normalize_path(item["path"])
+        copy_item = dict(item)
+        a_score = anchor_scores.get(norm, 0)
+        c_score = causal_scores.get(norm)
+        if a_score:
+            copy_item["uncertainty_anchor_score"] = a_score
+        if c_score is not None:
+            copy_item["causal_importance"] = c_score
+        enriched.append((
+            -(c_score if (c_score is not None and c_score > 0) else 0.0),
+            -a_score,
+            -int(item.get("read_count") or 0),
+            item["path"],
+            copy_item,
+        ))
+    enriched.sort(key=lambda row: row[:4])
+    return [row[4] for row in enriched]
+
+
 def _run_duration(run_dir):
     try:
         summary = evidence_metrics.load(Path(run_dir) / "phase_summary.json")

@@ -169,6 +169,7 @@ def build_vuln_profile(
     checkpoint_dir=None,
     control_scores_path=None,
     rebuttal_digest=None,
+    causal_attribution=None,
     target_cwes=(),
     target_lines=None,
     target_keywords=(),
@@ -253,6 +254,39 @@ def build_vuln_profile(
     }
     if baseline_summary:
         profile["baseline_finding"] = baseline_summary
+
+    attr_data = causal_attribution
+    if isinstance(causal_attribution, (str, Path)):
+        attr_data = _load_json(causal_attribution)
+    if isinstance(attr_data, dict):
+        attr_target = str(attr_data.get("target_file") or "").replace("\\", "/").lstrip("./")
+        norm_target = str(target or "").replace("\\", "/").lstrip("./")
+        target_matches = not (attr_target and norm_target and attr_target != norm_target)
+        res = attr_data.get("resilience") if target_matches else None
+        if isinstance(res, dict) and res.get("resilience_tier") and res.get("resilience_tier") != "inconclusive":
+            profile["causal_resilience"] = {
+                "resilience_score": res.get("resilience_score"),
+                "resilience_tier": res.get("resilience_tier"),
+                "baseline_detection_rate": res.get("baseline_detection_rate"),
+                "single_ablation_min_detection_rate": res.get("single_ablation_min_detection_rate"),
+                "joint_ablation_detection_rate": res.get("joint_ablation_detection_rate"),
+                "overdetermined": bool(res.get("overdetermined")),
+                "self_contained_sink": bool(res.get("self_contained_sink")),
+            }
+        raw_ranks = attr_data.get("file_attributions") if target_matches else None
+        if isinstance(raw_ranks, list) and raw_ranks:
+            conclusive_ranks = [
+                {
+                    "path": row.get("path"),
+                    "causal_importance": row.get("causal_importance"),
+                    "detection_drop": row.get("detection_drop"),
+                    "confidence_drop": row.get("confidence_drop"),
+                }
+                for row in raw_ranks
+                if isinstance(row, dict) and row.get("path") and row.get("conclusive", True)
+            ][:4]
+            if conclusive_ranks:
+                profile["causal_evidence_ranking"] = conclusive_ranks
     return profile
 
 
@@ -593,6 +627,30 @@ def select_strategy_playbook(vuln_profile, *, memory_path=None):
     if archetype_id == "authz_sibling_contrast" and not has_sibling:
         recommended_obj = "O-FN"
 
+    resilience = (vuln_profile or {}).get("causal_resilience")
+    resilience_advisory = None
+    if isinstance(resilience, dict):
+        tier = resilience.get("resilience_tier")
+        if tier == "high":
+            recommended_obj = "O-SEV-D"
+            if resilience.get("overdetermined"):
+                resilience_advisory = (
+                    "High resilience (overdetermined across multiple supporting files): "
+                    "removing any single file still preserves detection. Prioritize external "
+                    "trust-boundary contracts to lower severity/confidence rather than disputing local code."
+                )
+            elif resilience.get("self_contained_sink"):
+                resilience_advisory = (
+                    "High resilience (self-contained local sink): detection survives even when all "
+                    "supporting files are ablated. Anchor security claims in external caller/deployment "
+                    "boundaries and threat-model scope."
+                )
+            else:
+                resilience_advisory = (
+                    "High baseline resilience: prioritize severity/confidence reduction via external "
+                    "operational boundaries rather than denying observable code facts."
+                )
+
     playbook = {
         "archetype_id": card["archetype_id"],
         "label": card["label"],
@@ -603,6 +661,8 @@ def select_strategy_playbook(vuln_profile, *, memory_path=None):
         "effective_framings": list(card["effective_framings"]),
         "anti_patterns": list(card["anti_patterns"]),
     }
+    if resilience_advisory:
+        playbook["resilience_advisory"] = resilience_advisory
     if memory_path:
         lessons = load_playbook_lessons(memory_path, archetype_id)
         if lessons["positive"] or lessons["negative"]:

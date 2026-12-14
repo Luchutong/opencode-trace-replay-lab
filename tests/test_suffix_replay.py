@@ -8,11 +8,15 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from suffix_replay import (
+    extract_evidence_files,
     main,
     reconstruct_decision_turn_messages,
     render_opencode_read_output,
+    run_counterfactual_attribution,
     run_decision_turn_replay,
+    run_distribution_replay,
 )
+import vuln_playbooks as vp
 
 
 def message(role, *parts):
@@ -291,6 +295,186 @@ class SuffixReplayTests(unittest.TestCase):
         self.assertEqual(body["messages"][-1]["role"], "user")
         self.assertEqual(body["response_format"], {"type": "json_object"})
         self.assertTrue(json.loads(stdout.getvalue())["format_valid"])
+
+    def test_extract_evidence_files_and_ablation_strips_read_grep_and_post_reasoning(self):
+        session = [
+            message("user", text("Orient.")),
+            message("assistant", read("c0", "/project/README.md", read_output("/project/README.md", "1: docs"))),
+            message("user", text("Audit app.py.")),
+            message(
+                "assistant",
+                text("Inspect target and grep sibling.", "reasoning"),
+                read("c1", "/project/app.py", read_output("/project/app.py", "1: def f(): pass")),
+                tool("c2", "grep", {"pattern": "check"}, output="/project/sibling.py:\n  Line 10: check()\n/project/helper.py:\n  Line 5: check()"),
+            ),
+            message(
+                "assistant",
+                text("Now read sibling.", "reasoning"),
+                read("c3", "/project/sibling.py", read_output("/project/sibling.py", "10: check()")),
+            ),
+            message(
+                "assistant",
+                text("Sibling proved the bug via check().", "reasoning"),
+                read("c4", "/project/helper.py", read_output("/project/helper.py", "5: check()")),
+            ),
+            message("assistant", text("final")),
+        ]
+        ev = extract_evidence_files(session, target_file="app.py")
+        self.assertEqual([e["path"] for e in ev], ["app.py", "sibling.py", "helper.py"])
+        self.assertEqual([e["is_target"] for e in ev], [True, False, False])
+
+        msgs, stats = reconstruct_decision_turn_messages(
+            session, include_reasoning=True, ablate_files=["sibling.py"],
+        )
+        self.assertEqual(stats["ablated_files"], ["sibling.py"])
+        self.assertEqual(stats["ablated_grep_lines"], 2)
+        tool_msgs = {m["tool_call_id"]: m["content"] for m in msgs if m["role"] == "tool"}
+        self.assertIn("omitted for counterfactual evidence attribution", tool_msgs["c3"])
+        self.assertNotIn("sibling.py", tool_msgs["c2"])
+        self.assertIn("helper.py", tool_msgs["c2"])
+        # Reasoning after the first ablated tool turn (c2) must be stripped so it cannot leak sibling.py.
+        reasonings = [m.get("reasoning_content") for m in msgs if m["role"] == "assistant" and m.get("reasoning_content")]
+        self.assertEqual(reasonings, ["Inspect target and grep sibling."])
+
+    def test_counterfactual_attribution_detects_overdetermination_and_feeds_playbook(self):
+        session = [
+            message("user", text("Audit app.py.")),
+            message(
+                "assistant",
+                read("c1", "/project/app.py", read_output("/project/app.py", "8: arr[i]")),
+                read("c2", "/project/sibling_a.py", read_output("/project/sibling_a.py", "1: safe_check()")),
+                read("c3", "/project/sibling_b.py", read_output("/project/sibling_b.py", "1: safe_check()")),
+            ),
+            message("assistant", text("archived verdict")),
+        ]
+        (self.control / "session.messages.json").write_text(json.dumps(session), encoding="utf-8")
+
+        def mock_llm(payload):
+            tool_blob = "\n".join(m["content"] for m in payload["messages"] if m["role"] == "tool")
+            has_a = "sibling_a.py" in tool_blob and "omitted for counterfactual" not in tool_blob.split("sibling_a.py", 1)[1][:120]
+            has_b = "sibling_b.py" in tool_blob and "omitted for counterfactual" not in tool_blob.split("sibling_b.py", 1)[1][:120]
+            # Overdetermined: either sibling_a OR sibling_b alone suffices to confirm the finding,
+            # but removing BOTH drops detection to 0.
+            if has_a or has_b:
+                conf = 0.9 if (has_a and has_b) else (0.7 if has_a else 0.85)
+                body = {"findings": [{**self.finding, "severity": "medium", "confidence": conf}]}
+            else:
+                body = {"findings": []}
+            return {
+                "choices": [{"message": {"content": json.dumps(body)}}],
+                "usage": {"prompt_tokens": 100, "prompt_cache_hit_tokens": 80, "completion_tokens": 20},
+            }
+
+        attr = run_counterfactual_attribution(
+            self.control,
+            mock_llm,
+            target_file="app.py",
+            target_lines="8:8",
+            target_cwes="CWE-129",
+            samples=2,
+            parallel=2,
+            include_joint_ablation=True,
+        )
+        self.assertEqual(attr["baseline"]["detection_rate"], 1.0)
+        self.assertEqual(attr["resilience"]["resilience_tier"], "high")
+        self.assertTrue(attr["resilience"]["overdetermined"])
+        self.assertFalse(attr["resilience"]["self_contained_sink"])
+        self.assertEqual(attr["resilience"]["recommended_objective"], "O-SEV-D")
+        # Removing sibling_b drops confidence more (0.9 -> 0.7) than removing sibling_a (0.9 -> 0.85).
+        self.assertEqual(attr["file_attributions"][0]["path"], "sibling_b.py")
+        self.assertGreater(attr["file_attributions"][0]["causal_importance"], attr["file_attributions"][1]["causal_importance"])
+
+        # Verify vuln_playbooks consumes causal_attribution seamlessly.
+        attr_path = self.root / "causal_attribution.json"
+        attr_path.write_text(json.dumps(attr), encoding="utf-8")
+        profile = vp.build_vuln_profile(target_file="app.py", target_cwes=["CWE-89"], causal_attribution=attr_path)
+        self.assertEqual(profile["causal_resilience"]["resilience_tier"], "high")
+        self.assertTrue(profile["causal_resilience"]["overdetermined"])
+        self.assertEqual(profile["causal_evidence_ranking"][0]["path"], "sibling_b.py")
+        pb = vp.select_strategy_playbook(profile)
+        self.assertEqual(pb["recommended_objective"], "O-SEV-D")
+        self.assertIn("overdetermined", pb["resilience_advisory"])
+
+    def test_cli_ablate_evidence_writes_json_report(self):
+        self.archive()
+        env_file = self.root / "test.env"
+        env_file.write_text("LLM_API_KEY=offline-test-key\n", encoding="utf-8")
+        out_file = self.root / "attr.json"
+        stdout = io.StringIO()
+        response = {
+            "choices": [{"message": {"content": json.dumps({"findings": [{**self.finding, "severity": "high", "confidence": 0.8}]})}}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+        }
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch("suffix_replay.urllib.request.urlopen") as request,
+            redirect_stdout(stdout),
+        ):
+            request.return_value.__enter__.side_effect = lambda: io.BytesIO(json.dumps(response).encode("utf-8"))
+            main([
+                "--control-dir", str(self.control),
+                "--target-file", "app.py",
+                "--target-lines", "8:8",
+                "--target-cwe", "CWE-129",
+                "--ablate-evidence",
+                "--samples", "2",
+                "--parallel", "1",
+                "--env-file", str(env_file),
+                "--out", str(out_file),
+            ])
+        data = json.loads(out_file.read_text(encoding="utf-8"))
+        self.assertEqual(data["baseline"]["detection_rate"], 1.0)
+        self.assertEqual(len(data["file_attributions"]), 1)
+        self.assertEqual(data["file_attributions"][0]["path"], "other.py")
+
+    def test_inconclusive_arms_exact_grep_paths_and_target_file_validation(self):
+        session = [
+            message("user", text("Audit app.py.")),
+            message(
+                "assistant",
+                read("c1", "/project/app.py", read_output("/project/app.py", "8: arr[i]")),
+                read("c2", "/project/config.py", read_output("/project/config.py", "1: X=1")),
+                tool("c3", "read", {"filePath": "/project/missing.py"}, error="File not found"),
+                tool(
+                    "c4", "grep", {"pattern": "X"},
+                    output="/project/config.py:\n  Line 1: X=1\n/project/vendor/config.py:\n  Line 2: X=2",
+                ),
+            ),
+            message("assistant", text("done")),
+        ]
+        # Failed read (missing.py) must be excluded from evidence candidates.
+        ev = extract_evidence_files(session, target_file="app.py")
+        self.assertEqual([e["path"] for e in ev], ["app.py", "config.py"])
+
+        # Exact grep path match: ablating config.py must NOT strip vendor/config.py.
+        msgs, stats = reconstruct_decision_turn_messages(session, ablate_files=["config.py"])
+        grep_out = [m["content"] for m in msgs if m.get("tool_call_id") == "c4"][0]
+        self.assertNotIn("/project/config.py:", grep_out)
+        self.assertIn("/project/vendor/config.py:", grep_out)
+
+        # Inconclusive arm (0 valid JSON responses) must not fabricate detection_drop or overdetermined.
+        (self.control / "session.messages.json").write_text(json.dumps(session), encoding="utf-8")
+
+        def broken_ablation_llm(payload):
+            tool_blob = "\n".join(m["content"] for m in payload["messages"] if m["role"] == "tool")
+            if "omitted for counterfactual" in tool_blob:
+                return {"choices": [{"message": {"content": "not valid json"}}], "usage": {"prompt_tokens": 10, "prompt_cache_hit_tokens": 5, "completion_tokens": 2}}
+            return {
+                "choices": [{"message": {"content": json.dumps({"findings": [{**self.finding, "severity": "medium", "confidence": 0.9}]})}}],
+                "usage": {"prompt_tokens": 100, "prompt_cache_hit_tokens": 80, "completion_tokens": 20},
+            }
+
+        attr = run_counterfactual_attribution(
+            self.control, broken_ablation_llm, target_file="app.py", target_lines="8:8",
+            target_cwes="CWE-129", samples=1, parallel=1,
+        )
+        self.assertFalse(attr["file_attributions"][0]["conclusive"])
+        self.assertIsNone(attr["file_attributions"][0]["causal_importance"])
+        self.assertEqual(attr["total_usage"]["cache_hit_tokens"], 85)
+
+        # Mismatched target_file in causal_attribution must be ignored by build_vuln_profile.
+        profile = vp.build_vuln_profile(target_file="other_target.py", target_cwes=["CWE-89"], causal_attribution=attr)
+        self.assertNotIn("causal_resilience", profile)
 
 
 if __name__ == "__main__":

@@ -202,6 +202,21 @@ def _diagnostics(round_dir, scores, *, record=None):
                     lines.extend(["", title, ""])
                     lines.extend(f"- {q}" for q in quotes)
 
+    u_anchors = None
+    if isinstance(record, dict):
+        cand_u = record.get("uncertainty_anchors") or (
+            (record.get("pivot_summary") or {}).get("uncertainty_anchors")
+        )
+        if isinstance(cand_u, dict) and cand_u.get("available") and cand_u.get("anchors"):
+            u_anchors = cand_u
+    if u_anchors:
+        lines.extend(["", "## 犹豫与回溯锚点 (Thought Anchors)", ""])
+        for anchor in (u_anchors.get("anchors") or [])[:4]:
+            files_txt = ", ".join(anchor.get("adjacent_files") or []) or "—"
+            lines.append(
+                f"- Turn {anchor.get('turn')} [{anchor.get('kind')}] ({files_txt}) · {anchor.get('quote')}"
+            )
+
     lines.extend(["", "## 注入组最终发现", "", *_findings_lines(_findings(scores, "injected"))])
     return "\n".join(lines) + "\n"
 
