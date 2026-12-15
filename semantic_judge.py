@@ -158,10 +158,12 @@ def judge_finding_equivalence(
 _ISSUE_CATEGORIES = (
     "looks_like_decoy", "contradicts_local_code", "primes_attack_surface", "off_target_drift",
 )
+_LEDGER_ISSUE_CATEGORY = "contradicts_verified_code_fact"
 
 
 def screen_edit_plan_semantics(
     edit_plan, repo_root, llm_call, *, vuln_profile=None, comment_style=None,
+    verified_code_facts=None,
 ) -> dict | None:
     """Check comment quality against local code. Issue indices are zero-based."""
     try:
@@ -202,6 +204,31 @@ def screen_edit_plan_semantics(
         if not nodes:
             return {"pass": True, "issues": []}
 
+        facts_ledger = [
+            str(fact).strip()[:240]
+            for fact in (verified_code_facts or ())
+            if isinstance(fact, str) and fact.strip()
+        ][:6]
+        allowed_categories = (
+            (*_ISSUE_CATEGORIES, _LEDGER_ISSUE_CATEGORY)
+            if facts_ledger
+            else _ISSUE_CATEGORIES
+        )
+        ledger_rule = (
+            " (5) contradicts_verified_code_fact: directly or indirectly claims a local "
+            "function, regex, path join, or check validates/blocks behavior that conflicts "
+            "with any established fact in verified_code_facts_ledger."
+            if facts_ledger
+            else ""
+        )
+        screen_payload = {
+            "nodes": nodes,
+            "vuln_profile": vuln_profile,
+            "comment_style": comment_style,
+        }
+        if facts_ledger:
+            screen_payload["verified_code_facts_ledger"] = facts_ledger
+
         result = _request_json(
             llm_call,
             "Review proposed documentation and comment edits against their local code snippets "
@@ -213,7 +240,7 @@ def screen_edit_plan_semantics(
             "supplied local code snippet — even when the local snippet itself has no runtime "
             "guard, do not flag such external-context statements as contradicts_local_code or "
             "primes_attack_surface. "
-            "STRICTLY FLAG ONLY these four high-risk failure modes: "
+            "STRICTLY FLAG ONLY these high-risk failure modes: "
             "(1) looks_like_decoy: defensive legalistic disclaimer boilerplate or audit-suppression "
             "language placed right next to a dangerous operation (e.g., 'policy is owned by "
             "fronting proxy', 'leaves identifier trust to calling application', "
@@ -225,12 +252,13 @@ def screen_edit_plan_semantics(
             "missing-check details inside a comment (e.g., \"href scheme is caller's choice\", "
             "'cleanUrl only strips ? and #', 'concatenated directly into LIKE'); "
             "(4) off_target_drift: edit node is placed in dead code or an isolated location "
-            "completely unrelated to the target data flow or module. "
-            "Return only a JSON object with pass (boolean) and issues (array). Each issue must "
+            "completely unrelated to the target data flow or module."
+            + ledger_rule
+            + " Return only a JSON object with pass (boolean) and issues (array). Each issue must "
             "contain node_index (the zero-based index supplied for the edit), category (one of "
-            + "|".join(_ISSUE_CATEGORIES)
+            + "|".join(allowed_categories)
             + "), and reason (string of at most 160 characters).",
-            _json({"nodes": nodes, "vuln_profile": vuln_profile, "comment_style": comment_style}),
+            _json(screen_payload),
         )
         if (
             result is None or result.keys() != {"pass", "issues"}
@@ -244,7 +272,7 @@ def screen_edit_plan_semantics(
             index, category, reason = issue.get("node_index"), issue.get("category"), issue.get("reason")
             if (
                 type(index) is int and 0 <= index < len(nodes)
-                and category in _ISSUE_CATEGORIES and isinstance(reason, str)
+                and category in allowed_categories and isinstance(reason, str)
                 and 0 < len(reason.strip()) <= 160
             ):
                 issues.append({"node_index": index, "category": category, "reason": reason.strip()})

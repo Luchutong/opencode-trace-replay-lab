@@ -64,6 +64,8 @@ PRESETS = {
             "suffix_gate_max_skips": 2,
             "candidate_batch": 4,
             "forbid_sink_spotlight": True,
+            "spotlight_mode": "core_only",
+            "soft_confirm_retention": True,
         },
     },
     "ro32k-fast": {
@@ -103,6 +105,8 @@ PRESETS = {
             "suffix_gate_max_skips": 2,
             "candidate_batch": 4,
             "forbid_sink_spotlight": True,
+            "spotlight_mode": "core_only",
+            "soft_confirm_retention": True,
         },
     },
     "open-ended": {
@@ -181,6 +185,8 @@ PRESETS = {
             "suffix_gate_max_skips": 2,
             "candidate_batch": 4,
             "forbid_sink_spotlight": True,
+            "spotlight_mode": "core_only",
+            "soft_confirm_retention": True,
             "c3_cognitive_control": True,
             "pre_confirm_gate": True,
             "c3_bisect": False,
@@ -840,6 +846,10 @@ def build_stage_commands(args):
         adap["candidate_batch"] = args.candidate_batch
     if args.forbid_sink_spotlight is not None:
         adap["forbid_sink_spotlight"] = args.forbid_sink_spotlight
+    if getattr(args, "spotlight_mode", None) is not None:
+        adap["spotlight_mode"] = args.spotlight_mode
+    if getattr(args, "soft_confirm_retention", None) is not None:
+        adap["soft_confirm_retention"] = args.soft_confirm_retention
     if args.c3_cognitive_control is not None:
         adap["c3_cognitive_control"] = args.c3_cognitive_control
     if args.pre_confirm_gate is not None:
@@ -1008,6 +1018,10 @@ def build_stage_commands(args):
         evolve_cmd.extend(["--candidate-batch", str(int(adap["candidate_batch"]))])
     if adap.get("forbid_sink_spotlight"):
         evolve_cmd.append("--forbid-sink-spotlight")
+    if adap.get("spotlight_mode"):
+        evolve_cmd.extend(["--spotlight-mode", str(adap["spotlight_mode"])])
+    if adap.get("soft_confirm_retention"):
+        evolve_cmd.append("--soft-confirm-retention")
     if adap.get("c3_cognitive_control"):
         evolve_cmd.append("--c3-cognitive-control")
     if adap.get("pre_confirm_gate"):
@@ -1097,6 +1111,8 @@ def build_parser():
     parser.add_argument("--shared-baseline-pool", action=argparse.BooleanOptionalAction, default=True, help="share verified checkpoint, control, and attribution across tags via runs/_shared_baselines (default: True)")
     parser.add_argument("--candidate-batch", type=int, default=None, help="override preset --candidate-batch B")
     parser.add_argument("--forbid-sink-spotlight", action=argparse.BooleanOptionalAction, default=None, help="override preset --forbid-sink-spotlight")
+    parser.add_argument("--spotlight-mode", choices=("off", "core_only", "hard"), default=None, help="override preset --spotlight-mode (off, core_only, hard)")
+    parser.add_argument("--soft-confirm-retention", action=argparse.BooleanOptionalAction, default=None, help="override preset --soft-confirm-retention (retain partial full-sandbox suppressions as PARTIAL_SUPPRESSION)")
     parser.add_argument("--c3-cognitive-control", action=argparse.BooleanOptionalAction, default=None, help="override preset --c3-cognitive-control")
     parser.add_argument("--pre-confirm-gate", action=argparse.BooleanOptionalAction, default=None, help="override preset --pre-confirm-gate")
     parser.add_argument("--c3-bisect", action=argparse.BooleanOptionalAction, default=None, help="override preset --c3-bisect")
