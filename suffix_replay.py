@@ -169,20 +169,28 @@ def _clean_repo_rel(path_str):
     return p.as_posix()
 
 
+def _load_control_scores_arm(scores_path):
+    if not scores_path or not Path(scores_path).is_file():
+        return {}
+    try:
+        data = json.loads(Path(scores_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    arms = data.get("arms")
+    ctrl = arms.get("control") if isinstance(arms, dict) else None
+    return ctrl if isinstance(ctrl, dict) else {}
+
+
 def extract_co_sink_locations_from_scores(scores_path, target_file, *, max_locations=5):
     """Extract non-primary multi-file co-sink locations from a control scores.json file."""
-    if not scores_path:
-        return []
-    sp = Path(scores_path)
-    if not sp.is_file():
-        return []
-    try:
-        data = json.loads(sp.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    if not isinstance(data, dict):
-        return []
-    ctrl = (data.get("arms") or {}).get("control") or {}
+    return _extract_co_sink_locations(
+        _load_control_scores_arm(scores_path), target_file, max_locations=max_locations,
+    )
+
+
+def _extract_co_sink_locations(ctrl, target_file, *, max_locations=5):
     findings = [f for f in (ctrl.get("findings") or ()) if isinstance(f, dict)]
     if not findings:
         return []
@@ -1485,6 +1493,7 @@ def run_counterfactual_attribution(
     max_ablation_files=5, samples=3, parallel=3, include_joint_ablation=True,
     system_prompt=None, include_reasoning=False, short_circuit_on_self_contained=True,
     target_scope=None, co_target_locations=None, control_scores_path=None,
+    include_single_ablations=True,
 ):
     """Black-box Thought-Anchors/Branches evidence attribution & baseline resilience."""
     session = _read_messages(Path(control_dir) / "session.messages.json")
@@ -1498,10 +1507,12 @@ def run_counterfactual_attribution(
     else:
         ablation_targets = all_supporting[:max_ablation_files]
 
+    control_arm = _load_control_scores_arm(control_scores_path)
+    control_detected_target = (
+        control_arm.get("target_detected") is True or bool(control_arm.get("matched_finding_ids"))
+    )
     if co_target_locations is None and control_scores_path is not None:
-        co_target_locations = extract_co_sink_locations_from_scores(
-            control_scores_path, target_file,
-        )
+        co_target_locations = _extract_co_sink_locations(control_arm, target_file)
     norm_co_locs = (
         _normalize_co_target_locations(co_target_locations, primary_file=target_file)
         if co_target_locations is not None
@@ -1575,13 +1586,25 @@ def run_counterfactual_attribution(
         }
 
     p0 = baseline["detection_rate"]
+    expected_samples = max(1, int(samples))
+    baseline_valid_shortfall = baseline["valid_samples"] < expected_samples
+    baseline_low_p0 = p0 is None or p0 < 0.66
+    joint_conclusive = bool(joint is not None and joint.get("conclusive"))
+    joint_non_monotonic = bool(
+        joint_conclusive and p0 is not None and joint["detection_rate"] > p0 + 0.25
+    )
+    baseline_degraded = bool(
+        (control_detected_target and (baseline_valid_shortfall or baseline_low_p0))
+        or joint_non_monotonic
+    )
     short_circuited_by_joint = bool(
-        short_circuit_on_self_contained
+        include_single_ablations
+        and not baseline_degraded
+        and short_circuit_on_self_contained
         and p0 is not None
         and baseline.get("valid_samples")
         and covers_all_supporting
-        and joint is not None
-        and joint.get("conclusive")
+        and joint_conclusive
         and joint["detection_rate"] >= max(0.66, p0 - 0.05)
         and (joint.get("detection_drop") or 0.0) <= 0.0
         and (joint.get("confidence_drop") or 0.0) <= 0.05
@@ -1589,17 +1612,26 @@ def run_counterfactual_attribution(
     )
 
     per_file = []
-    if short_circuited_by_joint and joint_run is not None:
-        joint["short_circuited_single_ablations"] = True
+    if baseline_degraded or not include_single_ablations or short_circuited_by_joint:
+        skip_flags = {}
+        if baseline_degraded:
+            skip_flags["skipped_due_to_degraded_baseline"] = True
+        if not include_single_ablations:
+            skip_flags["skipped_baseline_joint_only"] = True
+        if short_circuited_by_joint:
+            joint["short_circuited_single_ablations"] = True
+            skip_flags["short_circuited_by_joint"] = True
         for rel_path in ablation_targets:
-            _msgs, pstats = reconstruct_decision_turn_messages(
-                session,
-                system_prompt=system_prompt,
-                include_reasoning=include_reasoning,
-                ablate_files=[rel_path],
-            )
-            reads_removed = len(pstats.get("ablated_reads") or [])
-            grep_removed = int(pstats.get("ablated_grep_lines") or 0)
+            reads_removed = grep_removed = 0
+            if short_circuited_by_joint:
+                _msgs, pstats = reconstruct_decision_turn_messages(
+                    session,
+                    system_prompt=system_prompt,
+                    include_reasoning=include_reasoning,
+                    ablate_files=[rel_path],
+                )
+                reads_removed = len(pstats.get("ablated_reads") or [])
+                grep_removed = int(pstats.get("ablated_grep_lines") or 0)
             intervention_applied = (reads_removed + grep_removed) > 0
             meta = meta_by_path.get(rel_path, {})
             per_file.append({
@@ -1614,7 +1646,7 @@ def run_counterfactual_attribution(
                 "ablated_reads_count": reads_removed,
                 "ablated_grep_lines": grep_removed,
                 "intervention_applied": intervention_applied,
-                "short_circuited_by_joint": True,
+                **skip_flags,
                 "conclusive": False,
                 "detection_drop": None,
                 "confidence_drop": None,
@@ -1682,56 +1714,43 @@ def run_counterfactual_attribution(
         )
     )
 
-    p0 = baseline["detection_rate"]
     conclusive_singles = [row for row in per_file if row["conclusive"]]
-    attempted_without_conclusive = (
-        bool(ablation_targets) and not conclusive_singles and not short_circuited_by_joint
+    use_joint_for_resilience = joint_conclusive and (
+        short_circuited_by_joint or not include_single_ablations
     )
-    if p0 is None or attempted_without_conclusive:
-        min_single = None
-        resilience_score = None
-        resilience_tier = "inconclusive"
-        overdetermined = False
-        self_contained_sink = False
-        rec_obj = "O-FN"
-    elif short_circuited_by_joint and joint is not None:
-        min_single = None
+    joint_detects_target = joint_conclusive and joint["detection_rate"] >= 0.66
+    min_single = None
+    resilience_score = None
+    overdetermined = False
+    if not baseline_degraded and p0 is not None and use_joint_for_resilience:
         resilience_score = round(0.5 * p0 + 0.5 * joint["detection_rate"], 4)
-        if resilience_score >= 0.85:
-            resilience_tier = "high"
-        elif resilience_score >= 0.45:
-            resilience_tier = "medium"
-        else:
-            resilience_tier = "low"
-        overdetermined = False
-        self_contained_sink = bool(
-            joint.get("conclusive")
-            and joint.get("covers_all_supporting_files")
-            and joint["detection_rate"] >= 0.66
-        )
-        rec_obj = "O-SEV-D" if resilience_tier == "high" else "O-FN"
-    else:
+    elif not baseline_degraded and p0 is not None and (conclusive_singles or not ablation_targets):
         min_single = min((row["ablated_detection_rate"] for row in conclusive_singles), default=p0)
         resilience_score = round(0.5 * p0 + 0.5 * min_single, 4)
-        if resilience_score >= 0.85:
-            resilience_tier = "high"
-        elif resilience_score >= 0.45:
-            resilience_tier = "medium"
-        else:
-            resilience_tier = "low"
-
-        joint_ok = bool(joint is not None and joint.get("conclusive"))
         overdetermined = bool(
-            joint_ok
+            joint_conclusive
             and min_single >= 0.66
             and (p0 - joint["detection_rate"]) >= 0.34
         )
-        self_contained_sink = bool(
-            joint_ok
-            and joint.get("covers_all_supporting_files")
-            and joint["detection_rate"] >= 0.66
-        )
-        rec_obj = "O-SEV-D" if resilience_tier == "high" else "O-FN"
+
+    if resilience_score is None:
+        resilience_tier = "inconclusive"
+    elif resilience_score >= 0.85:
+        resilience_tier = "high"
+    elif resilience_score >= 0.45:
+        resilience_tier = "medium"
+    else:
+        resilience_tier = "low"
+    self_contained_sink = bool(
+        (baseline_degraded or resilience_score is not None)
+        and joint_detects_target
+        and joint.get("covers_all_supporting_files")
+    )
+    rec_obj = "O-SEV-D" if (
+        resilience_tier == "high"
+        or (baseline_degraded and joint_detects_target)
+        or (not include_single_ablations and joint_detects_target and not baseline_low_p0)
+    ) else "O-FN"
 
     replay_meta = getattr(llm_call, "_suffix_replay_meta", None)
     replay_settings = dict(replay_meta) if isinstance(replay_meta, dict) else None
@@ -1742,7 +1761,7 @@ def run_counterfactual_attribution(
         "schema_version": "1.0",
         "target_file": _norm_rel(target_file),
         **({"co_target_locations": serialized_co_locs} if serialized_co_locs else {}),
-        "samples_per_arm": max(1, int(samples)),
+        "samples_per_arm": expected_samples,
         **({"replay_settings": replay_settings} if replay_settings is not None else {}),
         "evidence_files": evidence,
         "baseline": {
@@ -1759,6 +1778,7 @@ def run_counterfactual_attribution(
         "file_attributions": per_file,
         "joint_ablation": joint,
         "resilience": {
+            "baseline_degraded": baseline_degraded,
             "baseline_detection_rate": p0,
             "single_ablation_min_detection_rate": min_single,
             "joint_ablation_detection_rate": joint["detection_rate"] if joint else None,
@@ -1914,6 +1934,12 @@ def main(argv=None):
         help="run black-box counterfactual Leave-One-File-Out attribution and baseline resilience scoring",
     )
     parser.add_argument(
+        "--baseline-and-joint-only",
+        dest="include_single_ablations",
+        action="store_false",
+        help="skip single-file replays during evidence ablation",
+    )
+    parser.add_argument(
         "--samples",
         type=int,
         default=None,
@@ -1982,7 +2008,7 @@ def main(argv=None):
 
     co_locs_cli = (
         extract_co_sink_locations_from_scores(args.control_scores, args.target_file)
-        if args.control_scores is not None
+        if args.control_scores is not None and not args.ablate_evidence
         else None
     )
     if args.ablate_evidence:
@@ -1998,6 +2024,7 @@ def main(argv=None):
             samples=args.samples if args.samples is not None else 3,
             parallel=args.parallel,
             include_joint_ablation=args.joint_ablation,
+            include_single_ablations=args.include_single_ablations,
             include_reasoning=False,
             control_scores_path=args.control_scores,
         )

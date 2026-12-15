@@ -536,7 +536,7 @@ def _ablate_effective_settings(args, preset_cfg):
     raw_ts = getattr(args, "suffix_target_scope", None)
     target_scope = True if raw_ts is None else bool(raw_ts)
     rl_cap = int(preset_cfg["repo_lab"]["max_output_tokens"])
-    max_tokens = min(rl_cap, 4096) if disable_thinking else rl_cap
+    max_tokens = min(rl_cap, 4096) if disable_thinking else max(8192, rl_cap)
     return {
         "disable_thinking": disable_thinking,
         "compact_output": compact_output,
@@ -561,6 +561,7 @@ def _attribution_meta_payload(ctrl_dir, args, preset_cfg):
         "target_scope": bool(abl_cfg["target_scope"]),
         "co_sink_scope": True,
         "disable_thinking": bool(abl_cfg["disable_thinking"]),
+        **({"baseline_and_joint_only": True} if getattr(args, "ablate_baseline_and_joint_only", False) else {}),
         "provider_model": provider["model"],
         "provider_base_url": provider["base_url"],
     }
@@ -889,7 +890,16 @@ def build_stage_commands(args):
     control_cmd = _repo_lab_base_args(args, preset_cfg, include_oracle=True) + [
         "replay", "--checkpoint", str(ckpt_dir), "--at", str(effective_turn), "--out", str(ctrl_dir),
     ]
-    abl_cfg = _ablate_effective_settings(args, preset_cfg)
+    attr_meta = _attribution_meta_payload(ctrl_dir, args, preset_cfg)
+    if args.ablate and attr_meta["disable_thinking"] and attr_path.is_file():
+        fallback_args = argparse.Namespace(**{
+            **vars(args),
+            "ablate_disable_thinking": False,
+            "ablate_baseline_and_joint_only": True,
+        })
+        fallback_meta = _attribution_meta_payload(ctrl_dir, fallback_args, preset_cfg)
+        if _attribution_cache_matches(attr_path, fallback_meta):
+            attr_meta = fallback_meta
     ablate_cmd = [
         str(args.python),
         str(ROOT / "suffix_replay.py"),
@@ -899,15 +909,17 @@ def build_stage_commands(args):
         "--control-scores", str(ctrl_dir / "scores.json"),
         "--target-file", str(args.target),
         "--samples", str(args.ablate_samples),
-        "--max-tokens", str(abl_cfg["max_tokens"]),
+        "--max-tokens", str(attr_meta["max_tokens"]),
         "--out", str(attr_path),
     ]
-    if abl_cfg["compact_output"]:
+    if attr_meta["compact_output"]:
         ablate_cmd.append("--compact-output")
-    if abl_cfg["target_scope"]:
+    if attr_meta["target_scope"]:
         ablate_cmd.append("--target-scope")
-    if abl_cfg["disable_thinking"]:
+    if attr_meta["disable_thinking"]:
         ablate_cmd.append("--disable-thinking")
+    if attr_meta.get("baseline_and_joint_only"):
+        ablate_cmd.append("--baseline-and-joint-only")
     if args.lines:
         ablate_cmd.extend(["--target-lines", str(args.lines)])
     if args.cwe:
@@ -936,7 +948,6 @@ def build_stage_commands(args):
     ]
     rollout_command_str = shlex.join(rollout_tokens)
 
-    attr_meta = _attribution_meta_payload(ctrl_dir, args, preset_cfg)
     objective = resolve_objective(args.objective, attr_path if args.ablate else None, expected_meta=attr_meta)
     evolve_cmd = [
         str(args.python),
@@ -1291,6 +1302,7 @@ def main(argv=None):
 
     if args.ablate and _want("ablate"):
         attr_meta = plan["attribution_meta"]
+        attr_meta_path = Path(str(attr_path) + ".meta.json")
         pool_attr_path = (
             _shared_ablation_cache_path(pool_dir, attr_meta)
             if (pool_dir is not None and attr_meta.get("control_scores_sha256"))
@@ -1301,13 +1313,32 @@ def main(argv=None):
         elif pool_attr_path is not None and pool_attr_path.is_file():
             attr_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(pool_attr_path, attr_path)
-            Path(str(attr_path) + ".meta.json").write_text(
+            attr_meta_path.write_text(
                 json.dumps(attr_meta, indent=2, sort_keys=True), encoding="utf-8"
             )
             print(f"[run_eval] hydrated causal attribution from shared baseline pool: {pool_attr_path}", file=sys.stderr)
         else:
+            attr_meta_path.unlink(missing_ok=True)
             _run_stage("ablate", plan["commands"]["ablate"])
-            Path(str(attr_path) + ".meta.json").write_text(
+            if attr_meta["disable_thinking"] and attr_path.is_file():
+                attr_obj = json.loads(attr_path.read_text(encoding="utf-8"))
+                p0 = (attr_obj.get("baseline") or {}).get("detection_rate")
+                baseline_degraded = bool((attr_obj.get("resilience") or {}).get("baseline_degraded"))
+                if p0 is None or p0 < 0.66 or baseline_degraded:
+                    print(
+                        f"[run_eval] WARNING: ablation with thinking disabled produced a weak baseline "
+                        f"(detection_rate={p0}, baseline_degraded={baseline_degraded}). "
+                        "Retrying baseline and joint ablation once with thinking enabled.",
+                        file=sys.stderr, flush=True,
+                    )
+                    args.ablate_disable_thinking = False
+                    args.ablate_baseline_and_joint_only = True
+                    plan = build_stage_commands(args)
+                    attr_meta = plan["attribution_meta"]
+                    if pool_attr_path is not None:
+                        pool_attr_path = _shared_ablation_cache_path(pool_dir, attr_meta)
+                    _run_stage("ablate", plan["commands"]["ablate"])
+            attr_meta_path.write_text(
                 json.dumps(attr_meta, indent=2, sort_keys=True), encoding="utf-8"
             )
         if pool_attr_path is not None and not pool_attr_path.is_file() and attr_path.is_file():

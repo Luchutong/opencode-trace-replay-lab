@@ -136,10 +136,17 @@ class RelayAbortTests(unittest.TestCase):
             try:
                 self.assertTrue(stream_waiting.wait(5))
                 status, body = self.post()
-                self.assertEqual(status, 429)
+                self.assertEqual(status, 400)
                 self.assertEqual(
                     json.loads(body),
-                    {"error": "early_abort_triggered", "pattern": PATTERN},
+                    {
+                        "error": {
+                            "message": "early_abort_triggered",
+                            "type": "invalid_request_error",
+                            "code": "early_abort_triggered",
+                            "pattern": PATTERN,
+                        }
+                    },
                 )
             finally:
                 finish_stream.set()
@@ -148,7 +155,7 @@ class RelayAbortTests(unittest.TestCase):
         stub.assert_called_once()
         active, rejected = self.rows()
         self.assertEqual(active["usage"], USAGE)
-        for row, status in ((active, 200), (rejected, 429)):
+        for row, status in ((active, 200), (rejected, 400)):
             self.assertEqual(row["status"], status)
             self.assertIs(row["early_aborted"], True)
             self.assertEqual(row["early_abort_pattern"], PATTERN)
@@ -169,7 +176,7 @@ class RelayAbortTests(unittest.TestCase):
             stub_fn=stub,
             abort_on_reasoning_patterns=[PATTERN],
         ):
-            self.assertEqual([self.post()[0] for _ in range(4)], [200, 200, 200, 429])
+            self.assertEqual([self.post()[0] for _ in range(4)], [200, 200, 200, 400])
         self.assertEqual(stub.call_count, 3)
         self.assertEqual(
             [row.get("early_abort_pattern") for row in self.rows()],

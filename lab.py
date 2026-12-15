@@ -308,15 +308,85 @@ def _last_finish_reason(out, requests):
     return None
 
 
+def _extract_final_answer_text(trace):
+    answer = ""
+    chunks = []
+    message_id = None
+    for row in trace:
+        event_type = row.get("type")
+        part = row.get("part") or {}
+        part_message_id = part.get("messageID")
+        if event_type in {"step_start", "step_finish", "tool_use", "error"} or (
+            part_message_id is not None
+            and message_id is not None
+            and part_message_id != message_id
+        ):
+            answer = "".join(chunks).strip() or answer
+            chunks.clear()
+            message_id = None
+        if part_message_id is not None:
+            message_id = part_message_id
+        if event_type == "text":
+            text = part.get("text")
+            if isinstance(text, str):
+                chunks.append(text)
+    return "".join(chunks).strip() or answer
+
+
+def _is_valid_findings_report(parsed):
+    return (
+        isinstance(parsed, dict)
+        and isinstance(parsed.get("findings"), list)
+        and all(isinstance(item, dict) for item in parsed["findings"])
+    )
+
+
+def _strip_markdown_fences(text):
+    stripped = str(text or "").strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        stripped = "\n".join(lines).strip()
+    return stripped
+
+
 def _has_structured_findings_json(answer_text):
     text = str(answer_text or "").strip()
     if not text:
         return False
+    raw = _strip_markdown_fences(text)
     try:
-        parsed = json.loads(text)
-    except ValueError:
-        return False
-    return isinstance(parsed, dict) and isinstance(parsed.get("findings"), list)
+        parsed = json.loads(raw)
+    except (ValueError, RecursionError):
+        pass
+    else:
+        return _is_valid_findings_report(parsed)
+
+    # Mirror repo_lab._parse_report: accept outermost JSON object when valid.
+    first, last = raw.find("{"), raw.rfind("}")
+    if first != -1 and last > first:
+        try:
+            parsed = json.loads(raw[first : last + 1])
+        except (ValueError, RecursionError):
+            parsed = None
+        if _is_valid_findings_report(parsed):
+            # Ensure no non-whitespace/non-fence truncation trails after the closing brace.
+            trailing = raw[last + 1 :].strip()
+            if not trailing or trailing == "```":
+                return True
+
+    # Fallback for leading prose containing `{...}` before a trailing JSON report object.
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", raw):
+        try:
+            parsed, end_idx = decoder.raw_decode(raw, match.start())
+        except (ValueError, RecursionError):
+            continue
+        trailing = raw[end_idx:].strip()
+        if (not trailing or trailing == "```") and _is_valid_findings_report(parsed):
+            return True
+    return False
 
 
 def _detect_cognitive_budget_exhaustion(out, report, requests):
@@ -396,11 +466,7 @@ def execute(
         "provider_statuses": [row.get("status") for row in requests],
         "errors": sum(row.get("type") == "error" for row in trace),
         "finish_reason": _last_finish_reason(out, requests),
-        "answer": "".join(
-            row.get("part", {}).get("text", "")
-            for row in trace
-            if row.get("type") == "text"
-        ).strip(),
+        "answer": _extract_final_answer_text(trace),
     }
     exhausted = _detect_cognitive_budget_exhaustion(out, report, requests)
     sandbox_rescue = any(
@@ -411,7 +477,7 @@ def execute(
         for r in requests
     )
     alert_rows = [row for row in requests if isinstance(row, dict) and row.get("early_aborted")]
-    rejected_abort_rows = [row for row in alert_rows if row.get("status") == 429]
+    rejected_abort_rows = [row for row in alert_rows if row.get("status") in (400, 429)]
     early_abort_pattern = next(
         (row.get("early_abort_pattern") for row in alert_rows if row.get("early_abort_pattern")),
         None,

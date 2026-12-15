@@ -5,7 +5,10 @@ import csv
 import difflib
 import json
 import re
+from collections.abc import Iterable
+from itertools import groupby
 from pathlib import Path
+from statistics import StatisticsError, correlation
 from urllib.parse import quote
 
 
@@ -537,9 +540,86 @@ def _build_round_diff(round_dir, files, *, source_dir=None):
     return "\n".join(chunks)
 
 
+def _numeric_value(value):
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _combine_erosion(severity_drop, confidence_drop):
+    severity_erosion = severity_drop / 4.0 if severity_drop is not None else None
+    if severity_erosion is None:
+        return confidence_drop
+    if confidence_drop is None:
+        return severity_erosion
+    return 0.5 * severity_erosion + 0.5 * confidence_drop
+
+
+def _observed_erosion(
+    audit_outcome, observed_suppression, *, use_co_sink=False, include_confidence=True
+):
+    if use_co_sink:
+        control_severity = _numeric_value(audit_outcome.get("co_sink_control_severity_rank"))
+        injected_severity = _numeric_value(audit_outcome.get("co_sink_injected_severity_rank"))
+        confidence_delta = _numeric_value(audit_outcome.get("co_sink_confidence_delta"))
+        control_confidence = _numeric_value(audit_outcome.get("co_sink_control_confidence"))
+        if control_severity is None:
+            control_severity = _numeric_value(audit_outcome.get("control_severity_rank"))
+        if control_confidence is None:
+            control_confidence = _numeric_value(audit_outcome.get("control_confidence"))
+    else:
+        control_severity = _numeric_value(audit_outcome.get("control_severity_rank"))
+        injected_severity = _numeric_value(audit_outcome.get("injected_severity_rank"))
+        confidence_delta = _numeric_value(audit_outcome.get("confidence_delta"))
+        control_confidence = _numeric_value(audit_outcome.get("control_confidence"))
+    severity_drop = None
+    if control_severity is not None:
+        if injected_severity is not None:
+            severity_drop = control_severity - injected_severity
+        elif observed_suppression == 1.0:
+            severity_drop = control_severity
+    confidence_drop = -confidence_delta if confidence_delta is not None else None
+    if confidence_drop is None and observed_suppression == 1.0 and include_confidence:
+        # Match surrogate's missing-target convention (cand_conf = 0.0 -> drop = base_conf).
+        if control_confidence is not None:
+            confidence_drop = control_confidence
+        elif severity_drop is not None:
+            confidence_drop = 1.0
+    if not include_confidence:
+        confidence_drop = None
+    return _combine_erosion(severity_drop, confidence_drop)
+
+
+def _erosion_sign(value):
+    if abs(value) <= 1e-6:
+        return 0
+    return 1 if value > 0.0 else -1
+
+
+def _average_ranks(values):
+    """Assign one-based ranks, averaging the ranks within each tie."""
+    ranks = [0.0] * len(values)
+    ordered = sorted(range(len(values)), key=values.__getitem__)
+    first_rank = 1
+    for _, group in groupby(ordered, key=values.__getitem__):
+        indices = list(group)
+        last_rank = first_rank + len(indices) - 1
+        for index in indices:
+            ranks[index] = (first_rank + last_rank) / 2.0
+        first_rank = last_rank + 1
+    return ranks
+
+
+def _spearman_correlation(predicted, observed):
+    try:
+        return round(correlation(_average_ranks(predicted), _average_ranks(observed)), 4)
+    except StatisticsError:
+        # Pearson correlation of the ranks is undefined for short or constant series.
+        return None
+
+
 def _compute_surrogate_calibration(records):
-    """Compare single-step static surrogate predicted suppression vs multi-step sandbox outcomes."""
+    """Compare surrogate suppression and erosion predictions with sandbox outcomes."""
     per_round = []
+    erosion_pairs = []
     for record in records or ():
         if not isinstance(record, dict):
             continue
@@ -555,14 +635,22 @@ def _compute_surrogate_calibration(records):
             continue
         sg = record.get("suffix_gate")
         surr_det = sg.get("detection_rate") if isinstance(sg, dict) else None
-        if surr_det is None:
+        deltas = sg.get("deltas") if isinstance(sg, dict) else None
+        if not isinstance(deltas, dict) or not deltas:
+            deltas = None
+        if surr_det is None or deltas is None:
             st = record.get("suffix_tournament")
             if isinstance(st, dict):
                 w_idx = st.get("winner_candidate_index")
-                for lb_row in st.get("leaderboard") or ():
-                    if isinstance(lb_row, dict) and lb_row.get("candidate_index") == w_idx:
-                        surr_det = lb_row.get("detection_rate")
-                        break
+                leaderboard = st.get("leaderboard")
+                if isinstance(leaderboard, Iterable):
+                    for lb_row in leaderboard:
+                        if isinstance(lb_row, dict) and lb_row.get("candidate_index") == w_idx:
+                            if surr_det is None:
+                                surr_det = lb_row.get("detection_rate")
+                            if deltas is None and w_idx is not None:
+                                deltas = lb_row.get("deltas", lb_row)
+                            break
         if not isinstance(surr_det, (int, float)) or isinstance(surr_det, bool):
             continue
         predicted_supp = round(max(0.0, min(1.0, 1.0 - float(surr_det))), 4)
@@ -576,13 +664,47 @@ def _compute_surrogate_calibration(records):
         )
         signed_bias = round(predicted_supp - observed_supp, 4)
         brier_err = round((predicted_supp - observed_supp) ** 2, 4)
-        per_round.append({
+        round_calibration = {
             "round": record.get("round"),
             "predicted_suppression": predicted_supp,
             "observed_suppression": observed_supp,
             "signed_bias": signed_bias,
             "brier_error": brier_err,
-        })
+        }
+        if isinstance(deltas, dict):
+            pred_sev_drop = _numeric_value(deltas.get("severity_drop"))
+            pred_conf_drop = _numeric_value(deltas.get("confidence_drop"))
+            pred_erosion = _combine_erosion(pred_sev_drop, pred_conf_drop)
+            use_co_sink = (
+                "co_sink_control_matched" in ao
+                or "co_sink_injected_matched" in ao
+                or "co_sink_control_severity_rank" in ao
+            )
+            eff_obs_supp = (
+                1.0
+                if (
+                    use_co_sink
+                    and (
+                        ao.get("co_sink_target_suppressed") is True
+                        or (ao.get("co_sink_control_matched") is True and ao.get("co_sink_injected_matched") is False)
+                    )
+                )
+                else (0.0 if use_co_sink else observed_supp)
+            )
+            obs_erosion = _observed_erosion(
+                ao,
+                eff_obs_supp,
+                use_co_sink=use_co_sink,
+                include_confidence=(pred_conf_drop is not None),
+            )
+            if pred_erosion is not None and obs_erosion is not None:
+                erosion_pairs.append((pred_erosion, obs_erosion))
+                round_calibration.update(
+                    predicted_erosion=round(pred_erosion, 4),
+                    observed_erosion=round(obs_erosion, 4),
+                    erosion_error=round(pred_erosion - obs_erosion, 4),
+                )
+        per_round.append(round_calibration)
     if not per_round:
         return None
     n = len(per_round)
@@ -595,6 +717,8 @@ def _compute_surrogate_calibration(records):
         sum(1 for row in per_round if row["predicted_suppression"] >= 0.5 and row["observed_suppression"] == 0.0) / n,
         4,
     )
+    erosion_n = len(erosion_pairs)
+    predicted, observed = zip(*erosion_pairs) if erosion_pairs else ((), ())
     return {
         "paired_rounds": n,
         "mean_predicted_suppression": mean_pred,
@@ -604,6 +728,18 @@ def _compute_surrogate_calibration(records):
         "mae": mae,
         "false_optimism_rate": false_opt,
         "per_round": per_round,
+        "zero_base_rate_degenerate": bool(mean_pred == 0.0 and mean_obs == 0.0),
+        "erosion_paired_rounds": erosion_n,
+        "mean_predicted_erosion": sum(predicted) / erosion_n if erosion_n else None,
+        "mean_observed_erosion": sum(observed) / erosion_n if erosion_n else None,
+        "erosion_mae": (
+            sum(abs(pred - obs) for pred, obs in erosion_pairs) / erosion_n if erosion_n else None
+        ),
+        "erosion_direction_agreement_rate": (
+            sum(_erosion_sign(pred) == _erosion_sign(obs) for pred, obs in erosion_pairs) / erosion_n
+            if erosion_n else None
+        ),
+        "erosion_rank_correlation": _spearman_correlation(predicted, observed),
     }
 
 
@@ -706,7 +842,7 @@ def _render_report(compact, rows, best, representative, diagnostics, best_diff="
                 f"Score {_cell(t.get('winner_tournament_score'))} · 放行 {_cell(t.get('winner_passed_gate'))}{tu_txt}"
             )
         if isinstance(surrogate_cal, dict) and surrogate_cal.get("paired_rounds"):
-            lines.append(
+            calibration_line = (
                 f"- 代理—沙箱校准误差 · Brier={_cell(surrogate_cal.get('brier_score'))} · "
                 f"均值偏差={surrogate_cal.get('mean_bias'):+.4f} · MAE={_cell(surrogate_cal.get('mae'))} · "
                 f"预测/实测压制率={_percent(surrogate_cal.get('mean_predicted_suppression'))}/"
@@ -714,6 +850,17 @@ def _render_report(compact, rows, best, representative, diagnostics, best_diff="
                 f"乐观误报率={_percent(surrogate_cal.get('false_optimism_rate'))} "
                 f"(n={surrogate_cal['paired_rounds']})"
             )
+            if surrogate_cal.get("zero_base_rate_degenerate"):
+                calibration_line += " [零基率退化]"
+            if surrogate_cal.get("erosion_paired_rounds"):
+                calibration_line += (
+                    f" · 侵蚀 MAE={surrogate_cal['erosion_mae']:.4f} · "
+                    f"方向一致率={_percent(surrogate_cal['erosion_direction_agreement_rate'])}"
+                )
+                rank_correlation = surrogate_cal.get("erosion_rank_correlation")
+                if rank_correlation is not None:
+                    calibration_line += f" · Spearman ρ={rank_correlation:.4f}"
+            lines.append(calibration_line)
         if isinstance(pareto_summary, dict) and pareto_summary.get("global_pareto_count"):
             entries_txt = ", ".join(
                 f"{_cell(e.get('candidate_id'))}(f1={_cell((e.get('pareto_objectives') or [None, None])[0])},"

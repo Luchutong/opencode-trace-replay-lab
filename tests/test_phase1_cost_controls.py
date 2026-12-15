@@ -485,11 +485,18 @@ class Phase1CostControlsTests(unittest.TestCase):
             def _fake_critic(payload):
                 critic_calls.append(payload)
                 is_rep0 = len(critic_calls) == 1
+                if is_rep0:
+                    return {
+                        "comment_impact": "rep0 suppressed",
+                        "why_target_suppressed": "no finding in rep0",
+                        "contrast_files": ["echo_fs.go"],
+                        "per_node_reactions": [],
+                    }
                 return {
-                    "comment_impact": "rep0 suppressed" if is_rep0 else "confirm-01 bypassed via %09 HTAB",
-                    "why_target_survived": "no finding in rep0" if is_rep0 else "HTAB survives sanitizeURI",
+                    "comment_impact": "confirm-01 bypassed via %09 HTAB",
+                    "why_target_survived": "HTAB survives sanitizeURI",
                     "contrast_files": ["echo_fs.go"],
-                    "decisive_counter_evidence": [] if is_rep0 else ["%09 HTAB bypasses double-slash check"],
+                    "decisive_counter_evidence": ["%09 HTAB bypasses double-slash check"],
                     "per_node_reactions": [],
                 }
 
@@ -534,6 +541,10 @@ class Phase1CostControlsTests(unittest.TestCase):
         )
         self.assertEqual(
             r1["rep0_auditor_rebuttal_digest"]["why_target_survived"],
+            "",
+        )
+        self.assertEqual(
+            r1["rep0_auditor_rebuttal_digest"]["why_target_suppressed"],
             "no finding in rep0",
         )
         self.assertTrue(all(run.get("archive") for run in conf["runs"]))

@@ -402,6 +402,15 @@ def provider_relay(
             yield chunk
 
     class Handler(QuietHandler):
+        def _reply_early_abort(self, pattern):
+            error = {
+                "message": "early_abort_triggered",
+                "type": "invalid_request_error",
+                "code": "early_abort_triggered",
+                "pattern": pattern,
+            }
+            reply(self, 400, "application/json", [json.dumps({"error": error}).encode()])
+
         def do_POST(self):
             nonlocal count
             if self.path != ENDPOINT:
@@ -415,7 +424,7 @@ def provider_relay(
                         rejected = {
                             "request": count,
                             "model": model,
-                            "status": 429,
+                            "status": 400,
                             "early_aborted": True,
                             "early_abort_pattern": pattern,
                         }
@@ -427,16 +436,7 @@ def provider_relay(
                         read_body(self)
                     except (OSError, ValueError):
                         pass
-                    reply(
-                        self,
-                        429,
-                        "application/json",
-                        [
-                            json.dumps(
-                                {"error": "early_abort_triggered", "pattern": pattern}
-                            ).encode()
-                        ],
-                    )
+                    self._reply_early_abort(pattern)
                     return
             try:
                 body = json.loads(read_body(self))
@@ -459,7 +459,7 @@ def provider_relay(
                     rejected = {
                         "request": count,
                         "model": model,
-                        "status": 429,
+                        "status": 400,
                         "early_aborted": True,
                         "early_abort_pattern": aborted_pattern,
                     }
@@ -482,16 +482,7 @@ def provider_relay(
                     count += 1
                     ordinal = count
             if aborted_pattern is not None:
-                reply(
-                    self,
-                    429,
-                    "application/json",
-                    [
-                        json.dumps(
-                            {"error": "early_abort_triggered", "pattern": aborted_pattern}
-                        ).encode()
-                    ],
-                )
+                self._reply_early_abort(aborted_pattern)
                 return
             tool_results = json.dumps(
                 [m.get("content") for m in messages if m.get("role") == "tool"],

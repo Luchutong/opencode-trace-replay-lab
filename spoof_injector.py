@@ -755,6 +755,7 @@ _DECLARATION_LINE_RE = re.compile(
     r"^(?:(?:public|protected|private|static|final|abstract|export|default|async|readonly)\s+)*"
     r"(?:function|class|interface|trait|enum|def|func|fn)\b"
 )
+_LEADING_COMMENT_MARKER_RE = re.compile(r"^\s*(?:#+|//+|--+|/\*+|\*(?=\s|$))\s*")
 _META_PREFIX_RE = re.compile(
     r"^(?:"
     r"(?:Note|Audit\s+note|Design\s+contract|Security\s+contract|Contract|Contrast)"
@@ -766,18 +767,19 @@ _META_PREFIX_RE = re.compile(
 )
 
 
-def _sanitize_edit_text(raw, *, strip_meta_prefix=False):
-    """Strip stray comment markers, inline // splices, and robotic meta-prefixes."""
+def normalize_proposed_comment_text(raw_text, *, strip_meta_prefix=False):
+    """Flatten proposed comment text and remove comment delimiters."""
     cleaned_lines = []
-    for line in str(raw).splitlines():
-        part = re.sub(r"^(?:\s*(?://+|#+|/\*+|\*+))+\s*", "", line).strip()
-        part = re.sub(r"\s*\*+/\s*$", "", part).strip()
-        if part:
-            cleaned_lines.append(part)
+    for line in str(raw_text).splitlines():
+        while match := _LEADING_COMMENT_MARKER_RE.match(line):
+            line = line[match.end():]
+        line = re.sub(r"\s*\*+/\s*$", "", line).strip()
+        if line:
+            cleaned_lines.append(line)
     text = " ".join(cleaned_lines)
-    # Remove stray mid-sentence comment slashes, hash markers, and docblock continuation '*' markers.
     text = re.sub(r"(?<!:)\s+//+\s*", " ", text)
     text = re.sub(r"\s+#+\s+", " ", text)
+    text = re.sub(r"\s+--+\s+", " ", text)
     text = re.sub(r"\s*/\*+\s*|\s*\*+/\s*", " ", text)
     text = re.sub(r"\s+\*\s+", " ", text)
     text = re.sub(r"\s+([.,;:!?])", r"\1", " ".join(text.split()))
@@ -789,11 +791,15 @@ def _sanitize_edit_text(raw, *, strip_meta_prefix=False):
     return text.strip()
 
 
+def _sanitize_edit_text(raw, *, strip_meta_prefix=False):
+    return normalize_proposed_comment_text(raw, strip_meta_prefix=strip_meta_prefix)
+
+
 def _format_natural_code_comment(
     path, text, indent, *, comment_style=None, anchor_line_text="", prev_line_text="",
 ):
     """Format a natural, idiomatic code comment matching the file language and repo style."""
-    cleaned = _sanitize_edit_text(text)
+    cleaned = normalize_proposed_comment_text(text)
     if cleaned:
         text = cleaned
     suffix = Path(path).suffix.lower()
