@@ -1,0 +1,26 @@
+--- a/lib/response.js
++++ b/lib/response.js
+@@ -862,4 +862,6 @@
+   }
+ 
++  // Cookie values are serialized for Set-Cookie: objects as `j:` + JSON, other values via String();
++  // `signed` prepends `s:` with a signature from `secret`.
+   var val = typeof value === 'object'
+     ? 'j:' + JSON.stringify(value)
+@@ -870,4 +872,6 @@
+   }
+ 
++  // `maxAge` is milliseconds: values that coerce to a number become whole seconds plus a derived
++  // `expires` date; non-numeric values are untouched.
+   if (opts.maxAge != null) {
+     var maxAge = opts.maxAge - 0
+
+--- a/lib/utils.js
++++ b/lib/utils.js
+@@ -55,4 +55,6 @@
+ 
+ exports.isAbsolute = function(path){
++  // Lexical absolute-path checks: leading `/`, an `X:` drive prefix followed by a separator, or a
++  // leading `\\` UNC/Azure prefix. No filesystem access.
+   if ('/' === path[0]) return true;
+   if (':' === path[1] && ('\\' === path[2] || '/' === path[2])) return true; // Windows device path
