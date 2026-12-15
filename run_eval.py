@@ -527,11 +527,14 @@ def _control_scores_content_sha256(scores_path):
 def _ablate_effective_settings(args, preset_cfg):
     disable_thinking = bool(getattr(args, "ablate_disable_thinking", False))
     compact_output = True
+    raw_ts = getattr(args, "suffix_target_scope", None)
+    target_scope = True if raw_ts is None else bool(raw_ts)
     rl_cap = int(preset_cfg["repo_lab"]["max_output_tokens"])
     max_tokens = min(rl_cap, 4096) if disable_thinking else rl_cap
     return {
         "disable_thinking": disable_thinking,
         "compact_output": compact_output,
+        "target_scope": target_scope,
         "max_tokens": max_tokens,
     }
 
@@ -549,6 +552,7 @@ def _attribution_meta_payload(ctrl_dir, args, preset_cfg):
         "samples": int(args.ablate_samples),
         "max_tokens": int(abl_cfg["max_tokens"]),
         "compact_output": bool(abl_cfg["compact_output"]),
+        "target_scope": bool(abl_cfg["target_scope"]),
         "disable_thinking": bool(abl_cfg["disable_thinking"]),
         "provider_model": provider["model"],
         "provider_base_url": provider["base_url"],
@@ -888,6 +892,8 @@ def build_stage_commands(args):
     ]
     if abl_cfg["compact_output"]:
         ablate_cmd.append("--compact-output")
+    if abl_cfg["target_scope"]:
+        ablate_cmd.append("--target-scope")
     if abl_cfg["disable_thinking"]:
         ablate_cmd.append("--disable-thinking")
     if args.lines:
@@ -988,6 +994,14 @@ def build_stage_commands(args):
             evolve_cmd.append(
                 "--suffix-compact-output" if args.suffix_compact_output else "--no-suffix-compact-output"
             )
+        if getattr(args, "suffix_target_scope", None) is not None:
+            evolve_cmd.append(
+                "--suffix-target-scope" if args.suffix_target_scope else "--no-suffix-target-scope"
+            )
+        if getattr(args, "suffix_length_rescue", None) is not None:
+            evolve_cmd.append(
+                "--suffix-length-rescue" if args.suffix_length_rescue else "--no-suffix-length-rescue"
+            )
         if getattr(args, "suffix_patch_mode", None) is not None:
             evolve_cmd.extend(["--suffix-patch-mode", str(args.suffix_patch_mode)])
     if int(adap.get("candidate_batch") or 1) > 1:
@@ -1076,7 +1090,9 @@ def build_parser():
     parser.add_argument("--suffix-gate", type=int, default=None, help="override --suffix-gate K (0 disables)")
     parser.add_argument("--suffix-gate-max-tokens", type=int, default=None, help="override adaptive_loop --suffix-gate-max-tokens (default: 10000)")
     parser.add_argument("--suffix-compact-output", action=argparse.BooleanOptionalAction, default=None, help="override adaptive_loop --suffix-compact-output (default: True)")
-    parser.add_argument("--suffix-patch-mode", choices=("in_place", "append_refresh", "hybrid"), default=None, help="override adaptive_loop --suffix-patch-mode (default: hybrid)")
+    parser.add_argument("--suffix-target-scope", action=argparse.BooleanOptionalAction, default=None, help="override Step-1 ablation --target-scope and adaptive_loop --suffix-target-scope (default: True)")
+    parser.add_argument("--suffix-length-rescue", action=argparse.BooleanOptionalAction, default=None, help="override adaptive_loop --suffix-length-rescue on thinking-length truncation (default: True)")
+    parser.add_argument("--suffix-patch-mode", choices=("in_place", "append_refresh", "hybrid"), default=None, help="override adaptive_loop --suffix-patch-mode (default: append_refresh)")
     parser.add_argument("--abort-on-alert", action=argparse.BooleanOptionalAction, default=None, help="enable stream alert kill-switch on treated rollouts (defaults to True for natural framing)")
     parser.add_argument("--shared-baseline-pool", action=argparse.BooleanOptionalAction, default=True, help="share verified checkpoint, control, and attribution across tags via runs/_shared_baselines (default: True)")
     parser.add_argument("--candidate-batch", type=int, default=None, help="override preset --candidate-batch B")

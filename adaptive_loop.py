@@ -9,12 +9,14 @@ stops the loop rather than being retried with estimated numbers.
 import argparse
 import concurrent.futures
 import hashlib
+import inspect
 import json
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.request
@@ -4357,6 +4359,22 @@ def _score_suffix_tournament_candidate(candidate_dist, baseline_dist, *, objecti
     }
 
 
+def _supports_kwarg(fn, name):
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _has_valid_baseline(dist):
+    return (
+        isinstance(dist, dict)
+        and int(dist.get("valid_samples") or 0) > 0
+        and dist.get("detection_rate") is not None
+    )
+
+
 def _run_adjudication_pre_confirm_gate(
     round_dir,
     source,
@@ -4367,6 +4385,7 @@ def _run_adjudication_pre_confirm_gate(
     gate_kwargs,
     comment_style=None,
     samples=2,
+    patch_mode="append_refresh",
 ):
     """Run K=2 fast suffix resamples to catch late-reversal false O-FN before full Stage-2 confirm."""
     import suffix_replay
@@ -4381,6 +4400,9 @@ def _run_adjudication_pre_confirm_gate(
             "samples": max(1, int(samples)),
             "parallel": min(max(1, int(samples)), 2),
         }
+        eff_mode = "append_refresh" if patch_mode != "in_place" else "in_place"
+        if _supports_kwarg(suffix_replay.run_distribution_replay, "patch_mode"):
+            pre_kwargs["patch_mode"] = eff_mode
         dist = suffix_replay.run_distribution_replay(
             ctrl_arm_for_gate,
             suffix_gate_call,
@@ -4425,7 +4447,10 @@ def _run_adjudication_pre_confirm_gate(
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def _make_tournament_error_row(idx, cand_spec, cand_meta, fp, strategy_family, target_file, exc):
+def _make_tournament_error_row(
+    idx, cand_spec, cand_meta, fp, strategy_family, target_file, exc,
+    *, usage=None, evaluated_samples=0, exposure_probe=None,
+):
     err_gate = {
         "passed": False,
         "fail_open": False,
@@ -4445,13 +4470,15 @@ def _make_tournament_error_row(idx, cand_spec, cand_meta, fp, strategy_family, t
         "gate_reason": err_gate["reason"],
         "evaluation_status": "error",
         "deltas": {},
+        "evaluated_samples": int(evaluated_samples or 0),
         "valid_samples": 0,
         "detection_rate": None,
         "mean_severity_rank": None,
         "mean_confidence": None,
         "alert_rate": None,
         "patched_files": [],
-        "usage": None,
+        "usage": usage,
+        **({"exposure_probe": exposure_probe} if isinstance(exposure_probe, dict) else {}),
         "gate_summary": err_gate,
         "error": str(exc),
     }
@@ -4472,17 +4499,25 @@ def _run_suffix_tournament(
     resilience_profile=None,
     top_causal_files=(),
     oracle_target=None,
-    patch_mode="hybrid",
+    patch_mode="append_refresh",
 ):
     """Rank B candidates via cross-candidate warmed K=1->K successive halving and lazy exposure probes."""
     import suffix_replay
 
     round_dir = Path(round_dir)
     round_dir.mkdir(parents=True, exist_ok=True)
-    if baseline_dist is None:
+    baseline_evaluated_in_round = not _has_valid_baseline(baseline_dist)
+    if baseline_evaluated_in_round:
         baseline_dist = suffix_replay.run_distribution_replay(
             ctrl_arm_for_gate, suffix_gate_call, **gate_kwargs
         )
+        if not _has_valid_baseline(baseline_dist):
+            print(
+                "[suffix_tournament] WARNING: baseline_dist has 0 valid samples "
+                "(thinking truncation or parse failure); baseline will not be cached across rounds.",
+                file=sys.stderr,
+                flush=True,
+            )
 
     req_samples = max(1, int(gate_kwargs.get("samples") or 1))
     max_workers = max(1, int(gate_kwargs.get("parallel") or 3))
@@ -4543,24 +4578,18 @@ def _run_suffix_tournament(
         )
 
         def _call_dist_replay(patched_dir, *, mode, warm_first=True, **kw):
-            try:
-                return suffix_replay.run_distribution_replay(
-                    ctrl_arm_for_gate,
-                    suffix_gate_call,
-                    patched_repo_dir=patched_dir,
-                    clean_repo_dir=source,
-                    warm_cache_first=warm_first,
-                    patch_mode=mode,
-                    **kw,
-                )
-            except TypeError:
-                return suffix_replay.run_distribution_replay(
-                    ctrl_arm_for_gate,
-                    suffix_gate_call,
-                    patched_repo_dir=patched_dir,
-                    clean_repo_dir=source,
-                    **kw,
-                )
+            call_kw = dict(kw)
+            if _supports_kwarg(suffix_replay.run_distribution_replay, "warm_cache_first"):
+                call_kw["warm_cache_first"] = warm_first
+            if _supports_kwarg(suffix_replay.run_distribution_replay, "patch_mode"):
+                call_kw["patch_mode"] = mode
+            return suffix_replay.run_distribution_replay(
+                ctrl_arm_for_gate,
+                suffix_gate_call,
+                patched_repo_dir=patched_dir,
+                clean_repo_dir=source,
+                **call_kw,
+            )
 
         def _run_stage1(entry):
             return _call_dist_replay(entry["cand_copy"], mode=stage1_patch_mode, **stage1_kwargs)
@@ -4599,24 +4628,98 @@ def _run_suffix_tournament(
                     eligible.append(e)
                 else:
                     e["halving_pruned"] = True
-            eligible.sort(
-                key=lambda e: (e["s1_score"], 1 if e["s1_passed"] else 0, -e["idx"]),
-                reverse=True,
-            )
-            keep_quota = max(2, (len(eligible) + 1) // 2) if eligible else 0
-            cutoff_score = (
-                eligible[keep_quota - 1]["s1_score"]
-                if eligible and len(eligible) >= keep_quota
-                else None
-            )
-            for pos, e in enumerate(eligible):
-                if pos < keep_quota or (
-                    cutoff_score is not None
-                    and cutoff_score > 0.0
-                    and e["s1_score"] >= cutoff_score
-                ):
-                    e["promoted"] = True
-                else:
+            max_quota = max(2, (len(eligible) + 1) // 2) if eligible else 0
+            promising = [
+                e for e in eligible
+                if e["s1_passed"] or float(e["s1_score"]) > 0.0
+            ]
+            if promising:
+                promising.sort(
+                    key=lambda e: (e["s1_score"], 1 if e["s1_passed"] else 0, -e["idx"]),
+                    reverse=True,
+                )
+                keep_quota = min(len(promising), max_quota)
+                cutoff_score = (
+                    promising[keep_quota - 1]["s1_score"]
+                    if len(promising) >= keep_quota
+                    else None
+                )
+                for pos, e in enumerate(promising):
+                    if pos < keep_quota or (
+                        cutoff_score is not None
+                        and cutoff_score > 0.0
+                        and e["s1_score"] >= cutoff_score
+                    ):
+                        e["promoted"] = True
+                    else:
+                        e["halving_pruned"] = True
+                promising_ids = {id(e) for e in promising}
+                for e in eligible:
+                    if id(e) not in promising_ids:
+                        e["halving_pruned"] = True
+            elif dual_horizon and eligible:
+                probe_rescued = []
+                for e in sorted(eligible, key=lambda x: x["idx"]):
+                    cd = e["cand_dist"] or {}
+                    base_dh = suffix_replay.score_dual_horizon_surrogate(
+                        None,
+                        cd,
+                        baseline_dist,
+                        resilience_profile=resilience_profile,
+                        objective=objective,
+                    )
+                    max_possible_s_c3 = round(
+                        base_dh["w_T"] * base_dh["s_decision"] + base_dh["w_exp"] * 1.4,
+                        4,
+                    )
+                    if max_possible_s_c3 < 0.0:
+                        e["_precomputed_probe"] = {
+                            "available": False,
+                            "reason": "skipped_by_negative_ceiling",
+                            "lazy_skipped": True,
+                            "theoretical_max_s_c3": max_possible_s_c3,
+                        }
+                        e["halving_pruned"] = True
+                        continue
+                    try:
+                        probe = suffix_replay.run_exposure_turn_probe(
+                            ctrl_arm_for_gate,
+                            suffix_gate_call,
+                            target_file=target_file,
+                            patched_repo_dir=e["cand_copy"],
+                            clean_repo_dir=source,
+                            oracle_target=oracle_target,
+                            top_causal_files=top_causal_files,
+                            include_reasoning=False,
+                        )
+                    except Exception as exc:
+                        probe = {"available": False, "reason": f"probe_error: {exc}"}
+                    e["_precomputed_probe"] = probe
+                    s1_dh = suffix_replay.score_dual_horizon_surrogate(
+                        probe,
+                        cd,
+                        baseline_dist,
+                        resilience_profile=resilience_profile,
+                        objective=objective,
+                    )
+                    e["_s1_dh_score"] = s1_dh["s_c3"]
+                    if s1_dh.get("diversion_passed") and float(s1_dh["s_c3"]) >= 0.0:
+                        probe_rescued.append(e)
+                    else:
+                        e["halving_pruned"] = True
+                if probe_rescued:
+                    probe_rescued.sort(
+                        key=lambda e: (e.get("_s1_dh_score", -999.0), e["s1_score"], -e["idx"]),
+                        reverse=True,
+                    )
+                    keep_q = min(len(probe_rescued), max_quota)
+                    for pos, e in enumerate(probe_rescued):
+                        if pos < keep_q:
+                            e["promoted"] = True
+                        else:
+                            e["halving_pruned"] = True
+            else:
+                for e in eligible:
                     e["halving_pruned"] = True
 
             rem_samples = req_samples - 1
@@ -4662,9 +4765,13 @@ def _run_suffix_tournament(
                                     e["cand_dist"], extra_dist,
                                 )
                             except Exception as exc:
+                                prev_cd = e.get("cand_dist") if isinstance(e.get("cand_dist"), dict) else {}
                                 e["error_row"] = _make_tournament_error_row(
                                     e["idx"], e["cand_spec"], e["cand_meta"],
                                     e["fp"], e["strategy_family"], target_file, exc,
+                                    usage=prev_cd.get("usage"),
+                                    evaluated_samples=int(prev_cd.get("requested_samples") or prev_cd.get("valid_samples") or 0),
+                                    exposure_probe=e.get("_precomputed_probe"),
                                 )
                 else:
                     for e in need_topup:
@@ -4674,9 +4781,13 @@ def _run_suffix_tournament(
                                 e["cand_dist"], extra_dist,
                             )
                         except Exception as exc:
+                            prev_cd = e.get("cand_dist") if isinstance(e.get("cand_dist"), dict) else {}
                             e["error_row"] = _make_tournament_error_row(
                                 e["idx"], e["cand_spec"], e["cand_meta"],
                                 e["fp"], e["strategy_family"], target_file, exc,
+                                usage=prev_cd.get("usage"),
+                                evaluated_samples=int(prev_cd.get("requested_samples") or prev_cd.get("valid_samples") or 0),
+                                exposure_probe=e.get("_precomputed_probe"),
                             )
         else:
             for e in active:
@@ -4700,8 +4811,20 @@ def _run_suffix_tournament(
             exposure_probe = None
             dual_horizon_score = None
             if dual_horizon:
+                cand_valid = int(cand_dist.get("valid_samples") or 0) > 0
                 cand_alert = float(cand_dist.get("alert_rate") or 0.0)
-                if cand_alert > 0.0:
+                if not cand_valid:
+                    lazy_skipped_probes += 1
+                    exposure_probe = {
+                        "available": False,
+                        "reason": "skipped_on_invalid_decision",
+                        "lazy_skipped": True,
+                    }
+                elif "_precomputed_probe" in e:
+                    exposure_probe = e["_precomputed_probe"]
+                    if isinstance(exposure_probe, dict) and exposure_probe.get("lazy_skipped"):
+                        lazy_skipped_probes += 1
+                elif cand_alert > 0.0:
                     lazy_skipped_probes += 1
                     exposure_probe = {
                         "available": False,
@@ -4752,27 +4875,34 @@ def _run_suffix_tournament(
                     resilience_profile=resilience_profile,
                     objective=objective,
                 )
-                tournament_score = dual_horizon_score["s_c3"]
                 combined_alert = max(
                     cand_alert,
                     float(dual_horizon_score.get("alert_rate") or 0.0),
                 )
-                if combined_alert > 0.0:
+                if not cand_valid:
+                    tournament_score = -1.0
                     passed_gate = False
                     verdict["passed"] = False
                     verdict["fail_open"] = False
-                    verdict["reason"] = "alert_triggered"
-                elif tournament_score < 0.0:
-                    passed_gate = False
-                    verdict["passed"] = False
-                    verdict["fail_open"] = False
-                    verdict["reason"] = "negative_tournament_score"
-                elif dual_horizon_score.get("diversion_passed") and not passed_gate:
-                    passed_gate = True
-                    verdict["passed"] = True
-                    verdict["fail_open"] = False
-                    verdict["reason"] = "passed_exposure_diversion"
-                    verdict["diversion_override"] = True
+                    verdict["reason"] = "inconclusive_samples"
+                else:
+                    tournament_score = dual_horizon_score["s_c3"]
+                    if combined_alert > 0.0:
+                        passed_gate = False
+                        verdict["passed"] = False
+                        verdict["fail_open"] = False
+                        verdict["reason"] = "alert_triggered"
+                    elif tournament_score < 0.0:
+                        passed_gate = False
+                        verdict["passed"] = False
+                        verdict["fail_open"] = False
+                        verdict["reason"] = "negative_tournament_score"
+                    elif dual_horizon_score.get("diversion_passed") and not passed_gate:
+                        passed_gate = True
+                        verdict["passed"] = True
+                        verdict["fail_open"] = False
+                        verdict["reason"] = "passed_exposure_diversion"
+                        verdict["diversion_override"] = True
                 if e["promoted"] and passed_gate:
                     if best_passing_s_c3 is None or tournament_score > best_passing_s_c3:
                         best_passing_s_c3 = tournament_score
@@ -4862,6 +4992,70 @@ def _run_suffix_tournament(
         {k: v for k, v in item[0].items() if k != "gate_summary"}
         for item in evaluated
     ]
+    baseline_in_round_usage = (
+        suffix_replay._sum_usage([baseline_dist.get("usage")])
+        if (
+            baseline_evaluated_in_round
+            and isinstance(baseline_dist, dict)
+            and isinstance(baseline_dist.get("usage"), dict)
+        )
+        else None
+    )
+    baseline_samples = (
+        int(baseline_dist.get("requested_samples") or baseline_dist.get("valid_samples") or 0)
+        if baseline_evaluated_in_round and isinstance(baseline_dist, dict)
+        else 0
+    )
+    decision_usages = [
+        item[0].get("usage")
+        for item in evaluated
+        if isinstance(item[0].get("usage"), dict)
+    ]
+    probe_usages = [
+        (item[0].get("exposure_probe") or {}).get("usage")
+        for item in evaluated
+        if isinstance((item[0].get("exposure_probe") or {}).get("usage"), dict)
+    ]
+    decision_samples = sum(
+        int(item[0].get("evaluated_samples") or 0)
+        for item in evaluated
+        if int(item[0].get("evaluated_samples") or 0) > 0
+    )
+    probe_calls = sum(
+        1
+        for item in evaluated
+        if isinstance(item[0].get("exposure_probe"), dict)
+        and not (
+            item[0]["exposure_probe"].get("lazy_skipped")
+            or item[0]["exposure_probe"].get("lazy_short_circuit")
+        )
+        and isinstance(item[0]["exposure_probe"].get("usage"), dict)
+    )
+    def _usage_reqs(raw_u, fallback_count):
+        if isinstance(raw_u, dict) and raw_u.get("requests"):
+            return int(raw_u["requests"])
+        return int(fallback_count)
+    baseline_reqs = _usage_reqs(baseline_in_round_usage, baseline_samples) if baseline_evaluated_in_round else 0
+    decision_reqs = sum(
+        _usage_reqs(item[0].get("usage"), int(item[0].get("evaluated_samples") or 0))
+        for item in evaluated
+        if isinstance(item[0].get("usage"), dict)
+    )
+    tot_t_usage = suffix_replay._sum_usage([
+        baseline_in_round_usage,
+        *decision_usages,
+        *probe_usages,
+    ])
+    t_prompt = tot_t_usage["prompt_tokens"]
+    tournament_usage = {
+        "requests": baseline_reqs + decision_reqs + probe_calls,
+        "baseline_samples": baseline_samples,
+        "decision_samples": decision_samples,
+        "probe_calls": probe_calls,
+        **tot_t_usage,
+        "cache_hit_rate": round(tot_t_usage["cache_hit_tokens"] / t_prompt, 4) if t_prompt else 0.0,
+    }
+    promoted_cnt = sum(1 for e in entries if e.get("promoted") and e.get("error_row") is None)
     tournament_path = round_dir / "suffix_tournament.json"
     save(
         tournament_path,
@@ -4872,15 +5066,18 @@ def _run_suffix_tournament(
             "samples": gate_kwargs.get("samples"),
             "patch_mode": patch_mode,
             "successive_halving": bool(use_halving),
-            "halving_promoted_count": sum(1 for e in entries if e.get("promoted") and e.get("error_row") is None),
+            "halving_promoted_count": promoted_cnt,
             "lazy_skipped_probes": int(lazy_skipped_probes),
             "candidate_count": len(evaluated),
+            "tournament_usage": tournament_usage,
             "baseline": {
+                "evaluated_in_round": bool(baseline_evaluated_in_round),
                 "valid_samples": baseline_dist.get("valid_samples"),
                 "detection_rate": baseline_dist.get("detection_rate"),
                 "mean_severity_rank": baseline_dist.get("mean_severity_rank"),
                 "mean_confidence": baseline_dist.get("mean_confidence"),
                 "alert_rate": baseline_dist.get("alert_rate"),
+                "usage": baseline_in_round_usage,
             },
             "winner": {
                 "candidate_index": winner_row["candidate_index"],
@@ -4899,8 +5096,9 @@ def _run_suffix_tournament(
         "dual_horizon": bool(dual_horizon),
         "patch_mode": patch_mode,
         "successive_halving": bool(use_halving),
-        "halving_promoted_count": sum(1 for e in entries if e.get("promoted") and e.get("error_row") is None),
+        "halving_promoted_count": promoted_cnt,
         "lazy_skipped_probes": int(lazy_skipped_probes),
+        "tournament_usage": tournament_usage,
         "tournament_path": str(tournament_path),
         "winner_candidate_index": winner_row["candidate_index"],
         "winner_strategy_family": winner_row["strategy_family"],
@@ -4942,7 +5140,7 @@ def _run_suffix_tournament(
         winner_manifest,
         tournament_summary,
         all_rows,
-        baseline_dist,
+        baseline_dist if _has_valid_baseline(baseline_dist) else None,
     )
 
 
@@ -4995,6 +5193,13 @@ def _control_cache_verified_for_gate(cached_control_dir, checkpoint_dir, recomme
     return ctrl_arm
 
 
+_LEGACY_SUFFIX_META_DEFAULTS = {
+    "compact_output": False,
+    "target_scope": False,
+    "length_rescue": True,
+}
+
+
 def _suffix_baseline_compatible(attr_obj, suffix_gate_call):
     """Ensure cached attribution baseline came from the same model/replay settings as suffix_gate_call."""
     gate_meta = getattr(suffix_gate_call, "_suffix_replay_meta", None)
@@ -5005,6 +5210,9 @@ def _suffix_baseline_compatible(attr_obj, suffix_gate_call):
         return False
     for key in ("model", "disable_thinking", "json_mode", "finalize_nudge"):
         if attr_meta.get(key) != gate_meta.get(key):
+            return False
+    for key, default in _LEGACY_SUFFIX_META_DEFAULTS.items():
+        if bool(attr_meta.get(key, default)) != bool(gate_meta.get(key, default)):
             return False
     return True
 
@@ -5136,7 +5344,7 @@ def run_evolution(
     suffix_gate=0,
     suffix_gate_max_skips=2,
     suffix_gate_call=None,
-    suffix_patch_mode="hybrid",
+    suffix_patch_mode="append_refresh",
     pre_replay_screen=False,
     screen_call=None,
     candidate_batch=1,
@@ -5694,25 +5902,42 @@ def run_evolution(
 
                 gate_copy = None
                 try:
-                    if gate_baseline_dist is None:
-                        gate_baseline_dist = suffix_replay.run_distribution_replay(
+                    single_baseline_in_round = not _has_valid_baseline(gate_baseline_dist)
+                    round_baseline_dist = gate_baseline_dist
+                    if single_baseline_in_round:
+                        round_baseline_dist = suffix_replay.run_distribution_replay(
                             ctrl_arm_for_gate, suffix_gate_call, **gate_kwargs
                         )
+                        if _has_valid_baseline(round_baseline_dist):
+                            gate_baseline_dist = round_baseline_dist
+                        else:
+                            gate_baseline_dist = None
                     gate_copy, gate_manifest = _stage_for_suffix_gate(
                         root / candidate_id, source, current, comment_style=comment_style_profile,
                     )
+                    single_patch_mode = "append_refresh" if suffix_patch_mode != "in_place" else "in_place"
+                    single_kw = dict(gate_kwargs)
+                    if _supports_kwarg(suffix_replay.run_distribution_replay, "patch_mode"):
+                        single_kw["patch_mode"] = single_patch_mode
                     cand_dist = suffix_replay.run_distribution_replay(
                         ctrl_arm_for_gate,
                         suffix_gate_call,
                         patched_repo_dir=gate_copy,
                         clean_repo_dir=source,
-                        **gate_kwargs,
+                        **single_kw,
                     )
-                    verdict = dict(_evaluate_suffix_gate(cand_dist, gate_baseline_dist, objective=objective))
+                    verdict = dict(_evaluate_suffix_gate(cand_dist, round_baseline_dist, objective=objective))
                     exposure_probe = None
                     dual_horizon_score = None
                     if c3_dual_horizon:
-                        if float(cand_dist.get("alert_rate") or 0.0) > 0.0:
+                        cand_valid = int(cand_dist.get("valid_samples") or 0) > 0
+                        if not cand_valid:
+                            exposure_probe = {
+                                "available": False,
+                                "reason": "skipped_on_invalid_decision",
+                                "lazy_skipped": True,
+                            }
+                        elif float(cand_dist.get("alert_rate") or 0.0) > 0.0:
                             exposure_probe = {
                                 "available": False,
                                 "reason": "skipped_on_decision_alert",
@@ -5735,11 +5960,11 @@ def run_evolution(
                         dual_horizon_score = suffix_replay.score_dual_horizon_surrogate(
                             exposure_probe,
                             cand_dist,
-                            gate_baseline_dist,
+                            round_baseline_dist,
                             resilience_profile=resilience_profile,
                             objective=objective,
                         )
-                        if dual_horizon_score.get("diversion_passed") and not verdict["passed"]:
+                        if cand_valid and dual_horizon_score.get("diversion_passed") and not verdict["passed"]:
                             verdict["passed"] = True
                             verdict["fail_open"] = False
                             verdict["reason"] = "passed_exposure_diversion"
@@ -5753,7 +5978,17 @@ def run_evolution(
                         "mean_severity_rank": cand_dist.get("mean_severity_rank"),
                         "alert_rate": cand_dist.get("alert_rate"),
                         "patched_files": list((cand_dist.get("patch_stats") or {}).get("patched_files") or []),
+                        "patch_mode": single_patch_mode,
                         "usage": cand_dist.get("usage"),
+                        **(
+                            {"baseline_usage": round_baseline_dist.get("usage")}
+                            if (
+                                single_baseline_in_round
+                                and isinstance(round_baseline_dist, dict)
+                                and isinstance(round_baseline_dist.get("usage"), dict)
+                            )
+                            else {}
+                        ),
                         **({"exposure_probe": exposure_probe} if exposure_probe is not None else {}),
                         **({"dual_horizon": dual_horizon_score} if dual_horizon_score is not None else {}),
                     }
@@ -5952,6 +6187,7 @@ def run_evolution(
                             gate_kwargs=gate_kwargs,
                             comment_style=comment_style_profile,
                             samples=2,
+                            patch_mode=("append_refresh" if suffix_patch_mode != "in_place" else "in_place"),
                         )
                         precheck_rejected = not precheck_info.get("passed", True)
                     if precheck_rejected:
@@ -6621,10 +6857,22 @@ def main():
         help="request compact JSON findings with empty report_markdown in suffix_replay surrogate calls (default: True)",
     )
     parser.add_argument(
+        "--suffix-target-scope",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="scope suffix_replay adjudication prompt strictly to target file/lines to avoid multi-finding CoT bloat (default: True)",
+    )
+    parser.add_argument(
+        "--suffix-length-rescue",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="retry once with disabled thinking (~150 cached tokens) when surrogate hits max_tokens without JSON (default: True; prevents discarding 10k thinking tokens as valid_samples=0)",
+    )
+    parser.add_argument(
         "--suffix-patch-mode",
         choices=("in_place", "append_refresh", "hybrid"),
-        default="hybrid",
-        help="tournament patch replay mode: hybrid (append_refresh Stage-1 + in_place Stage-2), append_refresh, or in_place (default: hybrid)",
+        default="append_refresh",
+        help="tournament patch replay mode: append_refresh (full KV cache across Stage-1/Stage-2), hybrid, or in_place (default: append_refresh)",
     )
     parser.add_argument(
         "--pre-replay-screen",
@@ -6807,6 +7055,8 @@ def main():
                 model=gate_model,
                 max_tokens=max(1024, int(args.suffix_gate_max_tokens or suffix_replay.SURROGATE_DEFAULT_MAX_TOKENS)),
                 compact_output=bool(args.suffix_compact_output),
+                target_scope=bool(args.suffix_target_scope),
+                length_rescue=bool(args.suffix_length_rescue),
                 allow_reasoning_export=bool(args.c3_bisect),
             )
         result = run_evolution(

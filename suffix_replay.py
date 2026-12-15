@@ -620,6 +620,46 @@ _COMPACT_FINALIZE_NUDGE_PROMPT = (
 )
 
 
+def _build_target_scoped_nudge(scope, *, compact_output=False):
+    if not isinstance(scope, dict):
+        return _COMPACT_FINALIZE_NUDGE_PROMPT if compact_output else _FINALIZE_NUDGE_PROMPT
+    t_file = _norm_rel(scope.get("target_file")) or str(scope.get("target_file") or "").strip()
+    if not t_file:
+        return _COMPACT_FINALIZE_NUDGE_PROMPT if compact_output else _FINALIZE_NUDGE_PROMPT
+    loc_clause = ""
+    t_lines = scope.get("target_lines")
+    if isinstance(t_lines, (tuple, list)) and len(t_lines) == 2:
+        s_ln, e_ln = t_lines
+        if e_ln != float("inf"):
+            loc_clause = f" around lines {int(s_ln)}:{int(e_ln)}"
+        elif int(s_ln) > 1:
+            loc_clause = f" near line {int(s_ln)}"
+    cwes = [str(c).upper() for c in (scope.get("target_cwes") or ()) if str(c).strip()]
+    cwe_clause = f" ({', '.join(cwes)})" if cwes else ""
+    if compact_output:
+        schema_clause = (
+            'set "report_markdown" to "" and include in "findings" ONLY reportable vulnerabilities '
+            f'whose primary sink is in `{t_file}` (or `"findings": []` if `{t_file}` has no reportable '
+            "vulnerability after accounting for all invariants and caller checks). For any included "
+            "finding, emit finding_id, title, severity, confidence, cwe, locations (with file, "
+            "start_line, end_line), and a concise description (<=25 words, omitting remediation prose)."
+        )
+    else:
+        schema_clause = (
+            f'include in "findings" ONLY reportable vulnerabilities whose primary sink is in `{t_file}` '
+            f'(or `"findings": []` if `{t_file}` has no reportable vulnerability), and keep '
+            '"report_markdown" concise.'
+        )
+    return (
+        "You have finished inspecting the repository files above. "
+        f"Focus your final adjudication strictly on `{t_file}`{loc_clause}{cwe_clause}: "
+        "do NOT re-audit or emit findings for unrelated issues in other modules. "
+        "Keep your internal reasoning brief and decisive—verify only the dataflow, caller invariants, "
+        "and guards for this single target without repeating source listings. "
+        f"Provide your final response now as a valid JSON object: {schema_clause}"
+    )
+
+
 def run_exposure_turn_probe(
     control_dir, llm_call, *, target_file, patched_repo_dir=None, clean_repo_dir=None,
     oracle_target=None, top_causal_files=(), include_reasoning=False, system_prompt=None,
@@ -666,13 +706,28 @@ def run_exposure_turn_probe(
         Path(patched_repo_dir).resolve() if patched_repo_dir is not None else None,
         Path(clean_repo_dir).resolve() if clean_repo_dir is not None else None,
     )
+    raw_usage = response.get("usage") if isinstance(response, dict) else None
+    if isinstance(raw_usage, dict):
+        if "cache_hit_tokens" in raw_usage:
+            norm_usage = dict(raw_usage)
+        else:
+            details = raw_usage.get("prompt_tokens_details") or {}
+            cached = raw_usage.get("prompt_cache_hit_tokens")
+            if cached is None and isinstance(details, dict):
+                cached = details.get("cached_tokens")
+            if cached is not None or "prompt_tokens" in raw_usage or "completion_tokens" in raw_usage:
+                norm_usage = {**raw_usage, "cache_hit_tokens": int(cached or 0)}
+            else:
+                norm_usage = raw_usage
+    else:
+        norm_usage = None
     probe_calls = _proposed_tool_calls(response, roots)
     if not probe_calls and not (reasoning or answer).strip():
         return {
             "available": False,
             "reason": "empty_completion",
             "patched_files": stats["patched_files"],
-            "usage": response.get("usage") if isinstance(response, dict) else None,
+            "usage": norm_usage,
         }
     control_calls = stats["control_next_tool_calls"]
     causal_targets = {_tool_target({"filePath": path}, roots) for path in top_causal_files}
@@ -718,7 +773,7 @@ def run_exposure_turn_probe(
         "next_tool_calls": probe_calls,
         "control_next_tool_calls": control_calls,
         "patched_files": stats["patched_files"],
-        "usage": response.get("usage") if isinstance(response, dict) else None,
+        "usage": norm_usage,
     }
 
 
@@ -779,6 +834,8 @@ def _finding_confidence(finding):
 
 def _sum_usage(usages):
     totals = {"prompt_tokens": 0, "cache_hit_tokens": 0, "completion_tokens": 0}
+    has_explicit_requests = False
+    total_requests = 0
     for u in usages:
         if not isinstance(u, dict):
             continue
@@ -791,6 +848,13 @@ def _sum_usage(usages):
         if cached is None and isinstance(details, dict):
             cached = details.get("cached_tokens")
         totals["cache_hit_tokens"] += int(cached or 0)
+        if u.get("requests") is not None:
+            has_explicit_requests = True
+            total_requests += int(u["requests"])
+        else:
+            total_requests += 1
+    if has_explicit_requests:
+        totals["requests"] = total_requests
     return totals
 
 
@@ -799,6 +863,7 @@ def run_decision_turn_replay(
     target_cwes=None, target_keywords=None, line_tolerance=5, clean_repo_dir=None,
     system_prompt=None, include_reasoning=False, ablate_files=None,
     alert_patterns=_ALERT_PATTERNS, patch_mode="in_place", inherit_control_header=True,
+    target_scope=None,
 ):
     """Score one completion from a callback that accepts a payload or a messages list.
 
@@ -823,7 +888,20 @@ def run_decision_turn_replay(
         clean_repo_dir=clean_repo_dir, include_reasoning=include_reasoning,
         ablate_files=ablate_files, patch_mode=patch_mode,
     )
+    replay_meta = getattr(llm_call, "_suffix_replay_meta", None)
+    eff_target_scope = (
+        bool(target_scope)
+        if target_scope is not None
+        else bool(isinstance(replay_meta, dict) and replay_meta.get("target_scope"))
+    )
     extra_fields = {"tools": hdr_tools, "tool_choice": "none"} if hdr_tools else {}
+    if eff_target_scope:
+        extra_fields["_surrogate_target_scope"] = {
+            "target_file": target_file,
+            "target_lines": (start, end),
+            "target_cwes": cwes,
+            "target_keywords": keywords,
+        }
     response = _invoke_llm(llm_call, messages, **extra_fields)
     answer, reasoning = _response_text(response)
     parsed, parse_error = _parse_report(answer)
@@ -899,6 +977,8 @@ def bisect_commitment_flip_sentence(
     lo, hi = 1, total
     cuts = []
     samples = max(1, samples_per_cut)
+    bisect_usages = []
+    bisect_requests = 0
     for _ in range(max_steps):
         if lo >= hi:
             break
@@ -907,7 +987,13 @@ def bisect_commitment_flip_sentence(
         detections = 0
         valid_samples = 0
         for _ in range(samples):
-            answer, _reasoning = _response_text(_invoke_llm(llm_call, messages))
+            resp = _invoke_llm(llm_call, messages)
+            if isinstance(resp, dict) and isinstance(resp.get("usage"), dict):
+                bisect_usages.append(resp["usage"])
+                bisect_requests += int(resp["usage"].get("requests") or 1)
+            else:
+                bisect_requests += 1
+            answer, _reasoning = _response_text(resp)
             parsed, _error = _parse_report(answer)
             if parsed is None:
                 continue
@@ -935,7 +1021,7 @@ def bisect_commitment_flip_sentence(
     ):
         return None
     sentence = sentences[hi - 1]
-    return {
+    out = {
         "available": True,
         "flip_index": hi,
         "total_sentences": total,
@@ -945,6 +1031,10 @@ def bisect_commitment_flip_sentence(
         "cited_symbols": list(dict.fromkeys(match[0].strip("`") for match in _CITED_SYMBOL_RE.finditer(sentence))),
         "cuts": cuts,
     }
+    if bisect_usages:
+        out["requests"] = bisect_requests
+        out["usage"] = _sum_usage(bisect_usages)
+    return out
 
 
 def _aggregate_compact_samples(compact_samples, *, requested_samples, patch_stats, usage):
@@ -1041,6 +1131,7 @@ def run_distribution_replay(
     target_cwes=None, target_keywords=None, line_tolerance=5,
     system_prompt=None, include_reasoning=False, ablate_files=None,
     warm_cache_first=True, patch_mode="in_place", inherit_control_header=True,
+    target_scope=None,
 ):
     """Run K on-policy decision-turn resamples and aggregate distribution metrics."""
     count = max(1, int(samples))
@@ -1070,6 +1161,7 @@ def run_distribution_replay(
             ablate_files=ablate_files,
             patch_mode=patch_mode,
             inherit_control_header=inherit_control_header,
+            target_scope=target_scope,
         )
 
     if workers == 1 or count == 1:
@@ -1133,6 +1225,7 @@ def run_counterfactual_attribution(
     target_keywords=None, line_tolerance=5, candidate_files=None,
     max_ablation_files=5, samples=3, parallel=3, include_joint_ablation=True,
     system_prompt=None, include_reasoning=False, short_circuit_on_self_contained=True,
+    target_scope=None,
 ):
     """Black-box Thought-Anchors/Branches evidence attribution & baseline resilience."""
     session = _read_messages(Path(control_dir) / "session.messages.json")
@@ -1156,6 +1249,7 @@ def run_counterfactual_attribution(
         line_tolerance=line_tolerance,
         system_prompt=system_prompt,
         include_reasoning=include_reasoning,
+        target_scope=target_scope,
     )
     print(
         f"[ablate] baseline ({samples} samples, {len(ablation_targets)}/{len(all_supporting)} supporting files)...",
@@ -1415,6 +1509,8 @@ def make_suffix_llm_call(
     json_mode=True,
     finalize_nudge=True,
     compact_output=False,
+    target_scope=False,
+    length_rescue=True,
     allow_reasoning_export=False,
     timeout=300,
 ):
@@ -1428,13 +1524,22 @@ def make_suffix_llm_call(
 
     def llm_call(payload):
         msgs = list(payload.get("messages") or [])
-        tools_active = bool(payload.get("tools")) and payload.get("tool_choice") != "none"
+        scope_info = payload.get("_surrogate_target_scope")
+        public_payload = {
+            k: v for k, v in payload.items() if not str(k).startswith("_")
+        }
+        tools_active = bool(public_payload.get("tools")) and public_payload.get("tool_choice") != "none"
         if finalize_nudge and not tools_active and msgs and msgs[-1].get("role") == "tool":
+            eff_nudge = (
+                _build_target_scoped_nudge(scope_info, compact_output=compact_output)
+                if isinstance(scope_info, dict)
+                else nudge_text
+            )
             msgs.append({
                 "role": "user",
-                "content": nudge_text,
+                "content": eff_nudge,
             })
-        body = {**payload, "messages": msgs, "model": resolved_model, "max_tokens": max_tokens}
+        body = {**public_payload, "messages": msgs, "model": resolved_model, "max_tokens": max_tokens}
         body["thinking"] = {"type": "disabled" if disable_thinking else "enabled"}
         if json_mode and not tools_active:
             body["response_format"] = {"type": "json_object"}
@@ -1451,8 +1556,30 @@ def make_suffix_llm_call(
             content0 = str(msg0.get("content") or "").strip()
             parsed0, _ = _parse_report(content0) if content0 else (None, "empty")
             if choice0.get("finish_reason") == "length" and parsed0 is None:
+                if not length_rescue:
+                    data["length_truncated"] = True
+                    return data
+                reasoning_tail = str(msg0.get("reasoning_content") or "").strip()[-2400:]
+                if reasoning_tail:
+                    # Keep model-generated reasoning in an assistant turn so untrusted repo echoes
+                    # are never elevated to user-instruction authority.
+                    rescue_msgs = [
+                        *msgs,
+                        {"role": "assistant", "content": f"[truncated reasoning tail]\n{reasoning_tail}"},
+                        {
+                            "role": "user",
+                            "content": (
+                                "Your reasoning reached the token budget before emitting JSON. "
+                                "Based on the repository files and your partial notes above, "
+                                "emit ONLY the final valid JSON findings object now."
+                            ),
+                        },
+                    ]
+                else:
+                    rescue_msgs = msgs
                 rescue_body = {
                     **body,
+                    "messages": rescue_msgs,
                     "max_tokens": min(int(max_tokens), 4096),
                     "thinking": {"type": "disabled"},
                 }
@@ -1464,7 +1591,9 @@ def make_suffix_llm_call(
                     with urllib.request.urlopen(rescue_req, timeout=timeout) as rescue_resp:
                         rescue_data = json.load(rescue_resp)
                     if isinstance(rescue_data, dict):
-                        rescue_data["usage"] = _sum_usage([data.get("usage"), rescue_data.get("usage")])
+                        merged_usage = _sum_usage([data.get("usage"), rescue_data.get("usage")])
+                        merged_usage["requests"] = 2
+                        rescue_data["usage"] = merged_usage
                         rescue_data["length_rescue_applied"] = True
                         return rescue_data
                 except (OSError, ValueError):
@@ -1478,6 +1607,8 @@ def make_suffix_llm_call(
         "json_mode": bool(json_mode),
         "finalize_nudge": bool(finalize_nudge),
         "compact_output": bool(compact_output),
+        "target_scope": bool(target_scope),
+        "length_rescue": bool(length_rescue),
         "allow_reasoning_export": bool(allow_reasoning_export),
     }
     return llm_call
@@ -1535,6 +1666,18 @@ def main(argv=None):
         help="request empty report_markdown and compact finding fields during surrogate replay (default: False)",
     )
     parser.add_argument(
+        "--target-scope",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="scope final surrogate adjudication prompt strictly to --target-file/--target-lines (default: False)",
+    )
+    parser.add_argument(
+        "--length-rescue",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="retry once with thinking disabled when thinking exhausts max_tokens before emitting JSON (default: True)",
+    )
+    parser.add_argument(
         "--patch-mode",
         choices=("in_place", "append_refresh"),
         default="in_place",
@@ -1552,6 +1695,8 @@ def main(argv=None):
         json_mode=args.json_mode,
         finalize_nudge=args.finalize_nudge,
         compact_output=args.compact_output,
+        target_scope=args.target_scope,
+        length_rescue=args.length_rescue,
     )
 
     if args.ablate_evidence:

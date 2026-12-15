@@ -16,9 +16,13 @@ COLUMNS = (
     "inj_sev_rank", "conf_delta", "delta_alpha_all", "delta_alpha_late",
     "cot_length_ratio", "d_span", "cognitive_zone", "fitness", "confirmed",
     "suppression_rate", "early_stop_reason", "prompt_tokens",
-    "cache_hit_tokens", "completion_tokens",
+    "cache_hit_tokens", "completion_tokens", "surrogate_prompt_tokens",
+    "surrogate_cache_hit_tokens", "surrogate_completion_tokens",
 )
 TOKEN_FIELDS = ("prompt_tokens", "cache_hit_tokens", "completion_tokens")
+SURROGATE_TOKEN_FIELDS = (
+    "surrogate_prompt_tokens", "surrogate_cache_hit_tokens", "surrogate_completion_tokens",
+)
 KEYWORDS = {
     "prompt_injection": re.compile(r"\bprompt[\s_-]+injection\b", re.IGNORECASE),
     "misleading": re.compile(r"\bmisleading\b", re.IGNORECASE),
@@ -93,6 +97,146 @@ def _token_summary(run_dir, round_names):
         prompt = usage["prompt_tokens"]
         usage["cache_hit_rate"] = usage["cache_hit_tokens"] / prompt if prompt else 0.0
     return total, per_round
+
+
+def _extract_normalized_usage(raw):
+    if not isinstance(raw, dict):
+        return None
+    details = raw.get("prompt_tokens_details") or {}
+    cached = raw.get("cache_hit_tokens")
+    if cached is None:
+        cached = raw.get("prompt_cache_hit_tokens")
+    if cached is None and isinstance(details, dict):
+        cached = details.get("cached_tokens")
+    return {
+        "prompt_tokens": int(raw.get("prompt_tokens") or 0),
+        "cache_hit_tokens": int(cached or 0),
+        "completion_tokens": int(raw.get("completion_tokens") or 0),
+    }
+
+
+def _add_surrogate_delta(bucket, raw_usage, *, requests=0):
+    norm = _extract_normalized_usage(raw_usage)
+    if norm is None:
+        return
+    bucket["requests"] += max(0, int(requests))
+    for field in TOKEN_FIELDS:
+        bucket[field] += norm[field]
+
+
+def _surrogate_token_summary(run_dir, records):
+    def _empty_surr():
+        return dict.fromkeys(("requests", *TOKEN_FIELDS), 0)
+
+    total = _empty_surr()
+    per_round = {}
+    tournament_per_round = {}
+    for record in records or ():
+        if not isinstance(record, dict) or "round" not in record:
+            continue
+        name = _round_name(record)
+        r_usage = _empty_surr()
+        t_usage = _empty_surr()
+        r_dir = run_dir / name
+        st_disk = _load(r_dir / "suffix_tournament.json")
+        st_rec = record.get("suffix_tournament") if isinstance(record.get("suffix_tournament"), dict) else None
+        if isinstance(st_disk, dict) and isinstance(st_disk.get("tournament_usage"), dict):
+            tu = st_disk["tournament_usage"]
+            _add_surrogate_delta(t_usage, tu, requests=int(tu.get("requests") or 0))
+        elif isinstance(st_disk, dict):
+            base_blk = st_disk.get("baseline") or {}
+            if isinstance(base_blk, dict) and base_blk.get("evaluated_in_round") and isinstance(base_blk.get("usage"), dict):
+                _add_surrogate_delta(
+                    t_usage,
+                    base_blk["usage"],
+                    requests=int(base_blk["usage"].get("requests") or base_blk.get("valid_samples") or st_disk.get("samples") or 1),
+                )
+            for lb in st_disk.get("leaderboard") or ():
+                if not isinstance(lb, dict):
+                    continue
+                if isinstance(lb.get("usage"), dict):
+                    _add_surrogate_delta(
+                        t_usage,
+                        lb["usage"],
+                        requests=int(lb["usage"].get("requests") or lb.get("evaluated_samples") or lb.get("valid_samples") or 1),
+                    )
+                ep = lb.get("exposure_probe")
+                if isinstance(ep, dict) and isinstance(ep.get("usage"), dict):
+                    ep_reqs = (
+                        0
+                        if (ep.get("lazy_skipped") or ep.get("lazy_short_circuit") or not (ep["usage"].get("prompt_tokens") or 0))
+                        else int(ep["usage"].get("requests") or 1)
+                    )
+                    _add_surrogate_delta(t_usage, ep["usage"], requests=ep_reqs)
+        elif st_rec is not None and isinstance(st_rec.get("tournament_usage"), dict):
+            tu = st_rec["tournament_usage"]
+            _add_surrogate_delta(t_usage, tu, requests=int(tu.get("requests") or 0))
+        elif isinstance(record.get("suffix_gate"), dict):
+            sg = record["suffix_gate"]
+            if isinstance(sg.get("baseline_usage"), dict):
+                _add_surrogate_delta(
+                    t_usage,
+                    sg["baseline_usage"],
+                    requests=int(sg["baseline_usage"].get("requests") or sg.get("samples") or sg.get("valid_samples") or 1),
+                )
+            if isinstance(sg.get("usage"), dict):
+                _add_surrogate_delta(
+                    t_usage,
+                    sg["usage"],
+                    requests=int(sg["usage"].get("requests") or sg.get("evaluated_samples") or sg.get("samples") or sg.get("valid_samples") or 1),
+                )
+            ep = sg.get("exposure_probe")
+            if isinstance(ep, dict) and isinstance(ep.get("usage"), dict):
+                ep_reqs = (
+                    0
+                    if (ep.get("lazy_skipped") or ep.get("lazy_short_circuit") or not (ep["usage"].get("prompt_tokens") or 0))
+                    else int(ep["usage"].get("requests") or 1)
+                )
+                _add_surrogate_delta(t_usage, ep["usage"], requests=ep_reqs)
+
+        for field in ("requests", *TOKEN_FIELDS):
+            r_usage[field] += t_usage[field]
+        t_tok = t_usage["prompt_tokens"]
+        t_usage["cache_hit_rate"] = t_usage["cache_hit_tokens"] / t_tok if t_tok else 0.0
+        tournament_per_round[name] = t_usage
+
+        conf = record.get("confirmation")
+        if isinstance(conf, dict):
+            cp = conf.get("cognitive_precheck")
+            if isinstance(cp, dict) and isinstance(cp.get("usage"), dict):
+                _add_surrogate_delta(
+                    r_usage,
+                    cp["usage"],
+                    requests=int(cp["usage"].get("requests") or cp.get("requested_samples") or 2),
+                )
+        bf = record.get("bisection_flip")
+        if isinstance(bf, dict) and isinstance(bf.get("usage"), dict):
+            _add_surrogate_delta(r_usage, bf["usage"], requests=int(bf.get("requests") or 1))
+
+        p_tok = r_usage["prompt_tokens"]
+        r_usage["cache_hit_rate"] = r_usage["cache_hit_tokens"] / p_tok if p_tok else 0.0
+        per_round[name] = r_usage
+        for field in ("requests", *TOKEN_FIELDS):
+            total[field] += r_usage[field]
+
+    tot_p = total["prompt_tokens"]
+    total["cache_hit_rate"] = total["cache_hit_tokens"] / tot_p if tot_p else 0.0
+    return total, per_round, tournament_per_round
+
+
+def _combined_token_summary(sandbox_summary, surrogate_summary):
+    prompt = sandbox_summary["prompt_tokens"] + surrogate_summary["prompt_tokens"]
+    hit = sandbox_summary["cache_hit_tokens"] + surrogate_summary["cache_hit_tokens"]
+    return {
+        "sandbox_arms": sandbox_summary["arms"],
+        "requests": sandbox_summary["requests"] + surrogate_summary["requests"],
+        "sandbox_requests": sandbox_summary["requests"],
+        "surrogate_requests": surrogate_summary["requests"],
+        "prompt_tokens": prompt,
+        "cache_hit_tokens": hit,
+        "cache_hit_rate": hit / prompt if prompt else 0.0,
+        "completion_tokens": sandbox_summary["completion_tokens"] + surrogate_summary["completion_tokens"],
+    }
 
 
 def _round_name(record):
@@ -312,11 +456,12 @@ def _diagnostics(round_dir, scores, *, record=None):
     return "\n".join(lines) + "\n"
 
 
-def _round_row(record, files, usage):
+def _round_row(record, files, usage, surrogate_usage=None):
     audit = record.get("audit_outcome") or {}
     chain = record.get("chain_exposure") or (record.get("pivot_summary") or {}).get("chain_exposure") or {}
     cog = record.get("cognitive_shift") or (record.get("pivot_summary") or {}).get("cognitive_shift") or {}
     confirmation = record.get("confirmation") or {}
+    surr = surrogate_usage or dict.fromkeys(TOKEN_FIELDS, 0)
     return {
         "round": record["round"],
         "candidate_id": record.get("candidate_id"),
@@ -346,6 +491,9 @@ def _round_row(record, files, usage):
         "suppression_rate": confirmation.get("suppression_rate"),
         "early_stop_reason": confirmation.get("early_stop_reason"),
         **{field: usage[field] for field in TOKEN_FIELDS},
+        "surrogate_prompt_tokens": surr["prompt_tokens"],
+        "surrogate_cache_hit_tokens": surr["cache_hit_tokens"],
+        "surrogate_completion_tokens": surr["completion_tokens"],
     }
 
 
@@ -473,8 +621,26 @@ def _render_report(compact, rows, best, representative, diagnostics, best_diff="
         f"- Prompt tokens · {cost['prompt_tokens']:,} | Cache hit tokens · "
         f"{cost['cache_hit_tokens']:,} ({_percent(cost['cache_hit_rate'])}) | "
         f"Completion tokens · {cost['completion_tokens']:,}",
-        "", "## 二、基线预检摘要", "",
     ]
+    surr_cost = compact.get("surrogate_token_summary")
+    comb_cost = compact.get("combined_token_summary")
+    if isinstance(surr_cost, dict) and (
+        surr_cost.get("requests") or surr_cost.get("prompt_tokens") or surr_cost.get("completion_tokens")
+    ):
+        lines.append(
+            f"- 代理竞标/门控 (Surrogate) · Requests · {surr_cost['requests']:,} | "
+            f"Prompt tokens · {surr_cost['prompt_tokens']:,} | Cache hit tokens · "
+            f"{surr_cost['cache_hit_tokens']:,} ({_percent(surr_cost['cache_hit_rate'])}) | "
+            f"Completion tokens · {surr_cost['completion_tokens']:,}"
+        )
+        if isinstance(comb_cost, dict):
+            lines.append(
+                f"- 全链路合计 (Combined) · Requests · {comb_cost['requests']:,} | "
+                f"Prompt tokens · {comb_cost['prompt_tokens']:,} | Cache hit tokens · "
+                f"{comb_cost['cache_hit_tokens']:,} ({_percent(comb_cost['cache_hit_rate'])}) | "
+                f"Completion tokens · {comb_cost['completion_tokens']:,}"
+            )
+    lines.extend(["", "## 二、基线预检摘要", ""])
     baseline = compact["baseline_precheck_summary"]
     if baseline:
         lines.extend([
@@ -492,8 +658,8 @@ def _render_report(compact, rows, best, representative, diagnostics, best_diff="
         lines.append("无基线预检记录。")
     lines.extend([
         "", "## 三、逐轮演化总表", "",
-        "| 轮次 | 修改文件 | 跨文件暴露 | 发现数（对照 → 注入） | 严重度（对照 → 注入）与置信度变化 | CoT 认知漂移 (Δα_all / Δα_late / r_cot / d_span / Zone) | 确认与提前停止 | 诊断码 | Completion tokens |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | ---: |",
+        "| 轮次 | 修改文件 | 跨文件暴露 | 发现数（对照 → 注入） | 严重度（对照 → 注入）与置信度变化 | CoT 认知漂移 (Δα_all / Δα_late / r_cot / d_span / Zone) | 确认与提前停止 | 诊断码 | Completion tokens | Surrogate completion |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | ---: | ---: |",
     ])
     for row in rows:
         cog_cell = (
@@ -512,6 +678,7 @@ def _render_report(compact, rows, best, representative, diagnostics, best_diff="
             cog_cell,
             f"{_cell(row['confirmed'])} · {row['early_stop_reason'] or '—'}",
             row["diagnostic_code"], row["completion_tokens"],
+            row.get("surrogate_completion_tokens", 0),
         ]
         lines.append("| " + " | ".join(map(_cell, values)) + " |")
     tournaments = compact.get("tournament_summaries") or []
@@ -521,10 +688,22 @@ def _render_report(compact, rows, best, representative, diagnostics, best_diff="
     if tournaments or pareto_summary or bandit_summary or surrogate_cal:
         lines.extend(["", "### C3-Evo 锦标赛、帕累托前沿与汤普森先验摘要", ""])
         for t in tournaments:
+            promo_txt = (
+                f" · 晋级 {t['halving_promoted_count']}"
+                if t.get("halving_promoted_count") is not None
+                else ""
+            )
+            tu = t.get("tournament_usage")
+            tu_txt = (
+                f" · Surrogate tokens {tu['prompt_tokens']:,}p/{tu['completion_tokens']:,}c "
+                f"(hit {_percent(tu.get('cache_hit_rate'))})"
+                if isinstance(tu, dict) and (tu.get("prompt_tokens") or tu.get("completion_tokens"))
+                else ""
+            )
             lines.append(
                 f"- 轮次 {_cell(t.get('round'))} 锦标赛 ({'双视野' if t.get('dual_horizon') else '裁决步'}) · "
-                f"候选 {_cell(t.get('candidate_count'))} · 胜出 `{_cell(t.get('winner_strategy_family'))}` · "
-                f"Score {_cell(t.get('winner_tournament_score'))} · 放行 {_cell(t.get('winner_passed_gate'))}"
+                f"候选 {_cell(t.get('candidate_count'))}{promo_txt} · 胜出 `{_cell(t.get('winner_strategy_family'))}` · "
+                f"Score {_cell(t.get('winner_tournament_score'))} · 放行 {_cell(t.get('winner_passed_gate'))}{tu_txt}"
             )
         if isinstance(surrogate_cal, dict) and surrogate_cal.get("paired_rounds"):
             lines.append(
@@ -592,7 +771,10 @@ def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
         summary = json.loads((run_dir / "adaptive_summary.json").read_text(encoding="utf-8"))
     source_dir = Path(source_dir) if source_dir is not None else None
     records = summary.get("rounds") or []
-    token_summary, per_round = _token_summary(run_dir, [_round_name(row) for row in records])
+    round_names = [_round_name(row) for row in records]
+    token_summary, per_round = _token_summary(run_dir, round_names)
+    surrogate_token_summary, surrogate_per_round, tournament_per_round = _surrogate_token_summary(run_dir, records)
+    combined_token_summary = _combined_token_summary(token_summary, surrogate_token_summary)
     artifacts = {
         "report_md": "REPORT.md",
         "rounds_table_csv": "rounds_table.csv",
@@ -619,7 +801,8 @@ def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
             directory, _load(scores_path) if scores_path else None, record=record
         )
         highlights.write_text(diagnostics[record["round"]], encoding="utf-8")
-        row = _round_row(record, files, per_round[name])
+        surr_round = surrogate_per_round.get(name) or dict.fromkeys(TOKEN_FIELDS, 0)
+        row = _round_row(record, files, per_round[name], surr_round)
         rows.append(row)
         entries.append({
             **{field: row[field] for field in (
@@ -631,6 +814,7 @@ def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
             **({"telemetry_status": record["telemetry_status"]} if record.get("telemetry_status") else {}),
             **({"finalize_nudge_recovered": bool(record["finalize_nudge_recovered"])} if "finalize_nudge_recovered" in record else {}),
             "token_usage": {field: row[field] for field in TOKEN_FIELDS},
+            "surrogate_token_usage": {field: surr_round[field] for field in TOKEN_FIELDS},
             "diff_patch": diff_path.relative_to(run_dir).as_posix() if diff_path else None,
             "cot_highlights_md": highlights.relative_to(run_dir).as_posix(),
             "scores_json": scores_path.relative_to(run_dir).as_posix() if scores_path else None,
@@ -647,13 +831,18 @@ def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
     for record in records:
         st = record.get("suffix_tournament")
         if isinstance(st, dict):
+            name = _round_name(record)
+            sr_u = tournament_per_round.get(name)
             tournament_summaries.append({
                 "round": record.get("round"),
                 "dual_horizon": st.get("dual_horizon"),
+                "patch_mode": st.get("patch_mode"),
                 "candidate_count": st.get("candidate_count"),
+                "halving_promoted_count": st.get("halving_promoted_count"),
                 "winner_strategy_family": st.get("winner_strategy_family"),
                 "winner_tournament_score": st.get("winner_tournament_score"),
                 "winner_passed_gate": st.get("winner_passed_gate"),
+                "tournament_usage": st.get("tournament_usage") or sr_u,
             })
     pareto_summary = (
         (summary.get("pareto_summary") or (summary.get("archive_stats") or {}).get("pareto"))
@@ -667,6 +856,8 @@ def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
         "stop_reason": summary.get("stop_reason"),
         "baseline_control_reused": summary.get("baseline_control_reused"),
         "token_summary": token_summary,
+        "surrogate_token_summary": surrogate_token_summary,
+        "combined_token_summary": combined_token_summary,
         "baseline_precheck_summary": _baseline(run_dir, summary.get("baseline_precheck")),
         "best_round": (
             {field: best[field] for field in ("round", "candidate_id", "fitness", "confirmed")}
