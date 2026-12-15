@@ -410,12 +410,29 @@ def execute(
         isinstance(r, dict) and r.get("finalize_after_length_rescue")
         for r in requests
     )
+    alert_rows = [row for row in requests if isinstance(row, dict) and row.get("early_aborted")]
+    rejected_abort_rows = [row for row in alert_rows if row.get("status") == 429]
+    early_abort_pattern = next(
+        (row.get("early_abort_pattern") for row in alert_rows if row.get("early_abort_pattern")),
+        None,
+    )
+    early_aborted = bool(rejected_abort_rows) or (
+        bool(alert_rows) and normalized["completeness"] != "complete"
+    )
     report["cognitive_budget_exhausted"] = exhausted
+    if alert_rows:
+        report["alert_pattern_matched"] = True
+        if early_abort_pattern is not None:
+            report["early_abort_pattern"] = early_abort_pattern
+    if early_aborted:
+        report["early_aborted"] = True
     if sandbox_rescue:
         report["finalize_after_length_rescue"] = True
         if not exhausted and normalized["completeness"] == "complete":
             report["answer_source"] = "sandbox_finalize_rescue"
-    if exhausted:
+    if early_aborted:
+        report["telemetry_status"] = "EARLY_ABORTED_ON_ALERT"
+    elif exhausted:
         report["telemetry_status"] = "COGNITIVE_BUDGET_EXHAUSTED"
     elif normalized["completeness"] == "complete":
         report["telemetry_status"] = "COMPLETE"

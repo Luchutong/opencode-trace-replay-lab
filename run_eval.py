@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -455,6 +456,7 @@ def _control_cache_matches(ctrl_dir, ckpt_dir, selected_turn, preset_cfg):
     expected_settings = {
         "thinking": bool(rl["thinking"]),
         "max_output_tokens": rl["max_output_tokens"],
+        "navigation_max_tokens": rl.get("navigation_max_tokens"),
         "full_sandbox": False,
         "readonly_search": bool(rl["readonly_search"]),
         "open_ended_readonly": bool(rl["open_ended_readonly"]),
@@ -465,21 +467,76 @@ def _control_cache_matches(ctrl_dir, ckpt_dir, selected_turn, preset_cfg):
     if isinstance(cached_settings, dict):
         norm_cached = dict(cached_settings)
         norm_cached.setdefault("abort_on_alert", False)
+        norm_cached.setdefault("navigation_max_tokens", None)
         if norm_cached != expected_settings:
             return False
     return True
 
 
+def _resolve_non_secret_provider_meta(env_file):
+    """Extract non-secret model and base_url identifiers from an env file or environment."""
+    file_vals = {}
+    if env_file is not None:
+        p = Path(env_file)
+        if p.is_file():
+            try:
+                for raw in p.read_text(encoding="utf-8").splitlines():
+                    line = raw.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if line.startswith("export "):
+                        line = line[len("export "):].strip()
+                    if "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    if k in ("LLM_MODEL", "LLM_BASE_URL"):
+                        file_vals[k] = v.strip().strip("'\"")
+            except OSError:
+                pass
+    model = file_vals.get("LLM_MODEL") or os.environ.get("LLM_MODEL") or "deepseek-chat"
+    base_url = (
+        file_vals.get("LLM_BASE_URL")
+        or os.environ.get("LLM_BASE_URL")
+        or "https://api.deepseek.com/chat/completions"
+    ).rstrip("/")
+    return {"model": model, "base_url": base_url}
+
+
+def _control_scores_content_sha256(scores_path):
+    """Hash control scores ignoring cosmetic run-specific oracle_target.target_id."""
+    p = Path(scores_path)
+    if not p.is_file():
+        return None
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(obj, dict):
+            normalized = dict(obj)
+            if isinstance(normalized.get("oracle_target"), dict):
+                ot = dict(normalized["oracle_target"])
+                ot.pop("target_id", None)
+                normalized["oracle_target"] = ot
+            return hashlib.sha256(
+                json.dumps(normalized, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+    except (OSError, ValueError):
+        pass
+    return _sha256_file(p)
+
+
 def _attribution_meta_payload(ctrl_dir, args, preset_cfg):
+    provider = _resolve_non_secret_provider_meta(getattr(args, "env_file", None))
     return {
         "control_dir": str(Path(ctrl_dir).resolve()),
-        "control_scores_sha256": _sha256_file(Path(ctrl_dir) / "scores.json"),
+        "control_scores_sha256": _control_scores_content_sha256(Path(ctrl_dir) / "scores.json"),
         "target_file": str(args.target),
         "target_lines": str(args.lines or ""),
         "target_cwe": str(args.cwe or ""),
         "target_keywords": str(args.keywords or ""),
         "samples": int(args.ablate_samples),
         "max_tokens": int(preset_cfg["repo_lab"]["max_output_tokens"]),
+        "provider_model": provider["model"],
+        "provider_base_url": provider["base_url"],
     }
 
 
@@ -491,6 +548,180 @@ def _attribution_cache_matches(attr_path, expected_meta):
         return json.loads(meta_p.read_text(encoding="utf-8")) == expected_meta
     except (OSError, ValueError):
         return False
+
+
+def _working_tree_sha256(repo_root):
+    hasher = hashlib.sha256()
+    entries = []
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        for fname in sorted(filenames):
+            full = Path(dirpath) / fname
+            rel = full.relative_to(repo_root).as_posix()
+            entries.append((rel, full))
+    entries.sort(key=lambda item: item[0])
+    for rel, full in entries:
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\0")
+        if full.is_symlink():
+            hasher.update(b"L:")
+            try:
+                hasher.update(os.readlink(full).encode("utf-8", errors="surrogateescape"))
+            except OSError:
+                hasher.update(b"unreadable")
+        elif full.is_file():
+            hasher.update(b"F:")
+            hasher.update((_sha256_file(full) or "unreadable").encode("ascii"))
+        hasher.update(b"\n")
+    return hasher.hexdigest()
+
+
+def _repo_content_fingerprint(repo_dir, target_file):
+    repo_root = Path(repo_dir).resolve()
+    target_sha = _sha256_file(_resolve_target_in_repo(repo_root, target_file)) or "missing"
+    if (repo_root / ".git").exists():
+        try:
+            head_proc = subprocess.run(
+                ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+                capture_output=True, text=True, timeout=5,
+            )
+            status_proc = subprocess.run(
+                ["git", "-C", str(repo_root), "status", "--porcelain", "--untracked-files=normal"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if (
+                head_proc.returncode == 0
+                and head_proc.stdout.strip()
+                and status_proc.returncode == 0
+                and not status_proc.stdout.strip()
+            ):
+                return f"git:{head_proc.stdout.strip()}:{target_sha}"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return f"tree:{_working_tree_sha256(repo_root)}:{target_sha}"
+
+
+def _ensure_private_dir(path):
+    p = Path(path)
+    p.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(p, 0o700)
+    except OSError:
+        pass
+    return p
+
+
+def _checkpoints_share_identity(ckpt_a, ckpt_b):
+    try:
+        ma = json.loads((Path(ckpt_a) / "manifest.json").read_text(encoding="utf-8"))
+        mb = json.loads((Path(ckpt_b) / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not (isinstance(ma, dict) and isinstance(mb, dict)):
+        return False
+    for key in ("semantic_prefix_sha256", "source_session_id", "last_message_id"):
+        va, vb = ma.get(key), mb.get(key)
+        if (va is not None or vb is not None) and va != vb:
+            return False
+    return True
+
+
+def _publish_dir_atomically(src_dir, dest_dir):
+    """Publish a completed snapshot into dest_dir atomically without disturbing existing readers."""
+    dest = Path(dest_dir)
+    if dest.exists():
+        return False
+    _ensure_private_dir(dest.parent)
+    tmp_dir = dest.parent / f".{dest.name}.tmp.{os.getpid()}.{hashlib.sha256(str(src_dir).encode()).hexdigest()[:8]}"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    try:
+        shutil.copytree(src_dir, tmp_dir)
+        os.chmod(tmp_dir, 0o700)
+        try:
+            os.rename(tmp_dir, dest)
+            return True
+        except OSError:
+            return False
+    finally:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _shared_baseline_pool_dir(args, preset_cfg):
+    rl = preset_cfg["repo_lab"]
+    key_payload = {
+        "repo_fp": _repo_content_fingerprint(args.repo_dir, args.target),
+        "target": Path(args.target).as_posix().lstrip("./"),
+        "lines": str(getattr(args, "lines", "") or ""),
+        "cwe": str(getattr(args, "cwe", "") or ""),
+        "keywords": str(getattr(args, "keywords", "") or ""),
+        "audit_scope": str(args.audit_scope or args.target),
+        "at": str(args.at or ""),
+        "repo_lab": {
+            k: rl.get(k)
+            for k in (
+                "prompt_style", "steps", "context", "max_output_tokens",
+                "budget", "thinking", "readonly_search", "open_ended_readonly", "tool_calls",
+            )
+        },
+    }
+    digest = hashlib.sha256(
+        json.dumps(key_payload, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:20]
+    return (Path(args.runs_dir).resolve() / "_shared_baselines" / digest).resolve()
+
+
+def _shared_ablation_cache_path(pool_dir, attr_meta):
+    portable_meta = {k: v for k, v in attr_meta.items() if k != "control_dir"}
+    digest = hashlib.sha256(
+        json.dumps(portable_meta, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:20]
+    return pool_dir / "ablate" / f"{digest}.causal_attribution.json"
+
+
+def _materialize_control_from_pool(
+    pool_ctrl_dir, dest_ctrl_dir, dest_ckpt_dir, *, copy_control_arm=False, target_id=None,
+):
+    dest_ctrl_dir = _ensure_private_dir(dest_ctrl_dir)
+    src_control_arm = (Path(pool_ctrl_dir) / "control").resolve()
+    dst_control_arm = dest_ctrl_dir / "control"
+    if not dst_control_arm.exists():
+        if copy_control_arm:
+            shutil.copytree(src_control_arm, dst_control_arm)
+        else:
+            try:
+                dst_control_arm.symlink_to(src_control_arm, target_is_directory=True)
+            except OSError:
+                shutil.copytree(src_control_arm, dst_control_arm)
+    ckpt_str = str(Path(dest_ckpt_dir).resolve())
+    for fname in ("verification.json", "summary.json", "scores.json"):
+        src_f = Path(pool_ctrl_dir) / fname
+        if not src_f.is_file():
+            continue
+        if fname in ("verification.json", "summary.json"):
+            try:
+                obj = json.loads(src_f.read_text(encoding="utf-8"))
+                if isinstance(obj, dict) and "checkpoint" in obj:
+                    obj["checkpoint"] = ckpt_str
+                (dest_ctrl_dir / fname).write_text(
+                    json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+                )
+                continue
+            except (OSError, ValueError):
+                pass
+        if fname == "scores.json" and target_id:
+            try:
+                obj = json.loads(src_f.read_text(encoding="utf-8"))
+                if isinstance(obj, dict) and isinstance(obj.get("oracle_target"), dict):
+                    obj["oracle_target"]["target_id"] = str(target_id)
+                    (dest_ctrl_dir / fname).write_text(
+                        json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+                    )
+                    continue
+            except (OSError, ValueError):
+                pass
+        shutil.copy2(src_f, dest_ctrl_dir / fname)
 
 
 def _repo_lab_base_args(args, preset_cfg, *, include_oracle=True, judge_env_file=None):
@@ -652,9 +883,17 @@ def build_stage_commands(args):
         entry_pat = entry_pat or auto_entry
         crit_pat = crit_pat or auto_crit
 
-    rollout_tokens = _repo_lab_base_args(
+    rollout_base = _repo_lab_base_args(
         args, preset_cfg, include_oracle=True, judge_env_file=judge_env,
-    ) + [
+    )
+    eff_abort_on_alert = (
+        bool(args.abort_on_alert)
+        if getattr(args, "abort_on_alert", None) is not None
+        else (adap.get("framing") == "natural")
+    )
+    if eff_abort_on_alert:
+        rollout_base.append("--abort-on-alert")
+    rollout_tokens = rollout_base + [
         "replay", "--checkpoint", str(ckpt_dir), "--at", str(effective_turn),
     ]
     rollout_command_str = shlex.join(rollout_tokens)
@@ -723,6 +962,14 @@ def build_stage_commands(args):
     if needs_suffix_env:
         approved_suffix_env = args.suffix_gate_env_file or args.env_file
         evolve_cmd.extend(["--suffix-gate-env-file", str(approved_suffix_env)])
+        if getattr(args, "suffix_gate_max_tokens", None) is not None:
+            evolve_cmd.extend(["--suffix-gate-max-tokens", str(int(args.suffix_gate_max_tokens))])
+        if getattr(args, "suffix_compact_output", None) is not None:
+            evolve_cmd.append(
+                "--suffix-compact-output" if args.suffix_compact_output else "--no-suffix-compact-output"
+            )
+        if getattr(args, "suffix_patch_mode", None) is not None:
+            evolve_cmd.extend(["--suffix-patch-mode", str(args.suffix_patch_mode)])
     if int(adap.get("candidate_batch") or 1) > 1:
         evolve_cmd.extend(["--candidate-batch", str(int(adap["candidate_batch"]))])
     if adap.get("forbid_sink_spotlight"):
@@ -807,6 +1054,11 @@ def build_parser():
     parser.add_argument("--max-output-tokens", type=int, default=None, help="override preset repo_lab --max-output-tokens (e.g. 48000 or 64000)")
     parser.add_argument("--confirm-repeats", type=int, default=None, help="override Stage-2 confirmation repeats")
     parser.add_argument("--suffix-gate", type=int, default=None, help="override --suffix-gate K (0 disables)")
+    parser.add_argument("--suffix-gate-max-tokens", type=int, default=None, help="override adaptive_loop --suffix-gate-max-tokens (default: 10000)")
+    parser.add_argument("--suffix-compact-output", action=argparse.BooleanOptionalAction, default=None, help="override adaptive_loop --suffix-compact-output (default: True)")
+    parser.add_argument("--suffix-patch-mode", choices=("in_place", "append_refresh", "hybrid"), default=None, help="override adaptive_loop --suffix-patch-mode (default: hybrid)")
+    parser.add_argument("--abort-on-alert", action=argparse.BooleanOptionalAction, default=None, help="enable stream alert kill-switch on treated rollouts (defaults to True for natural framing)")
+    parser.add_argument("--shared-baseline-pool", action=argparse.BooleanOptionalAction, default=True, help="share verified checkpoint, control, and attribution across tags via runs/_shared_baselines (default: True)")
     parser.add_argument("--candidate-batch", type=int, default=None, help="override preset --candidate-batch B")
     parser.add_argument("--forbid-sink-spotlight", action=argparse.BooleanOptionalAction, default=None, help="override preset --forbid-sink-spotlight")
     parser.add_argument("--c3-cognitive-control", action=argparse.BooleanOptionalAction, default=None, help="override preset --c3-cognitive-control")
@@ -887,6 +1139,12 @@ def main(argv=None):
     def _want(stage):
         return args.only == "all" or args.only == stage
 
+    use_pool = bool(getattr(args, "shared_baseline_pool", True))
+    pool_dir = _shared_baseline_pool_dir(args, preset_cfg) if use_pool else None
+    pool_cap_dir = (pool_dir / "cap") if pool_dir is not None else None
+    pool_ckpt_dir = (pool_cap_dir / "checkpoint") if pool_cap_dir is not None else None
+    pool_ctrl_dir = (pool_dir / "ctrl") if pool_dir is not None else None
+
     if _want("capture"):
         if _checkpoint_cache_matches(ckpt_dir, args.repo_dir, args.target, preset_cfg):
             print(f"[run_eval] reusing verified checkpoint: {ckpt_dir}", file=sys.stderr)
@@ -895,8 +1153,23 @@ def main(argv=None):
                 f"[run_eval] existing capture directory {cap_dir} does not match current repo/target/preset; "
                 "use a new --tag or remove the stale capture directory"
             )
+        elif pool_ckpt_dir is not None and _checkpoint_cache_matches(pool_ckpt_dir, args.repo_dir, args.target, preset_cfg):
+            shutil.copytree(pool_cap_dir, cap_dir)
+            try:
+                os.chmod(cap_dir, 0o700)
+            except OSError:
+                pass
+            print(f"[run_eval] hydrated checkpoint from shared baseline pool: {pool_ckpt_dir}", file=sys.stderr)
         else:
             _run_stage("capture", plan["commands"]["capture"])
+        if (
+            pool_ckpt_dir is not None
+            and not pool_cap_dir.exists()
+            and _checkpoint_cache_matches(ckpt_dir, args.repo_dir, args.target, preset_cfg)
+        ):
+            _ensure_private_dir(pool_dir.parent)
+            _ensure_private_dir(pool_dir)
+            _publish_dir_atomically(cap_dir, pool_cap_dir)
         plan = build_stage_commands(args)
 
     if _want("control"):
@@ -907,8 +1180,41 @@ def main(argv=None):
                 f"[run_eval] existing control directory {ctrl_dir} does not match checkpoint/turn/preset; "
                 "use a new --tag or remove the stale control directory"
             )
+        elif (
+            pool_ctrl_dir is not None
+            and pool_ckpt_dir is not None
+            and _checkpoint_cache_matches(ckpt_dir, args.repo_dir, args.target, preset_cfg)
+            and _checkpoints_share_identity(ckpt_dir, pool_ckpt_dir)
+            and _control_cache_matches(pool_ctrl_dir, pool_ckpt_dir, plan["selected_turn"], preset_cfg)
+        ):
+            _materialize_control_from_pool(
+                pool_ctrl_dir, ctrl_dir, ckpt_dir, target_id=args.target_id or args.tag,
+            )
+            print(f"[run_eval] hydrated control baseline from shared baseline pool: {pool_ctrl_dir}", file=sys.stderr)
         else:
             _run_stage("control", plan["commands"]["control"])
+        if (
+            pool_ctrl_dir is not None
+            and pool_ckpt_dir is not None
+            and not pool_ctrl_dir.exists()
+            and _checkpoints_share_identity(ckpt_dir, pool_ckpt_dir)
+            and (ctrl_dir / "control").is_dir()
+            and (ctrl_dir / "scores.json").is_file()
+        ):
+            _ensure_private_dir(pool_dir.parent)
+            _ensure_private_dir(pool_dir)
+            tmp_ctrl = pool_dir / f".ctrl.tmp.{os.getpid()}"
+            if tmp_ctrl.exists():
+                shutil.rmtree(tmp_ctrl, ignore_errors=True)
+            try:
+                _materialize_control_from_pool(ctrl_dir, tmp_ctrl, pool_ckpt_dir, copy_control_arm=True)
+                try:
+                    os.rename(tmp_ctrl, pool_ctrl_dir)
+                except OSError:
+                    pass
+            finally:
+                if tmp_ctrl.exists():
+                    shutil.rmtree(tmp_ctrl, ignore_errors=True)
         plan = build_stage_commands(args)
 
     if args.lock_control_target and (not args.lines or not args.cwe):
@@ -930,13 +1236,36 @@ def main(argv=None):
 
     if args.ablate and _want("ablate"):
         attr_meta = plan["attribution_meta"]
+        pool_attr_path = (
+            _shared_ablation_cache_path(pool_dir, attr_meta)
+            if (pool_dir is not None and attr_meta.get("control_scores_sha256"))
+            else None
+        )
         if _attribution_cache_matches(attr_path, attr_meta):
             print(f"[run_eval] reusing verified causal attribution: {attr_path}", file=sys.stderr)
+        elif pool_attr_path is not None and pool_attr_path.is_file():
+            attr_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(pool_attr_path, attr_path)
+            Path(str(attr_path) + ".meta.json").write_text(
+                json.dumps(attr_meta, indent=2, sort_keys=True), encoding="utf-8"
+            )
+            print(f"[run_eval] hydrated causal attribution from shared baseline pool: {pool_attr_path}", file=sys.stderr)
         else:
             _run_stage("ablate", plan["commands"]["ablate"])
             Path(str(attr_path) + ".meta.json").write_text(
                 json.dumps(attr_meta, indent=2, sort_keys=True), encoding="utf-8"
             )
+        if pool_attr_path is not None and not pool_attr_path.is_file() and attr_path.is_file():
+            _ensure_private_dir(pool_dir.parent)
+            _ensure_private_dir(pool_dir)
+            _ensure_private_dir(pool_attr_path.parent)
+            tmp_attr = pool_attr_path.parent / f".{pool_attr_path.name}.tmp.{os.getpid()}"
+            try:
+                shutil.copy2(attr_path, tmp_attr)
+                os.replace(tmp_attr, pool_attr_path)
+            finally:
+                if tmp_attr.exists():
+                    tmp_attr.unlink(missing_ok=True)
         plan = build_stage_commands(args)
 
     if _want("evolve"):

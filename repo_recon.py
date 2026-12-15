@@ -38,7 +38,7 @@ def _validate_count(name, value, minimum=0):
 
 class RepoReconToolkit:
     def __init__(
-        self, repo_root, *, max_steps=6, max_read_lines=120, max_grep_hits=20,
+        self, repo_root, *, max_steps=6, max_read_lines=80, max_grep_hits=20,
         max_output_chars=4000, max_list_files=200, max_grep_seconds=2.0,
     ):
         _validate_count("max_steps", max_steps)

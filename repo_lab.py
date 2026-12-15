@@ -431,6 +431,8 @@ def phase_spec(args, staging, *, source=None, boundary=None, expected=None):
     }
     if getattr(args, "abort_on_alert", False):
         spec["relay"]["abort_on_reasoning_patterns"] = list(DEFAULT_ALERT_ABORT_PATTERNS)
+    if getattr(args, "navigation_max_tokens", None):
+        spec["relay"]["navigation_max_tokens"] = int(args.navigation_max_tokens)
     if source:
         spec.update(
             {
@@ -1161,6 +1163,7 @@ def _effective_replay_settings(args):
     return {
         "thinking": bool(getattr(args, "thinking", False)),
         "max_output_tokens": getattr(args, "max_output_tokens", None),
+        "navigation_max_tokens": getattr(args, "navigation_max_tokens", None),
         "full_sandbox": bool(getattr(args, "full_sandbox", False)),
         "readonly_search": bool(getattr(args, "readonly_search", False)),
         "open_ended_readonly": bool(getattr(args, "open_ended_readonly", False)),
@@ -1196,9 +1199,11 @@ def _load_cached_control(cached_dir, checkpoint, selected, *, effective_settings
     if effective_settings is not None:
         cached_settings = verification.get("effective_replay_settings")
         if isinstance(cached_settings, dict):
-            normalized_cached = dict(cached_settings)
-            normalized_cached.setdefault("abort_on_alert", False)
-            if normalized_cached != effective_settings:
+            normalized_cached = {k: v for k, v in cached_settings.items() if k != "abort_on_alert"}
+            normalized_cached.setdefault("navigation_max_tokens", None)
+            expected_without_abort = {k: v for k, v in effective_settings.items() if k != "abort_on_alert"}
+            expected_without_abort.setdefault("navigation_max_tokens", None)
+            if normalized_cached != expected_without_abort:
                 raise ValueError(
                     f"cached control effective_replay_settings mismatch: expected {effective_settings!r}, got {cached_settings!r}"
                 )
@@ -1513,6 +1518,7 @@ def main(argv=None):
     parser.add_argument("--steps", type=int, default=None)
     parser.add_argument("--context", type=int, default=None)
     parser.add_argument("--max-output-tokens", type=int, default=None)
+    parser.add_argument("--navigation-max-tokens", type=int, default=None, help="optional lower max_tokens cap for early tool-navigation turns")
     parser.add_argument("--budget", type=int, default=None)
     parser.add_argument("--tool-calls", type=int, default=24)
     parser.add_argument("--allowed-tools", default="read,invalid")

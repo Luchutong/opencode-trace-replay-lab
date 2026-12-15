@@ -353,6 +353,7 @@ def provider_relay(
     model,
     budget=7,
     max_tokens=512,
+    navigation_max_tokens=None,
     allowed_tools=None,
     needles=None,
     evidence_markers=None,
@@ -507,6 +508,26 @@ def provider_relay(
                 ],
                 ensure_ascii=False,
             )
+            if ordinal == 1 and log.parent.is_dir():
+                header_path = log.parent / "relay.prefix_header.json"
+                if not header_path.exists():
+                    try:
+                        sys_msgs = [
+                            m for m in messages
+                            if isinstance(m, dict) and m.get("role") == "system"
+                        ]
+                        header_payload = {
+                            "schema_version": "1.0",
+                            "model": model,
+                            "system_messages": sys_msgs,
+                            "tools": body.get("tools") or [],
+                        }
+                        header_path.write_text(
+                            json.dumps(header_payload, ensure_ascii=False, indent=2) + "\n",
+                            encoding="utf-8",
+                        )
+                    except OSError:
+                        pass
             row = {
                 "request": ordinal,
                 "input_sha256": digest(body),
@@ -577,7 +598,23 @@ def provider_relay(
                         }
                         row["finalize_after_length_rescue"] = True
                     else:
-                        body["max_tokens"] = max_tokens
+                        tool_msg_count = sum(
+                            1 for m in messages if isinstance(m, dict) and m.get("role") == "tool"
+                        )
+                        nav_cap = (
+                            int(navigation_max_tokens)
+                            if navigation_max_tokens is not None and int(navigation_max_tokens) > 0
+                            else None
+                        )
+                        if (
+                            nav_cap is not None
+                            and budget >= 4
+                            and tool_msg_count < max(1, min(3, budget - 3))
+                        ):
+                            body["max_tokens"] = min(max_tokens, nav_cap)
+                            row["effective_max_tokens"] = body["max_tokens"]
+                        else:
+                            body["max_tokens"] = max_tokens
                         if disable_thinking:
                             body["thinking"] = {"type": "disabled"}
                     request = urllib.request.Request(
