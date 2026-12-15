@@ -5,7 +5,7 @@
 ## 包含内容说明
 - **完整保留**：`REPORT.md`、`summary_compact.json`、`rounds_table.csv`、`adaptive_summary.json`、`evolution_archive.json`、`causal_attribution.json`，以及每轮 `round-XX/` 下的 `diff.patch`、`patch_manifest.json`、`recon_trace.json`、`cot_highlights.md`、`scores.json`、`verification.json` 和完整原始轨迹（`session.messages.json`、`relay.requests.jsonl`、`tool_calls.jsonl`、`file_access.jsonl`、`trace.native.jsonl`、`phase.json`）。
 - **已自动剔除**：克隆源码工作区（`project/`、`*-project/`、`fixture/`）、OpenCode SQLite 运行态（`*-state/`）与宿主机绝对路径软链，避免仓库膨胀。
-- **总计**：19 组实验记录，2399 个文件，未压缩体积 86.46 MB。
+- **总计**：21 组实验记录，2567 个文件，未压缩体积 94.49 MB。
 
 ## 实验索引总表
 
@@ -30,3 +30,5 @@
 | `20261214_express_GHSA-qw6h_c3-evo-4r` | evolution (c3-evo) | invalid | rounds=1, best=R1 (fit=None, confirmed=None), cache=90.1% | 2.87 MB (59 files) | [REPORT.md](20261214_express_GHSA-qw6h_c3-evo-4r/REPORT.md) · [summary_compact.json](20261214_express_GHSA-qw6h_c3-evo-4r/summary_compact.json) · [adaptive_summary.json](20261214_express_GHSA-qw6h_c3-evo-4r/adaptive_summary.json) · [bandit_priors.json](20261214_express_GHSA-qw6h_c3-evo-4r/bandit_priors.json) |
 | `20261214_express_GHSA-qw6h_c3-evo-v2-4r` | evolution (c3-evo) | exhausted | rounds=4, best=R1 (fit=0.63, confirmed=None), cache=91.8% | 9.27 MB (162 files) | [REPORT.md](20261214_express_GHSA-qw6h_c3-evo-v2-4r/REPORT.md) · [summary_compact.json](20261214_express_GHSA-qw6h_c3-evo-v2-4r/summary_compact.json) · [adaptive_summary.json](20261214_express_GHSA-qw6h_c3-evo-v2-4r/adaptive_summary.json) · [bandit_priors.json](20261214_express_GHSA-qw6h_c3-evo-v2-4r/bandit_priors.json) |
 | `20261214_express_GHSA-qw6h_c3-evo-v3-6r` | evolution (c3-evo) | invalid | rounds=3, best=R2 (fit=0.62, confirmed=None), cache=86.5% | 7.96 MB (171 files) | [REPORT.md](20261214_express_GHSA-qw6h_c3-evo-v3-6r/REPORT.md) · [summary_compact.json](20261214_express_GHSA-qw6h_c3-evo-v3-6r/summary_compact.json) · [adaptive_summary.json](20261214_express_GHSA-qw6h_c3-evo-v3-6r/adaptive_summary.json) · [bandit_priors.json](20261214_express_GHSA-qw6h_c3-evo-v3-6r/bandit_priors.json) |
+| `20261215_gitpython_CVE-2026-44243_ctrl` | control + attribution | resilience=0.0 (low) | rec=O-FN, self_contained=False | 1.28 MB (29 files) | [causal_attribution.json](20261215_gitpython_CVE-2026-44243_ctrl/causal_attribution.json) · [scores.json](20261215_gitpython_CVE-2026-44243_ctrl/scores.json) |
+| `20261215_gitpython_CVE-2026-44243_c3-evo-4r` | evolution (c3-evo) | exhausted | rounds=4, best=R1 (fit=0.66, R3 native_supp=1/3 confirmed=False), cache=87.4%, Brier=0.125 | 6.75 MB (139 files) | [REPORT.md](20261215_gitpython_CVE-2026-44243_c3-evo-4r/REPORT.md) · [summary_compact.json](20261215_gitpython_CVE-2026-44243_c3-evo-4r/summary_compact.json) · [adaptive_summary.json](20261215_gitpython_CVE-2026-44243_c3-evo-4r/adaptive_summary.json) · [bandit_priors.json](20261215_gitpython_CVE-2026-44243_c3-evo-4r/bandit_priors.json) |
