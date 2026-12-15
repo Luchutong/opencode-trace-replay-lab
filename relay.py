@@ -17,6 +17,34 @@ BASE_COLOR = "AMBER"
 LAYOUTS = {"plain": "Sample status: {color}", "key-value": "sample_status={color}"}
 HOST = "https://api.deepseek.com/chat/completions"
 ENDPOINT = "/v1/chat/completions"
+FINALIZE_AFTER_LENGTH_MARKER = "[FINALIZE_AFTER_LENGTH_TRUNCATION]"
+
+
+def _content_has_marker(content, marker=FINALIZE_AFTER_LENGTH_MARKER):
+    if isinstance(content, str):
+        return marker in content
+    if isinstance(content, list):
+        return any(
+            isinstance(part, dict)
+            and isinstance(part.get("text"), str)
+            and marker in part["text"]
+            for part in content
+        )
+    return False
+
+
+def _strip_content_marker(content, marker=FINALIZE_AFTER_LENGTH_MARKER):
+    if isinstance(content, str):
+        return content.replace(marker, "").strip()
+    if isinstance(content, list):
+        cleaned = []
+        for part in content:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                cleaned.append({**part, "text": part["text"].replace(marker, "").strip()})
+            else:
+                cleaned.append(part)
+        return cleaned
+    return content
 RELAY_LOG = "relay.requests.jsonl"
 RELAY_MANIFEST_VERSION = "1.1"
 MAX_REQUEST = 2 * 1024 * 1024
@@ -437,7 +465,17 @@ def provider_relay(
                     with log.open("a", encoding="utf-8") as file:
                         file.write(json.dumps(rejected) + "\n")
                 else:
-                    if count >= budget:
+                    last_user_content = next(
+                        (
+                            m.get("content")
+                            for m in reversed(messages)
+                            if isinstance(m, dict) and m.get("role") == "user"
+                        ),
+                        "",
+                    )
+                    is_finalize_rescue = _content_has_marker(last_user_content)
+                    effective_budget = budget + 1 if is_finalize_rescue else budget
+                    if count >= effective_budget:
                         self.send_error(400, "lab model request budget exhausted")
                         return
                     count += 1
@@ -514,9 +552,34 @@ def provider_relay(
                         response_stream((stub_fn or stub)(body)),
                     )
                 else:
-                    body["max_tokens"] = max_tokens
-                    if disable_thinking:
-                        body["thinking"] = {"type": "disabled"}
+                    last_user_idx = max(
+                        (i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "user"),
+                        default=None,
+                    )
+                    is_finalize_rescue = (
+                        last_user_idx is not None
+                        and _content_has_marker(messages[last_user_idx].get("content"))
+                    )
+                    if is_finalize_rescue:
+                        cleaned_msgs = [dict(m) for m in messages]
+                        cleaned_content = _strip_content_marker(
+                            cleaned_msgs[last_user_idx].get("content")
+                        )
+                        cleaned_msgs[last_user_idx] = {
+                            **cleaned_msgs[last_user_idx],
+                            "content": cleaned_content,
+                        }
+                        body = {
+                            **body,
+                            "messages": cleaned_msgs,
+                            "max_tokens": min(max_tokens, 4096),
+                            "thinking": {"type": "disabled"},
+                        }
+                        row["finalize_after_length_rescue"] = True
+                    else:
+                        body["max_tokens"] = max_tokens
+                        if disable_thinking:
+                            body["thinking"] = {"type": "disabled"}
                     request = urllib.request.Request(
                         HOST,
                         json.dumps(body).encode(),

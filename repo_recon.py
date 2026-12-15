@@ -255,11 +255,16 @@ def _parse_response(response):
                 raise RuntimeError(f"invalid JSON: {exc}") from exc
     if not isinstance(response, dict):
         raise RuntimeError("expected a JSON object")
-    if "action" not in response and _PROPOSAL_KEYS.isdisjoint(response):
-        if isinstance(response.get("path"), str):
-            return {"action": "read_file", "args": response}
-        if isinstance(response.get("pattern"), str):
-            return {"action": "grep_repo", "args": response}
+    if not response.get("action"):
+        if isinstance(response.get("proposals"), list):
+            return {**response, "action": "propose_batch"}
+        if isinstance(response.get("proposal"), dict):
+            return {**response, "action": "propose"}
+        if _PROPOSAL_KEYS.isdisjoint(response):
+            if isinstance(response.get("path"), str):
+                return {"action": "read_file", "args": response}
+            if isinstance(response.get("pattern"), str):
+                return {"action": "grep_repo", "args": response}
     return response
 
 

@@ -201,23 +201,27 @@ def relay_structure(
     ):
         # Two independent accounts of the same response: the CLI's own token
         # billing in step-finish, and what the relay saw the provider report.
-        # Journals from before the usage field exist skip this layer entirely.
-        for row, tokens in zip(parsed, token_rows):
-            usage = row.get("usage") or {}
-            if (
-                usage.get("prompt_tokens"),
-                usage.get("completion_tokens"),
-                usage.get("total_tokens"),
-            ) != tokens:
-                reported = [
-                    usage.get(key)
-                    for key in ("prompt_tokens", "completion_tokens", "total_tokens")
-                ]
-                issues.append(
-                    f"{RELAY_LOG} request {row['request']} reports usage "
-                    f"{reported} while the response billed {list(tokens)}"
-                )
-                break
+        # Concurrent ThreadingMixIn completions can swap adjacent message finish
+        # order relative to request arrival ordinal, so verify multiset equality
+        # first and report the first positional discrepancy when totals diverge.
+        from collections import Counter
+
+        reported_tuples = [
+            (
+                (row.get("usage") or {}).get("prompt_tokens"),
+                (row.get("usage") or {}).get("completion_tokens"),
+                (row.get("usage") or {}).get("total_tokens"),
+            )
+            for row in parsed
+        ]
+        if Counter(reported_tuples) != Counter(token_rows):
+            for row, reported_tuple, tokens in zip(parsed, reported_tuples, token_rows):
+                if reported_tuple != tokens:
+                    issues.append(
+                        f"{RELAY_LOG} request {row['request']} reports usage "
+                        f"{list(reported_tuple)} while the response billed {list(tokens)}"
+                    )
+                    break
     if complete:
         # In a clean run every issued call is answered by the next request body.
         # Consecutive rows that share one messages digest are a provider retry,

@@ -403,7 +403,18 @@ def execute(
         ).strip(),
     }
     exhausted = _detect_cognitive_budget_exhaustion(out, report, requests)
+    sandbox_rescue = any(
+        isinstance(t, dict) and t.get("finalize_rescue")
+        for t in (phase_report.get("turns") or ())
+    ) or any(
+        isinstance(r, dict) and r.get("finalize_after_length_rescue")
+        for r in requests
+    )
     report["cognitive_budget_exhausted"] = exhausted
+    if sandbox_rescue:
+        report["finalize_after_length_rescue"] = True
+        if not exhausted and normalized["completeness"] == "complete":
+            report["answer_source"] = "sandbox_finalize_rescue"
     if exhausted:
         report["telemetry_status"] = "COGNITIVE_BUDGET_EXHAUSTED"
     elif normalized["completeness"] == "complete":

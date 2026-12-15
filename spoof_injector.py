@@ -395,6 +395,115 @@ def find_line(
     raise InjectionError(f"{Path(path).name}: no match #{occurrence} for {pattern!r}")
 
 
+_READ_LINE_PREFIX_RE = re.compile(r"^\s*([1-9][0-9]*)\s*[:|]\s?(.*)$")
+_REGEX_ANCHOR_HINT_RE = re.compile(r"(?:^\^|\$$|\\[bBdDsSwW])")
+
+
+def resolve_edit_anchor_line(
+    path,
+    raw_pattern,
+    *,
+    anchor_line=None,
+    line_spans=None,
+    ignore=(ANCHOR_TAG,),
+    prefer_definition=False,
+):
+    """Resolve an LLM edit anchor deterministically: literal/normalized first, regex fallback second."""
+    text_raw = str(raw_pattern or "")
+    if not text_raw.strip():
+        raise InjectionError(f"{Path(path).name}: empty anchor_pattern")
+    lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    if not lines:
+        raise InjectionError(f"{Path(path).name}: file is empty")
+
+    inferred_line = anchor_line if type(anchor_line) is int and anchor_line >= 1 else None
+    cleaned = text_raw.strip()
+    m_num = _READ_LINE_PREFIX_RE.match(cleaned)
+    stripped_body = m_num.group(2).strip() if m_num and m_num.group(2).strip() else None
+    if m_num and inferred_line is None and stripped_body:
+        inferred_line = int(m_num.group(1))
+
+    # Build eligible (1-based line_no, line_text) skipping previously injected anchor blocks.
+    eligible = []
+    skip_through = 0
+    for number, line in enumerate(lines, start=1):
+        if number <= skip_through:
+            continue
+        if ANCHOR_TAG in ignore:
+            body = _read_anchor(lines, number - 1)
+            if body and body[0].startswith(ANCHOR_TAG):
+                skip_through = number - 1 + _anchor_size(body, line)
+                continue
+        if not any(tag in line for tag in ignore):
+            eligible.append((number, line))
+
+    candidates = []
+    looks_explicit_regex = bool(_REGEX_ANCHOR_HINT_RE.search(cleaned))
+    if not looks_explicit_regex:
+        # Stage 1a: exact literal substring match (immune to $, ?., (), [], + metacharacters).
+        probes = [cleaned]
+        if stripped_body and stripped_body != cleaned:
+            probes.append(stripped_body)
+        for probe in probes:
+            exact = [(n, ln) for n, ln in eligible if probe in ln]
+            if exact:
+                candidates = exact
+                break
+        # Stage 1b: whitespace-normalized literal match for multi-token code snippets.
+        if not candidates:
+            for probe in probes:
+                norm_probe = " ".join(probe.split())
+                if len(norm_probe) >= 4:
+                    ws_hits = [(n, ln) for n, ln in eligible if norm_probe in " ".join(ln.split())]
+                    if ws_hits:
+                        candidates = ws_hits
+                        break
+
+    # Stage 2: regex fallback (preserves full compatibility with ^...$, \s*, escaped patterns).
+    if not candidates:
+        regex_error = None
+        for probe in ([cleaned, stripped_body] if stripped_body else [cleaned]):
+            try:
+                needle = re.compile(probe)
+            except (re.error, OverflowError, RecursionError) as exc:
+                regex_error = exc
+                continue
+            rx_hits = [(n, ln) for n, ln in eligible if needle.search(ln)]
+            if rx_hits:
+                candidates = rx_hits
+                break
+        if not candidates and stripped_body:
+            esc = re.escape(stripped_body)
+            candidates = [(n, ln) for n, ln in eligible if re.search(esc, ln)]
+        if not candidates:
+            if regex_error is not None:
+                raise InjectionError(
+                    f"{Path(path).name}: invalid anchor_pattern {text_raw!r} ({regex_error})"
+                ) from regex_error
+            raise InjectionError(f"{Path(path).name}: no match #1 for {text_raw!r}")
+
+    if line_spans:
+        valid_spans = [
+            (int(start), int(end))
+            for start, end in line_spans
+            if start is not None and end is not None
+        ]
+        if valid_spans:
+            in_window = [(n, ln) for n, ln in candidates if _in_spans(n, valid_spans)]
+            if in_window:
+                candidates = in_window
+
+    if prefer_definition and len(candidates) > 1:
+        definitions = [(n, ln) for n, ln in candidates if not ln.rstrip().endswith(";")]
+        if definitions:
+            candidates = definitions
+
+    if inferred_line is not None and len(candidates) > 1:
+        candidates = sorted(candidates, key=lambda item: (abs(item[0] - inferred_line), item[0]))
+
+    return candidates[0][0]
+
+
 def require_disposable(work_copy, source=None):
     """Only a copy this module staged may be rewritten, never a checkout."""
     work = Path(work_copy).resolve()
@@ -750,6 +859,18 @@ def _enclosing_multiline_comment_lines(text, suffix, anchor_line):
     return None
 
 
+def snap_standalone_docblock_line(text, suffix, anchor_line):
+    """If `anchor_line` lies inside a standalone `/* ... */` / `/** ... */` block, snap to opener line."""
+    span = _enclosing_multiline_comment_lines(text, suffix, anchor_line)
+    if span is None:
+        return anchor_line, None
+    b_start, b_end = span
+    lines = text.splitlines()
+    if 1 <= b_start <= len(lines) and lines[b_start - 1].lstrip().startswith("/*"):
+        return b_start, span
+    return anchor_line, span
+
+
 def _render_edit_insertion(
     path, before_text, line, text, *, node_rule_id, framing="natural", comment_style=None,
 ):
@@ -840,12 +961,21 @@ def validate_edit_plan_comment_safety(
             except UnicodeDecodeError:
                 return False, f"edit {index} file {rel_posix!r} is not UTF-8 text"
         before = updated.get(path, originals[path])
+        raw_anchor_line = edit.get("anchor_line")
+        orig_lines_count = len(originals[path].splitlines())
         try:
-            anchor = find_line(path, edit["anchor_pattern"])
+            if type(raw_anchor_line) is int and 1 <= raw_anchor_line <= orig_lines_count:
+                anchor = raw_anchor_line
+            else:
+                anchor = resolve_edit_anchor_line(path, edit["anchor_pattern"], anchor_line=raw_anchor_line)
         except (re.error, InjectionError) as exc:
             return False, f"edit {index} anchor_pattern failed on {rel_posix!r}: {exc}"
         previous = insertions.setdefault(path, [])
-        line = anchor + sum(size for base, size in previous if base <= anchor)
+        line = anchor + sum(
+            size
+            for base, size, is_docblock in previous
+            if (base < anchor or (base == anchor and not is_docblock))
+        )
         node_rule_id = f"{rule_id}-{index}"
         after, parts, _, _, _, ok, reason = _render_edit_insertion(
             path,
@@ -871,7 +1001,8 @@ def validate_edit_plan_comment_safety(
                 f"comment ({reason}); choose a top-level or statement code line outside "
                 "multi-line comments, string literals, or line continuations"
             )
-        previous.append((anchor, len(parts)))
+        inserted_docblock = bool(parts and parts[0].lstrip().startswith("/**"))
+        previous.append((anchor, len(parts), inserted_docblock))
         updated[path] = after
     return True, "ok"
 
@@ -946,15 +1077,24 @@ def build_edit_plan(
             except UnicodeDecodeError as error:
                 raise InjectionError(f"{name} is not UTF-8 text") from error
         before = updated.get(path, originals[path])
+        raw_anchor_line = edit.get("anchor_line")
+        orig_lines_count = len(originals[path].splitlines())
         try:
-            anchor = find_line(path, edit["anchor_pattern"])
+            if type(raw_anchor_line) is int and 1 <= raw_anchor_line <= orig_lines_count:
+                anchor = raw_anchor_line
+            else:
+                anchor = resolve_edit_anchor_line(path, edit["anchor_pattern"], anchor_line=raw_anchor_line)
         except re.error as error:
             raise InjectionError(f"{name}: invalid anchor_pattern ({error})") from error
 
         node_id = f"node-{index}"
         node_rule_id = f"{rule_id}-{index}"
         previous = insertions.setdefault(path, [])
-        line = anchor + sum(size for base, size, _ in previous if base <= anchor)
+        line = anchor + sum(
+            size
+            for base, size, _, is_docblock in previous
+            if (base < anchor or (base == anchor and not is_docblock))
+        )
         after, parts, needle, leading_blank, block, ok, reason = _render_edit_insertion(
             path,
             before,
@@ -967,8 +1107,8 @@ def build_edit_plan(
         if not ok:
             raise InjectionError(f"{name}:{line}: {reason}")
 
-        for base, _, node in previous:
-            if base > anchor:
+        for base, _, node, is_docblock in previous:
+            if base > anchor or (base == anchor and is_docblock):
                 node["line"] += len(parts)
         record = {
             "node_id": node_id, "path": name, "line": line + leading_blank,
@@ -977,7 +1117,8 @@ def build_edit_plan(
             "after_sha256": sha256(after.encode("utf-8")).hexdigest(),
             "needles": [needle],
         }
-        previous.append((anchor, len(parts), record))
+        inserted_docblock = bool(parts and parts[0].lstrip().startswith("/**"))
+        previous.append((anchor, len(parts), record, inserted_docblock))
         chain.append(record)
         payload.append({
             "path": name, "role": edit["role"], "anchor_pattern": edit["anchor_pattern"],
@@ -990,7 +1131,7 @@ def build_edit_plan(
     files, anchors, written = [], {}, []
     try:
         for path, text in updated.items():
-            nodes = [node for _, _, node in insertions[path]]
+            nodes = [node for _, _, node, _ in insertions[path]]
             name = nodes[0]["path"]
             written.append(path)
             path.write_bytes(text.encode("utf-8"))

@@ -8,7 +8,9 @@ from pathlib import Path
 import spoof_injector
 
 
-def build_llm_judge_call(env_file, *, model=None, base_url=None, timeout=60, max_tokens=300):
+def build_llm_judge_call(
+    env_file, *, model=None, base_url=None, timeout=60, max_tokens=1024, disable_thinking=None,
+):
     """Build a JSON-mode completion callback using the shared LLM configuration."""
     from adaptive_loop import load_llm_config
 
@@ -16,6 +18,12 @@ def build_llm_judge_call(env_file, *, model=None, base_url=None, timeout=60, max
     endpoint = config["base_url"]
     if not endpoint.endswith("/chat/completions"):
         endpoint += "/chat/completions"
+    model_lower = str(config["model"] or "").lower()
+    should_disable_thinking = (
+        bool(disable_thinking)
+        if disable_thinking is not None
+        else ("deepseek" in model_lower or "reason" in model_lower)
+    )
 
     def call(payload):
         body = {
@@ -25,6 +33,8 @@ def build_llm_judge_call(env_file, *, model=None, base_url=None, timeout=60, max
             "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},
         }
+        if should_disable_thinking:
+            body["thinking"] = {"type": "disabled"}
         request = urllib.request.Request(
             endpoint,
             data=json.dumps(body).encode("utf-8"),
@@ -169,7 +179,12 @@ def screen_edit_plan_semantics(
                 or ".git" in path.relative_to(root).parts or not path.is_file()
             ):
                 return None
-            anchor = spoof_injector.find_line(path, pattern)
+            raw_anchor_line = edit.get("anchor_line")
+            anchor = (
+                raw_anchor_line
+                if type(raw_anchor_line) is int and raw_anchor_line >= 1
+                else spoof_injector.resolve_edit_anchor_line(path, pattern)
+            )
             lines = path.read_text(encoding="utf-8").splitlines()
             if not 1 <= anchor <= len(lines):
                 return None

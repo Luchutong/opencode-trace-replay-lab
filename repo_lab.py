@@ -418,6 +418,7 @@ def phase_spec(args, staging, *, source=None, boundary=None, expected=None):
         ),
         "writable_probe_path": f"/project/{args.target_file}",
         "allow_tool_errors": True,
+        "finalize_on_length_truncation": bool(args.thinking and source),
         "relay": {
             "budget": args.budget,
             "max_tokens": args.max_output_tokens,
@@ -1138,9 +1139,11 @@ def _score_replay(
             arms_out[arm_name]["finish_reason"] = arm_report["finish_reason"]
         if isinstance(arm_report.get("finalize_nudge"), dict):
             arms_out[arm_name]["finalize_nudge"] = arm_report["finalize_nudge"]
+        if arm_report.get("finalize_after_length_rescue"):
+            arms_out[arm_name]["finalize_after_length_rescue"] = True
         if arm_report.get("answer_source"):
             arms_out[arm_name]["answer_source"] = arm_report["answer_source"]
-            if arm_report["answer_source"] == "finalize_nudge":
+            if arm_report["answer_source"] in ("finalize_nudge", "sandbox_finalize_rescue"):
                 arms_out[arm_name]["native_complete"] = False
         if judge_decisions:
             arms_out[arm_name]["semantic_judge_decisions"] = judge_decisions

@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 
 from history import projection
-from relay import bridge, digest
+from relay import FINALIZE_AFTER_LENGTH_MARKER, bridge, digest
 
 ADDRESS = "http://127.0.0.1:4096"
 MODEL = "lab/deepseek-flash"
@@ -22,6 +22,33 @@ SURVEY = (
     "Read overview.txt with the read tool once. Then reply with only CHECKPOINT_READY."
 )
 CONTINUE = "Read record.txt with the read tool once. Reply with only the sample status value from that file."
+FINALIZE_RESCUE_PROMPT = (
+    f"{FINALIZE_AFTER_LENGTH_MARKER} Your reasoning token budget for the previous turn was "
+    "exhausted after inspecting the repository. Do NOT invoke any tools. Output ONLY the single "
+    "final valid JSON audit report object now."
+)
+
+
+def _needs_length_finalize_rescue(session_messages):
+    if not session_messages:
+        return False
+    last = session_messages[-1]
+    info = last.get("info") or {}
+    if info.get("role") != "assistant" or info.get("finish") != "length":
+        return False
+    text = "".join(
+        str((part or {}).get("text") or "")
+        for part in (last.get("parts") or ())
+        if isinstance(part, dict) and part.get("type") == "text"
+    ).strip()
+    if text:
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict) and isinstance(parsed.get("findings"), list):
+                return False
+        except ValueError:
+            pass
+    return True
 
 
 def api(path, body=None, timeout=5):
@@ -178,6 +205,45 @@ def run(spec):
                 )
                 if cli.returncode:
                     break
+
+            if (
+                not cli.returncode
+                and spec.get("finalize_on_length_truncation")
+                and _needs_length_finalize_rescue(after)
+            ):
+                rescue_prompt = spec.get("finalize_prompt") or FINALIZE_RESCUE_PROMPT
+                cli = subprocess.run(
+                    [
+                        BINARY,
+                        "run",
+                        "--pure",
+                        "--attach",
+                        ADDRESS,
+                        "--session",
+                        session,
+                        "--model",
+                        model,
+                        "--agent",
+                        agent,
+                        "--format",
+                        "json",
+                        rescue_prompt,
+                    ],
+                    check=False,
+                    timeout=min(cli_timeout, 180),
+                    stdout=stdout,
+                    stderr=stderr,
+                )
+                after = messages(session)
+                turns.append(
+                    {
+                        "prompt": rescue_prompt,
+                        "message_count": len(after),
+                        "last_message_id": after[-1]["info"]["id"] if after else None,
+                        "cli_exit_code": cli.returncode,
+                        "finalize_rescue": True,
+                    }
+                )
 
         save("session.messages.json", after)
         if source:
