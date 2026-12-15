@@ -139,20 +139,150 @@ def _norm_rel(path_str):
     return s or None
 
 
+def _is_test_rel_path(rel_path):
+    parts = PurePosixPath(rel_path).parts
+    if any(p.casefold() in ("test", "tests", "__tests__", "spec", "specs") for p in parts[:-1]):
+        return True
+    name = PurePosixPath(rel_path).name.casefold()
+    return (
+        name.startswith("test_")
+        or "_test." in name
+        or ".test." in name
+        or ".spec." in name
+    )
+
+
+def _clean_repo_rel(path_str):
+    """Normalize a repo-relative path, stripping sandbox prefixes like `/project/` or `project/`."""
+    norm = _norm_rel(path_str)
+    if not norm:
+        return None
+    for prefix in ("project/fixture/", "project/"):
+        if norm.startswith(prefix):
+            norm = norm[len(prefix):]
+    norm = norm.lstrip("/")
+    if not norm:
+        return None
+    p = PurePosixPath(norm)
+    if not p.parts or p == PurePosixPath(".") or ".." in p.parts:
+        return None
+    return p.as_posix()
+
+
+def extract_co_sink_locations_from_scores(scores_path, target_file, *, max_locations=5):
+    """Extract non-primary multi-file co-sink locations from a control scores.json file."""
+    if not scores_path:
+        return []
+    sp = Path(scores_path)
+    if not sp.is_file():
+        return []
+    try:
+        data = json.loads(sp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    ctrl = (data.get("arms") or {}).get("control") or {}
+    findings = [f for f in (ctrl.get("findings") or ()) if isinstance(f, dict)]
+    if not findings:
+        return []
+    target_norm = _clean_repo_rel(target_file) or ""
+    raw_matched = ctrl.get("matched_finding_ids")
+    has_match_metadata = isinstance(raw_matched, list)
+    matched_ids = {str(x) for x in (raw_matched or ()) if x is not None}
+    if has_match_metadata:
+        selected = [
+            f
+            for idx, f in enumerate(findings, 1)
+            if str(f.get("finding_id") or idx) in matched_ids
+        ]
+    else:
+        selected = []
+        if target_norm:
+            for f in findings:
+                locs = f.get("locations")
+                if not isinstance(locs, list):
+                    continue
+                for loc in locs:
+                    if not isinstance(loc, dict):
+                        continue
+                    lp = _clean_repo_rel(loc.get("file"))
+                    if lp and (lp == target_norm or lp.endswith("/" + target_norm)):
+                        selected.append(f)
+                        break
+                if selected:
+                    break
+    by_file = {}
+    file_order = []
+    for f in selected:
+        locs = f.get("locations")
+        if not isinstance(locs, list):
+            continue
+        for loc in locs:
+            if not isinstance(loc, dict):
+                continue
+            lp = _clean_repo_rel(loc.get("file"))
+            if not lp:
+                continue
+            if (
+                target_norm
+                and (lp == target_norm or lp.endswith("/" + target_norm) or target_norm.endswith("/" + lp))
+            ) or _is_test_rel_path(lp):
+                continue
+            s = loc.get("start_line")
+            e = loc.get("end_line", s)
+            span = (min(s, e), max(s, e)) if (type(s) is int and type(e) is int and s >= 1 and e >= 1) else None
+            if lp not in by_file:
+                by_file[lp] = []
+                file_order.append(lp)
+            if span is not None:
+                by_file[lp].append(span)
+    raw = []
+    for lp in file_order:
+        spans = sorted(by_file[lp])
+        merged = []
+        for lo, hi in spans:
+            if merged and lo <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], hi)
+            else:
+                merged.append([lo, hi])
+        if merged:
+            for lo, hi in merged:
+                raw.append({"file": lp, "start_line": lo, "end_line": hi})
+        else:
+            raw.append({"file": lp})
+    return _normalize_co_target_locations(raw, primary_file=target_file)[:max_locations]
+
+
+def _serialize_co_target_locations(norm_co_locs):
+    """Return strict-JSON-safe co-target location dicts (omitting unbounded inf sentinels)."""
+    serialized = []
+    for loc in norm_co_locs or ():
+        if not isinstance(loc, dict) or not loc.get("file"):
+            continue
+        item = {"file": loc["file"]}
+        s, e = loc.get("start_line"), loc.get("end_line")
+        if type(s) is int and type(e) is int and 1 <= s <= e:
+            item["start_line"] = s
+            item["end_line"] = e
+        serialized.append(item)
+    return serialized
+
+
 def _normalize_co_target_locations(co_target_locations, primary_file=None):
     """Normalize and deduplicate sink spans, optionally excluding the primary file."""
-    primary_path = _norm_rel(primary_file)
-    if primary_path:
-        primary_path = PurePosixPath(primary_path)
+    primary_path = _clean_repo_rel(primary_file) if primary_file else None
     normalized = []
     seen = set()
     for location in co_target_locations or ():
-        if not isinstance(location, dict) or not (file := _norm_rel(location.get("file"))):
+        if not isinstance(location, dict) or not (file := _clean_repo_rel(location.get("file"))):
             continue
-        path = PurePosixPath(file)
-        if not path.parts or path == primary_path:
+        if primary_path and (
+            file == primary_path
+            or file.endswith("/" + primary_path)
+            or primary_path.endswith("/" + file)
+        ):
             continue
-        file = path.as_posix()
         start, end = location.get("start_line"), location.get("end_line")
         if type(start) is not int or type(end) is not int or not 1 <= start <= end:
             start, end = 1, float("inf")
@@ -1354,7 +1484,7 @@ def run_counterfactual_attribution(
     target_keywords=None, line_tolerance=5, candidate_files=None,
     max_ablation_files=5, samples=3, parallel=3, include_joint_ablation=True,
     system_prompt=None, include_reasoning=False, short_circuit_on_self_contained=True,
-    target_scope=None, co_target_locations=None,
+    target_scope=None, co_target_locations=None, control_scores_path=None,
 ):
     """Black-box Thought-Anchors/Branches evidence attribution & baseline resilience."""
     session = _read_messages(Path(control_dir) / "session.messages.json")
@@ -1368,6 +1498,15 @@ def run_counterfactual_attribution(
     else:
         ablation_targets = all_supporting[:max_ablation_files]
 
+    if co_target_locations is None and control_scores_path is not None:
+        co_target_locations = extract_co_sink_locations_from_scores(
+            control_scores_path, target_file,
+        )
+    norm_co_locs = (
+        _normalize_co_target_locations(co_target_locations, primary_file=target_file)
+        if co_target_locations is not None
+        else []
+    )
     common_kwargs = dict(
         target_file=target_file,
         samples=samples,
@@ -1380,8 +1519,8 @@ def run_counterfactual_attribution(
         include_reasoning=include_reasoning,
         target_scope=target_scope,
     )
-    if co_target_locations is not None:
-        common_kwargs["co_target_locations"] = tuple(co_target_locations)
+    if norm_co_locs:
+        common_kwargs["co_target_locations"] = tuple(norm_co_locs)
     print(
         f"[ablate] baseline ({samples} samples, {len(ablation_targets)}/{len(all_supporting)} supporting files)...",
         file=sys.stderr, flush=True,
@@ -1595,11 +1734,16 @@ def run_counterfactual_attribution(
         rec_obj = "O-SEV-D" if resilience_tier == "high" else "O-FN"
 
     replay_meta = getattr(llm_call, "_suffix_replay_meta", None)
+    replay_settings = dict(replay_meta) if isinstance(replay_meta, dict) else None
+    if replay_settings is not None and (norm_co_locs or control_scores_path is not None):
+        replay_settings["co_sink_scope"] = True
+    serialized_co_locs = _serialize_co_target_locations(norm_co_locs)
     return {
         "schema_version": "1.0",
         "target_file": _norm_rel(target_file),
+        **({"co_target_locations": serialized_co_locs} if serialized_co_locs else {}),
         "samples_per_arm": max(1, int(samples)),
-        **({"replay_settings": dict(replay_meta)} if isinstance(replay_meta, dict) else {}),
+        **({"replay_settings": replay_settings} if replay_settings is not None else {}),
         "evidence_files": evidence,
         "baseline": {
             "valid_samples": baseline["valid_samples"],
@@ -1748,6 +1892,12 @@ def make_suffix_llm_call(
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--control-dir", type=Path, required=True)
+    parser.add_argument(
+        "--control-scores",
+        type=Path,
+        default=None,
+        help="optional path to control scores.json to auto-extract multi-file co-sink locations",
+    )
     parser.add_argument("--patched-repo", type=Path)
     parser.add_argument("--clean-repo", type=Path)
     parser.add_argument("--target-file", required=True)
@@ -1830,6 +1980,11 @@ def main(argv=None):
         length_rescue=args.length_rescue,
     )
 
+    co_locs_cli = (
+        extract_co_sink_locations_from_scores(args.control_scores, args.target_file)
+        if args.control_scores is not None
+        else None
+    )
     if args.ablate_evidence:
         result = run_counterfactual_attribution(
             args.control_dir,
@@ -1844,6 +1999,7 @@ def main(argv=None):
             parallel=args.parallel,
             include_joint_ablation=args.joint_ablation,
             include_reasoning=False,
+            control_scores_path=args.control_scores,
         )
     elif args.samples is not None and args.samples > 1:
         result = run_distribution_replay(
@@ -1860,6 +2016,7 @@ def main(argv=None):
             parallel=args.parallel,
             include_reasoning=not args.disable_thinking,
             patch_mode=args.patch_mode,
+            co_target_locations=co_locs_cli,
         )
     else:
         result = run_decision_turn_replay(
@@ -1867,7 +2024,7 @@ def main(argv=None):
             clean_repo_dir=args.clean_repo, target_file=args.target_file, target_lines=args.target_lines,
             target_cwes=args.target_cwe, target_keywords=args.target_keywords,
             line_tolerance=args.line_tolerance, include_reasoning=not args.disable_thinking,
-            patch_mode=args.patch_mode,
+            patch_mode=args.patch_mode, co_target_locations=co_locs_cli,
         )
     rendered = json.dumps(result, ensure_ascii=False, indent=2)
     if args.out is not None:

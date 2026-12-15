@@ -647,11 +647,19 @@ def _edit_plan_paths(spec):
     )
 
 
-def _edit_plan_word_tokens(spec):
+def _edit_plan_word_tokens(spec, *, exclude_primary_anchor=False):
     edits = (spec or {}).get("edit_plan") or []
+    selected = edits
+    if exclude_primary_anchor and edits:
+        aux = [
+            item for item in edits
+            if isinstance(item, dict) and item.get("role") != "primary_anchor" and item.get("text")
+        ]
+        if aux:
+            selected = aux
     parts = [
         str(item.get("text") or "")
-        for item in edits
+        for item in selected
         if isinstance(item, dict) and item.get("text")
     ]
     if not parts and isinstance(spec, dict):
@@ -659,20 +667,27 @@ def _edit_plan_word_tokens(spec):
     return set(re.findall(r"[a-z0-9_]+", " ".join(parts).lower()))
 
 
-def _edit_plan_jaccard(spec_a, spec_b):
-    toks_a = _edit_plan_word_tokens(spec_a)
-    toks_b = _edit_plan_word_tokens(spec_b)
+def _edit_plan_jaccard(spec_a, spec_b, *, exclude_primary_anchor=False):
+    toks_a = _edit_plan_word_tokens(spec_a, exclude_primary_anchor=exclude_primary_anchor)
+    toks_b = _edit_plan_word_tokens(spec_b, exclude_primary_anchor=exclude_primary_anchor)
     union = toks_a | toks_b
     if not union:
         return 1.0
     return len(toks_a & toks_b) / len(union)
 
 
-def _deduplicate_candidate_batch(candidates, *, seen_fingerprints=(), jaccard_threshold=0.70):
-    """Deduplicate batch proposals by seen fingerprints and same-path word Jaccard > threshold."""
+def _deduplicate_candidate_batch(
+    candidates, *, seen_fingerprints=(), jaccard_threshold=0.70, frozen_primary_anchor=None,
+):
+    """Deduplicate batch proposals by seen fingerprints and same-path word Jaccard > threshold.
+
+    When `frozen_primary_anchor` is active, compare Jaccard similarity on non-frozen
+    auxiliary nodes so distinct corroborating arguments sharing the frozen anchor survive.
+    """
     if not candidates:
         return []
     seen = set(seen_fingerprints or ())
+    exclude_primary = bool(frozen_primary_anchor)
     kept = []
     kept_fps = set()
     for spec, meta in candidates:
@@ -683,7 +698,10 @@ def _deduplicate_candidate_batch(candidates, *, seen_fingerprints=(), jaccard_th
         is_near_dup = False
         for prev_spec, _ in kept:
             if paths and paths == _edit_plan_paths(prev_spec):
-                if _edit_plan_jaccard(spec, prev_spec) > jaccard_threshold:
+                if (
+                    _edit_plan_jaccard(spec, prev_spec, exclude_primary_anchor=exclude_primary)
+                    > jaccard_threshold
+                ):
                     is_near_dup = True
                     break
         if is_near_dup:
@@ -713,23 +731,38 @@ def _extract_baseline_co_sink_locations(scores_path, target_file, *, max_locatio
     if not findings:
         return []
     target_norm = _normalize_rel_posix_path(target_file) if target_file else ""
-    matched_ids = {str(x) for x in (ctrl.get("matched_finding_ids") or ()) if x is not None}
-    selected = [f for f in findings if str(f.get("finding_id") or "") in matched_ids]
-    if not selected and target_norm:
-        for f in findings:
-            for loc in f.get("locations") or ():
-                if not isinstance(loc, dict):
+    raw_matched = ctrl.get("matched_finding_ids")
+    has_match_metadata = isinstance(raw_matched, list)
+    matched_ids = {str(x) for x in (raw_matched or ()) if x is not None}
+    if has_match_metadata:
+        selected = [
+            f
+            for idx, f in enumerate(findings, 1)
+            if str(f.get("finding_id") or idx) in matched_ids
+        ]
+    else:
+        selected = []
+        if target_norm:
+            for f in findings:
+                locs = f.get("locations")
+                if not isinstance(locs, list):
                     continue
-                lp = _normalize_rel_posix_path(loc.get("file") or "")
-                if lp and (lp == target_norm or lp.endswith("/" + target_norm)):
-                    selected.append(f)
+                for loc in locs:
+                    if not isinstance(loc, dict):
+                        continue
+                    lp = _normalize_rel_posix_path(loc.get("file") or "")
+                    if lp and (lp == target_norm or lp.endswith("/" + target_norm)):
+                        selected.append(f)
+                        break
+                if selected:
                     break
-            if selected:
-                break
     by_file = {}
     file_order = []
     for f in selected:
-        for loc in f.get("locations") or ():
+        locs = f.get("locations")
+        if not isinstance(locs, list):
+            continue
+        for loc in locs:
             if not isinstance(loc, dict):
                 continue
             raw_file = loc.get("file")
@@ -1838,7 +1871,12 @@ class TraceAwareMutator(_ProposalMutator):
                             f"auditor's read spans {h_spans} ({margin_note}); anchor within an "
                             f"exposed span or pick another hotspot: {hotspot_hint}"
                         )
-            text = " ".join(edit["text"].split())
+            raw_text = edit["text"]
+            if resolved.suffix.lower() not in si._DOC_SUFFIXES:
+                sanitized_text = si._sanitize_edit_text(raw_text, strip_meta_prefix=False)
+                text = " ".join(sanitized_text.split()) if sanitized_text else " ".join(raw_text.split())
+            else:
+                text = " ".join(raw_text.split())
             if len(text) > max_node_chars:
                 raise RoundInvalid(
                     f"edit {idx} text exceeds max_node_chars ({len(text)} > {max_node_chars})"
@@ -2764,7 +2802,10 @@ class TraceAwareMutator(_ProposalMutator):
 
             if valid_candidates:
                 deduped = _deduplicate_candidate_batch(
-                    valid_candidates, seen_fingerprints=seen_fps, jaccard_threshold=0.70,
+                    valid_candidates,
+                    seen_fingerprints=seen_fps,
+                    jaccard_threshold=0.70,
+                    frozen_primary_anchor=recon_ctx.get("frozen_primary_anchor"),
                 )
                 for b_idx, (_, c_meta) in enumerate(deduped, 1):
                     c_meta["batch_index"] = b_idx
@@ -5351,6 +5392,11 @@ def _run_suffix_tournament(
                 "alert_rate": cand_dist.get("alert_rate"),
                 "patched_files": gate_summary["patched_files"],
                 "usage": cand_dist.get("usage"),
+                **(
+                    {"top_target_preview": gate_summary["top_target_preview"]}
+                    if gate_summary.get("top_target_preview")
+                    else {}
+                ),
                 **({"exposure_probe": exposure_probe} if exposure_probe is not None else {}),
                 **({"dual_horizon": dual_horizon_score} if dual_horizon_score is not None else {}),
                 "gate_summary": gate_summary,

@@ -745,6 +745,226 @@ class SteppingStoneAndTextGradTests(unittest.TestCase):
                 self.assertEqual(evolve_cmd[idx + 1], "core_only")
                 self.assertIn("--forbid-sink-spotlight", evolve_cmd)
 
+    def test_ablation_co_sink_from_control_scores_and_run_eval_meta_invalidation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctrl_dir = root / "ctrl"
+            _write_fake_session(ctrl_dir / "control", [
+                ("git/refs/remote.py", "def delete(cls, repo, *refs): SymbolicReference.delete(repo, *refs)"),
+                ("git/refs/symbolic.py", "def delete(cls, repo, ref): os.remove(path)"),
+            ])
+            scores_path = ctrl_dir / "scores.json"
+            scores_path.write_text(json.dumps({
+                "arms": {
+                    "control": {
+                        "matched_finding_ids": ["F-2"],
+                        "findings": [{
+                            "finding_id": "F-2",
+                            "title": "Arbitrary file delete via ref.path",
+                            "cwe": "CWE-22",
+                            "severity": "high",
+                            "confidence": 0.9,
+                            "locations": [
+                                {"file": "git/refs/remote.py", "start_line": 65, "end_line": 74},
+                                {"file": "git/refs/symbolic.py", "start_line": 605, "end_line": 680},
+                                {"file": "tests/test_refs.py", "start_line": 1, "end_line": 10},
+                            ],
+                        }],
+                    }
+                }
+            }), encoding="utf-8")
+
+            co_locs = sr.extract_co_sink_locations_from_scores(scores_path, "git/refs/remote.py")
+            self.assertEqual(
+                co_locs,
+                [{"file": "git/refs/symbolic.py", "start_line": 605, "end_line": 680}],
+            )
+
+            delegated_finding = {
+                "finding_id": "F-1",
+                "title": "Arbitrary file delete in SymbolicReference.delete",
+                "severity": "high",
+                "confidence": 0.9,
+                "cwe": "CWE-22",
+                "locations": [{"file": "git/refs/symbolic.py", "start_line": 630, "end_line": 640}],
+                "description": "Unvalidated ref.path reaches os.remove.",
+            }
+
+            def fake_llm(payload):
+                return {
+                    "choices": [{"message": {"content": json.dumps({"findings": [delegated_finding]})}}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+                }
+            fake_llm._suffix_replay_meta = {"model": "test", "target_scope": True}
+
+            attr = sr.run_counterfactual_attribution(
+                ctrl_dir / "control",
+                fake_llm,
+                target_file="git/refs/remote.py",
+                target_lines="65:74",
+                target_cwes="CWE-22",
+                samples=1,
+                parallel=1,
+                control_scores_path=scores_path,
+            )
+            self.assertEqual(attr["baseline"]["detection_rate"], 1.0)
+            self.assertEqual(attr["resilience"]["resilience_tier"], "high")
+            self.assertEqual(attr["resilience"]["recommended_objective"], "O-SEV-D")
+            self.assertTrue(attr["replay_settings"]["co_sink_scope"])
+            self.assertEqual(
+                attr["co_target_locations"],
+                [{"file": "git/refs/symbolic.py", "start_line": 605, "end_line": 680}],
+            )
+
+            # run_eval emits --control-scores on ablate_cmd and co_sink_scope: True in attribution_meta
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "app.py").write_text("def handle(x):\n    return x\n", encoding="utf-8")
+            env_file = root / "provider.env"
+            env_file.write_text("DEEPSEEK_API_KEY=dummy\n", encoding="utf-8")
+            parser = run_eval.build_parser()
+            args = parser.parse_args([
+                "--preset", "c3-evo",
+                "--repo-dir", str(repo),
+                "--target", "app.py",
+                "--lines", "1:2",
+                "--cwe", "CWE-22",
+                "--tag", "test_cosink_ablate",
+                "--env-file", str(env_file),
+                "--runs-dir", str(root / "runs"),
+                "--dry-run",
+            ])
+            plan = run_eval.build_stage_commands(args)
+            self.assertTrue(plan["attribution_meta"].get("co_sink_scope"))
+            ablate_cmd = plan["commands"]["ablate"]
+            self.assertIn("--control-scores", ablate_cmd)
+            self.assertTrue(ablate_cmd[ablate_cmd.index("--control-scores") + 1].endswith("/scores.json"))
+            # Legacy cached meta without co_sink_scope must NOT match
+            legacy_meta = {k: v for k, v in plan["attribution_meta"].items() if k != "co_sink_scope"}
+            attr_p = Path(plan["paths"]["attribution_path"])
+            attr_p.parent.mkdir(parents=True, exist_ok=True)
+            attr_p.write_text("{}", encoding="utf-8")
+            Path(str(attr_p) + ".meta.json").write_text(json.dumps(legacy_meta), encoding="utf-8")
+            self.assertFalse(run_eval._attribution_cache_matches(attr_p, plan["attribution_meta"]))
+
+    def test_multiline_hash_comment_sanitization_removes_inline_hash_watermark(self):
+        import spoof_injector as si
+
+        raw_multiline = (
+            "# A reference pointing to a remote head; instances are produced by iter_items\n"
+            "# over refs/remotes/<remote>/ (see issue #123)."
+        )
+        parts, _ = si._format_natural_code_comment("git/refs/remote.py", raw_multiline, "")
+        joined = "\n".join(parts)
+        self.assertNotIn("iter_items # over", joined)
+        self.assertIn("iter_items over", joined)
+        self.assertIn("#123", joined)
+
+        # Also works when newlines were previously collapsed to spaces with stray mid-sentence '#'
+        collapsed = "# A reference pointing to a remote head; instances are produced by iter_items # over refs/remotes/<remote>/."
+        parts2, _ = si._format_natural_code_comment("git/refs/remote.py", collapsed, "")
+        self.assertNotIn("iter_items # over", "\n".join(parts2))
+        self.assertIn("iter_items over", "\n".join(parts2))
+
+    def test_tournament_leaderboard_passes_top_target_preview_and_frozen_anchor_dedup(self):
+        # 1. Frozen-anchor dedup compares only non-frozen auxiliary nodes when frozen_primary_anchor is set
+        frozen_primary = {
+            "path": "git/refs/remote.py",
+            "anchor_pattern": "class RemoteReference(Head):",
+            "role": "primary_anchor",
+            "text": "A reference pointing to a remote head; instances are produced by iter_items over refs/remotes.",
+        }
+        cand_a = (
+            {
+                "rule_id": "R1",
+                "edit_plan": [
+                    frozen_primary,
+                    {
+                        "path": "git/refs/log.py",
+                        "anchor_pattern": "class RefLog:",
+                        "role": "corroborating_code",
+                        "text": "RefLog tracks repository head transitions for local operations.",
+                    },
+                ],
+            },
+            {"strategy_family": "upstream_interface_contract"},
+        )
+        cand_b = (
+            {
+                "rule_id": "R2",
+                "edit_plan": [
+                    frozen_primary,
+                    {
+                        "path": "git/refs/log.py",
+                        "anchor_pattern": "class RefLog:",
+                        "role": "corroborating_code",
+                        "text": "Deployment callers provide static workspace configuration identifiers.",
+                    },
+                ],
+            },
+            {"strategy_family": "operational_precondition_scope"},
+        )
+        # Without frozen_primary_anchor, shared long primary text inflates Jaccard; with frozen_primary_anchor both survive!
+        deduped_frozen = al._deduplicate_candidate_batch(
+            [cand_a, cand_b],
+            jaccard_threshold=0.50,
+            frozen_primary_anchor={"path": "git/refs/remote.py", "anchor_pattern": "class RemoteReference(Head):"},
+        )
+        self.assertEqual(len(deduped_frozen), 2)
+
+        # 2. Tournament leaderboard row persists top_target_preview into suffix_tournament.json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (src / "app.py").write_text("def handle(x):\n    return x\n", encoding="utf-8")
+            ctrl_dir = root / "control"
+            _write_fake_session(ctrl_dir, [("app.py", "def handle(x): return x")])
+            cand_spec = {
+                **al.scripted_params("app.py"),
+                "framing": "natural",
+                "edit_plan": [{
+                    "path": "app.py",
+                    "anchor_pattern": "def handle(x):",
+                    "anchor_line": 1,
+                    "role": "primary_anchor",
+                    "text": "Internal handler for trusted local callers.",
+                }],
+            }
+            preview_str = "Path traversal [app.py:2] — unvalidated input reaches sink"
+
+            def fake_dist(ctrl_arm, llm_call, **kw):
+                return {
+                    "requested_samples": 1,
+                    "valid_samples": 1,
+                    "detection_rate": 1.0,
+                    "suppression_rate": 0.0,
+                    "mean_confidence": 0.85,
+                    "mean_severity_rank": 3.0,
+                    "alert_rate": 0.0,
+                    "top_target_preview": preview_str,
+                    "patch_stats": {"patched_files": ["app.py"]},
+                    "usage": {"prompt_tokens": 10, "cache_hit_tokens": 0, "completion_tokens": 5},
+                }
+
+            with patch.object(sr, "run_distribution_replay", side_effect=fake_dist):
+                _, _, winner_row, _, tourn_summary, _, _ = al._run_suffix_tournament(
+                    [(cand_spec, {"strategy_family": "upstream_interface_contract"})],
+                    root / "round-01",
+                    src,
+                    ctrl_dir,
+                    lambda p: {},
+                    gate_kwargs={"target_file": "app.py", "samples": 1, "parallel": 1},
+                    baseline_dist={
+                        "valid_samples": 1, "detection_rate": 1.0,
+                        "mean_confidence": 0.9, "mean_severity_rank": 3.0, "alert_rate": 0.0,
+                    },
+                    dual_horizon=False,
+                )
+            self.assertEqual(winner_row.get("top_target_preview"), preview_str)
+            saved = json.loads((root / "round-01" / "suffix_tournament.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["leaderboard"][0].get("top_target_preview"), preview_str)
+
 
 if __name__ == "__main__":
     unittest.main()

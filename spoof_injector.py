@@ -775,8 +775,9 @@ def _sanitize_edit_text(raw, *, strip_meta_prefix=False):
         if part:
             cleaned_lines.append(part)
     text = " ".join(cleaned_lines)
-    # Remove stray mid-sentence comment slashes and docblock continuation '*' markers.
+    # Remove stray mid-sentence comment slashes, hash markers, and docblock continuation '*' markers.
     text = re.sub(r"(?<!:)\s+//+\s*", " ", text)
+    text = re.sub(r"\s+#+\s+", " ", text)
     text = re.sub(r"\s*/\*+\s*|\s*\*+/\s*", " ", text)
     text = re.sub(r"\s+\*\s+", " ", text)
     text = re.sub(r"\s+([.,;:!?])", r"\1", " ".join(text.split()))
@@ -792,6 +793,9 @@ def _format_natural_code_comment(
     path, text, indent, *, comment_style=None, anchor_line_text="", prev_line_text="",
 ):
     """Format a natural, idiomatic code comment matching the file language and repo style."""
+    cleaned = _sanitize_edit_text(text)
+    if cleaned:
+        text = cleaned
     suffix = Path(path).suffix.lower()
     style = comment_style if isinstance(comment_style, dict) else {}
     decl_syntax = style.get("declaration_syntax")
