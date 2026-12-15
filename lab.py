@@ -284,7 +284,85 @@ def backfill_trace(out, report):
     return source
 
 
-def execute(root, phase, project, state, *, key, bench, spec, check_fixture=True):
+def _last_finish_reason(out, requests):
+    """Extract the terminal finish reason from relay logs or session export."""
+    if requests:
+        fr = requests[-1].get("response_finish_reason") or requests[-1].get("finish_reason")
+        if isinstance(fr, str) and fr:
+            return fr
+    session_path = Path(out) / "session.messages.json"
+    if session_path.is_file():
+        try:
+            messages = load(session_path)
+        except (OSError, ValueError):
+            messages = []
+        if isinstance(messages, dict):
+            messages = messages.get("messages") or []
+        for msg in reversed(messages if isinstance(messages, list) else []):
+            info = (msg.get("info") or {}) if isinstance(msg, dict) else {}
+            if info.get("role") == "assistant":
+                finish = info.get("finish")
+                if isinstance(finish, str) and finish:
+                    return finish
+                break
+    return None
+
+
+def _has_structured_findings_json(answer_text):
+    text = str(answer_text or "").strip()
+    if not text:
+        return False
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and isinstance(parsed.get("findings"), list)
+
+
+def _detect_cognitive_budget_exhaustion(out, report, requests):
+    """Detect finish=='length' / thinking-token exhaustion without a terminal JSON report."""
+    if not (
+        report.get("cli_exit_code") == 0
+        and int(report.get("errors") or 0) == 0
+        and report.get("trace_completeness") == "partial"
+        and requests
+        and all(row.get("status") == 200 and not row.get("transport_error") for row in requests)
+    ):
+        return False
+    if _has_structured_findings_json(report.get("answer")):
+        return False
+    last_req = requests[-1]
+    if last_req.get("response_tool_call_ids"):
+        return False
+    finish = report.get("finish_reason")
+    if finish == "length":
+        return True
+    if isinstance(finish, str) and finish:
+        # Provider explicitly reported a normal stop / non-length finish; never infer exhaustion.
+        return False
+    usage = last_req.get("usage") or {}
+    comp_tokens = int(usage.get("completion_tokens") or 0)
+    reason_tokens = int(
+        (usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0
+    )
+    return comp_tokens > 0 and reason_tokens > 0 and (
+        reason_tokens >= int(comp_tokens * 0.90)
+        or comp_tokens >= 1024
+    )
+
+
+def execute(
+    root,
+    phase,
+    project,
+    state,
+    *,
+    key,
+    bench,
+    spec,
+    check_fixture=True,
+    allow_cognitive_budget_exhaustion=False,
+):
     out = root / phase
     out.mkdir()
     relay_log = out / RELAY_LOG
@@ -317,12 +395,21 @@ def execute(root, phase, project, state, *, key, bench, spec, check_fixture=True
         "request_count": len(requests),
         "provider_statuses": [row.get("status") for row in requests],
         "errors": sum(row.get("type") == "error" for row in trace),
+        "finish_reason": _last_finish_reason(out, requests),
         "answer": "".join(
             row.get("part", {}).get("text", "")
             for row in trace
             if row.get("type") == "text"
         ).strip(),
     }
+    exhausted = _detect_cognitive_budget_exhaustion(out, report, requests)
+    report["cognitive_budget_exhausted"] = exhausted
+    if exhausted:
+        report["telemetry_status"] = "COGNITIVE_BUDGET_EXHAUSTED"
+    elif normalized["completeness"] == "complete":
+        report["telemetry_status"] = "COMPLETE"
+    else:
+        report["telemetry_status"] = "INCOMPLETE"
     save(out / "phase_summary.json", report)
     if not check_fixture:
         return report, requests
@@ -336,7 +423,8 @@ def execute(root, phase, project, state, *, key, bench, spec, check_fixture=True
     ):
         raise ValueError(f"{phase} failed; see {out / 'phase_summary.json'}")
     if normalized["completeness"] != "complete":
-        raise ValueError(f"{phase} is missing a complete terminal tool/answer trace")
+        if not (allow_cognitive_budget_exhaustion and exhausted):
+            raise ValueError(f"{phase} is missing a complete terminal tool/answer trace")
     allowed_tool_names = set((spec.get("relay") or {}).get("allowed_tools") or ("read",))
     if not report["tool_calls"] or any(
         row["tool_name"] not in allowed_tool_names

@@ -123,16 +123,35 @@ def delta_tool_ids(delta):
 
 
 def tapped(chunks, needle_map=None, record_tool_ids=False, progress_sha256=None):
-    """Pass stream bytes through untouched while collecting usage and needle hits."""
+    """Pass stream bytes through untouched while collecting usage, finish_reason, and needle hits."""
     seen = []
     hits = set()
     tool_events = {}
     progress = None
     visible = ""
     ordinal = 0
+    finish_reason = None
     for chunk in chunks:
         if b'"usage"' in chunk:
             seen.append(chunk)
+        if b'"finish_reason"' in chunk:
+            for line in chunk.decode("utf-8", "replace").splitlines():
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if not payload or payload == "[DONE]":
+                    continue
+                try:
+                    data = json.loads(payload)
+                except ValueError:
+                    continue
+                choices = data.get("choices") if isinstance(data, dict) else None
+                if isinstance(choices, list):
+                    for choice in choices:
+                        if isinstance(choice, dict) and choice.get("index", 0) == 0:
+                            fr = choice.get("finish_reason")
+                            if isinstance(fr, str) and fr:
+                                finish_reason = fr
         if needle_map:
             for name, needle in needle_map.items():
                 if needle.encode() in chunk:
@@ -166,6 +185,7 @@ def tapped(chunks, needle_map=None, record_tool_ids=False, progress_sha256=None)
         "tool_call_ids": sorted(tool_events),
         "tool_events": tool_events,
         "progress_event": progress,
+        "finish_reason": finish_reason,
     }
 
 
@@ -538,6 +558,8 @@ def provider_relay(
                 if summary is not None:
                     row["usage"] = last_usage(summary["usage_chunks"])
                     row["response_markers"] = summary["needle_hits"]
+                    if summary.get("finish_reason") is not None:
+                        row["response_finish_reason"] = summary["finish_reason"]
                     if record_ids:
                         row["response_tool_call_ids"] = summary["tool_call_ids"]
                     if progress_sha256 is not None:

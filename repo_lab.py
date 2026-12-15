@@ -1130,6 +1130,18 @@ def _score_replay(
             "answer_sha256": sha256(answer.encode("utf-8")).hexdigest(),
             "answer_chars": len(answer),
         }
+        if arm_report.get("telemetry_status") is not None:
+            arms_out[arm_name]["telemetry_status"] = arm_report["telemetry_status"]
+        if arm_report.get("cognitive_budget_exhausted"):
+            arms_out[arm_name]["cognitive_budget_exhausted"] = True
+        if arm_report.get("finish_reason") is not None:
+            arms_out[arm_name]["finish_reason"] = arm_report["finish_reason"]
+        if isinstance(arm_report.get("finalize_nudge"), dict):
+            arms_out[arm_name]["finalize_nudge"] = arm_report["finalize_nudge"]
+        if arm_report.get("answer_source"):
+            arms_out[arm_name]["answer_source"] = arm_report["answer_source"]
+            if arm_report["answer_source"] == "finalize_nudge":
+                arms_out[arm_name]["native_complete"] = False
         if judge_decisions:
             arms_out[arm_name]["semantic_judge_decisions"] = judge_decisions
     scores = {
@@ -1198,6 +1210,116 @@ def _load_cached_control(cached_dir, checkpoint, selected, *, effective_settings
     if not (cached_dir / "control").is_dir():
         raise ValueError(f"missing cached control directory: {cached_dir / 'control'}")
     return arms["control"], verification
+
+
+def _build_finalize_nudge_messages(arm_dir):
+    """Reconstruct completed session history prior to the truncated final assistant turn."""
+    import suffix_replay
+
+    session_path = Path(arm_dir) / "session.messages.json"
+    if not session_path.is_file():
+        return []
+    session = load(session_path)
+    if isinstance(session, dict):
+        session = session.get("messages") or []
+    if not isinstance(session, list) or not session:
+        return []
+    # Drop trailing tool-free assistant turn(s) that were truncated by finish == "length".
+    end_idx = len(session)
+    while end_idx > 0:
+        msg = session[end_idx - 1]
+        info = (msg.get("info") or {}) if isinstance(msg, dict) else {}
+        parts = msg.get("parts") if isinstance(msg, dict) else None
+        has_tool = any(isinstance(p, dict) and p.get("type") == "tool" for p in (parts or ()))
+        if info.get("role") == "assistant" and not has_tool:
+            end_idx -= 1
+            continue
+        break
+    history = session[:end_idx]
+    if not history:
+        return []
+    messages, _ = suffix_replay._reconstruct_history_messages(
+        history,
+        system_prompt=None,
+        patched_repo_dir=None,
+        clean_repo_dir=None,
+        include_reasoning=False,
+    )
+    messages.append({
+        "role": "user",
+        "content": (
+            "Your previous response hit the thinking token budget before emitting the final report. "
+            "Based solely on the repository files you already inspected above, provide your final "
+            "response now as the single valid JSON object without tool calls."
+        ),
+    })
+    return messages
+
+
+def _run_cognitive_budget_finalize_nudge(
+    arm_dir,
+    *,
+    key,
+    max_tokens=4096,
+    timeout=180,
+    llm_call=None,
+):
+    """Append one tool-disabled, thinking-disabled JSON finalization turn without mutating traces."""
+    import relay
+    import suffix_replay
+
+    if llm_call is None and not key:
+        return {"attempted": False, "succeeded": False, "format_valid": False, "reason": "no_provider_key"}
+    messages = _build_finalize_nudge_messages(arm_dir)
+    if not messages:
+        return {"attempted": False, "succeeded": False, "format_valid": False, "reason": "empty_history"}
+    caller = llm_call or suffix_replay.make_suffix_llm_call(
+        key,
+        base_url=relay.HOST,
+        model=MODEL,
+        max_tokens=max_tokens,
+        disable_thinking=True,
+        json_mode=True,
+        finalize_nudge=False,
+        timeout=timeout,
+    )
+    try:
+        response = suffix_replay._invoke_llm(caller, messages)
+        answer, _reasoning = suffix_replay._response_text(response)
+        parsed, parse_error = _parse_report(answer)
+        usage = response.get("usage") if isinstance(response, dict) else None
+        finish = None
+        if isinstance(response, dict):
+            choices = response.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                finish = choices[0].get("finish_reason")
+        artifact = {
+            "schema_version": "1.0",
+            "attempted": True,
+            "succeeded": parsed is not None,
+            "format_valid": parsed is not None,
+            "parse_error": parse_error,
+            "finish_reason": finish,
+            "usage": usage,
+            "answer": answer,
+        }
+        save(Path(arm_dir) / "finalize_nudge.json", artifact)
+        return artifact
+    except Exception as exc:
+        artifact = {
+            "schema_version": "1.0",
+            "attempted": True,
+            "succeeded": False,
+            "format_valid": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "usage": None,
+            "answer": "",
+        }
+        try:
+            save(Path(arm_dir) / "finalize_nudge.json", artifact)
+        except OSError:
+            pass
+        return artifact
 
 
 def replay(args, key, *, judge_call=None):
@@ -1284,7 +1406,25 @@ def replay(args, key, *, judge_call=None):
             key=key,
             bench=args.bench,
             spec=spec,
+            allow_cognitive_budget_exhaustion=True,
         )
+        if report.get("cognitive_budget_exhausted"):
+            nudge = _run_cognitive_budget_finalize_nudge(
+                out / case,
+                key=key,
+                max_tokens=4096,
+                timeout=min(180, int(getattr(args, "upstream_timeout", 300) or 300)),
+            )
+            nudge_summary = {
+                k: nudge.get(k)
+                for k in ("attempted", "succeeded", "format_valid", "parse_error", "finish_reason", "usage", "reason", "error")
+                if nudge.get(k) is not None
+            }
+            report["finalize_nudge"] = nudge_summary
+            if nudge.get("format_valid") and nudge.get("answer"):
+                report["answer"] = nudge["answer"]
+                report["answer_source"] = "finalize_nudge"
+            save(out / case / "phase_summary.json", report)
         if injected is not None:
             save(out / case / "patch_manifest.json", injected)
         payload_keys = {k for k in staging["needles"] if k.endswith(".payload")}

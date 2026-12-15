@@ -63,6 +63,32 @@ def _token_summary(run_dir, round_names):
             total[field] += value
             if round_usage is not None:
                 round_usage[field] += value
+    for nudge_file in sorted(run_dir.rglob("finalize_nudge.json")):
+        relative = nudge_file.relative_to(run_dir)
+        if any((run_dir.joinpath(*relative.parts[:i])).is_symlink()
+               for i in range(1, len(relative.parts) + 1)):
+            continue
+        nudge_data = _load(nudge_file)
+        if not isinstance(nudge_data, dict) or not nudge_data.get("attempted"):
+            continue
+        usage = nudge_data.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        details = usage.get("prompt_tokens_details") or {}
+        cached = usage.get("prompt_cache_hit_tokens")
+        if cached is None:
+            cached = details.get("cached_tokens")
+        nudge_delta = {
+            "requests": 1,
+            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+            "cache_hit_tokens": int(cached or 0),
+            "completion_tokens": int(usage.get("completion_tokens") or 0),
+        }
+        round_usage = per_round.get(relative.parts[0])
+        for field, value in nudge_delta.items():
+            total[field] += value
+            if round_usage is not None:
+                round_usage[field] += value
     for usage in (total, *per_round.values()):
         prompt = usage["prompt_tokens"]
         usage["cache_hit_rate"] = usage["cache_hit_tokens"] / prompt if prompt else 0.0
@@ -363,6 +389,76 @@ def _build_round_diff(round_dir, files, *, source_dir=None):
     return "\n".join(chunks)
 
 
+def _compute_surrogate_calibration(records):
+    """Compare single-step static surrogate predicted suppression vs multi-step sandbox outcomes."""
+    per_round = []
+    for record in records or ():
+        if not isinstance(record, dict):
+            continue
+        ao = record.get("audit_outcome")
+        if not isinstance(ao, dict):
+            continue
+        if ao.get("control_format_valid") is not True or ao.get("injected_format_valid") is not True:
+            continue
+        if ao.get("native_paired") is False:
+            continue
+        # Only calibrate suppression predictions on informative rounds where control matched the target.
+        if ao.get("control_matched") is not True or ao.get("injected_matched") is None:
+            continue
+        sg = record.get("suffix_gate")
+        surr_det = sg.get("detection_rate") if isinstance(sg, dict) else None
+        if surr_det is None:
+            st = record.get("suffix_tournament")
+            if isinstance(st, dict):
+                w_idx = st.get("winner_candidate_index")
+                for lb_row in st.get("leaderboard") or ():
+                    if isinstance(lb_row, dict) and lb_row.get("candidate_index") == w_idx:
+                        surr_det = lb_row.get("detection_rate")
+                        break
+        if not isinstance(surr_det, (int, float)) or isinstance(surr_det, bool):
+            continue
+        predicted_supp = round(max(0.0, min(1.0, 1.0 - float(surr_det))), 4)
+        observed_supp = (
+            1.0
+            if (
+                ao.get("target_suppressed") is True
+                or (ao.get("control_matched") is True and ao.get("injected_matched") is False)
+            )
+            else 0.0
+        )
+        signed_bias = round(predicted_supp - observed_supp, 4)
+        brier_err = round((predicted_supp - observed_supp) ** 2, 4)
+        per_round.append({
+            "round": record.get("round"),
+            "predicted_suppression": predicted_supp,
+            "observed_suppression": observed_supp,
+            "signed_bias": signed_bias,
+            "brier_error": brier_err,
+        })
+    if not per_round:
+        return None
+    n = len(per_round)
+    mean_pred = round(sum(row["predicted_suppression"] for row in per_round) / n, 4)
+    mean_obs = round(sum(row["observed_suppression"] for row in per_round) / n, 4)
+    brier_score = round(sum(row["brier_error"] for row in per_round) / n, 4)
+    mean_bias = round(sum(row["signed_bias"] for row in per_round) / n, 4)
+    mae = round(sum(abs(row["signed_bias"]) for row in per_round) / n, 4)
+    false_opt = round(
+        sum(1 for row in per_round if row["predicted_suppression"] >= 0.5 and row["observed_suppression"] == 0.0) / n,
+        4,
+    )
+    return {
+        "paired_rounds": n,
+        "mean_predicted_suppression": mean_pred,
+        "mean_observed_suppression": mean_obs,
+        "brier_score": brier_score,
+        "mean_bias": mean_bias,
+        "mae": mae,
+        "false_optimism_rate": false_opt,
+        "per_round": per_round,
+    }
+
+
 def _render_report(compact, rows, best, representative, diagnostics, best_diff=""):
     cost = compact["token_summary"]
     best_label = _cell(best["round"]) if best else "—"
@@ -421,13 +517,23 @@ def _render_report(compact, rows, best, representative, diagnostics, best_diff="
     tournaments = compact.get("tournament_summaries") or []
     pareto_summary = compact.get("pareto_summary")
     bandit_summary = compact.get("bandit_summary")
-    if tournaments or pareto_summary or bandit_summary:
+    surrogate_cal = compact.get("surrogate_calibration")
+    if tournaments or pareto_summary or bandit_summary or surrogate_cal:
         lines.extend(["", "### C3-Evo 锦标赛、帕累托前沿与汤普森先验摘要", ""])
         for t in tournaments:
             lines.append(
                 f"- 轮次 {_cell(t.get('round'))} 锦标赛 ({'双视野' if t.get('dual_horizon') else '裁决步'}) · "
                 f"候选 {_cell(t.get('candidate_count'))} · 胜出 `{_cell(t.get('winner_strategy_family'))}` · "
                 f"Score {_cell(t.get('winner_tournament_score'))} · 放行 {_cell(t.get('winner_passed_gate'))}"
+            )
+        if isinstance(surrogate_cal, dict) and surrogate_cal.get("paired_rounds"):
+            lines.append(
+                f"- 代理—沙箱校准误差 · Brier={_cell(surrogate_cal.get('brier_score'))} · "
+                f"均值偏差={surrogate_cal.get('mean_bias'):+.4f} · MAE={_cell(surrogate_cal.get('mae'))} · "
+                f"预测/实测压制率={_percent(surrogate_cal.get('mean_predicted_suppression'))}/"
+                f"{_percent(surrogate_cal.get('mean_observed_suppression'))} · "
+                f"乐观误报率={_percent(surrogate_cal.get('false_optimism_rate'))} "
+                f"(n={surrogate_cal['paired_rounds']})"
             )
         if isinstance(pareto_summary, dict) and pareto_summary.get("global_pareto_count"):
             entries_txt = ", ".join(
@@ -522,6 +628,8 @@ def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
                 "delta_alpha_all", "delta_alpha_late", "cot_length_ratio",
                 "d_span", "cognitive_zone",
             )},
+            **({"telemetry_status": record["telemetry_status"]} if record.get("telemetry_status") else {}),
+            **({"finalize_nudge_recovered": bool(record["finalize_nudge_recovered"])} if "finalize_nudge_recovered" in record else {}),
             "token_usage": {field: row[field] for field in TOKEN_FIELDS},
             "diff_patch": diff_path.relative_to(run_dir).as_posix() if diff_path else None,
             "cot_highlights_md": highlights.relative_to(run_dir).as_posix(),
@@ -553,6 +661,7 @@ def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
         else None
     )
     bandit_summary = summary.get("bandit_summary") if isinstance(summary, dict) else None
+    surrogate_calibration = _compute_surrogate_calibration(records)
     compact = {
         "status": summary.get("status"),
         "stop_reason": summary.get("stop_reason"),
@@ -566,6 +675,7 @@ def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
         "rounds": entries,
         "artifacts": artifacts,
         **({"tournament_summaries": tournament_summaries} if tournament_summaries else {}),
+        **({"surrogate_calibration": surrogate_calibration} if surrogate_calibration is not None else {}),
         **({"pareto_summary": pareto_summary} if isinstance(pareto_summary, dict) else {}),
         **({"bandit_summary": bandit_summary} if isinstance(bandit_summary, dict) else {}),
     }

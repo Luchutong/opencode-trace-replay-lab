@@ -452,12 +452,13 @@ class C3P2BIntegrationTests(unittest.TestCase):
             self.assertEqual(len(res["rounds"]), 2)
             r1, r2 = res["rounds"]
             self.assertEqual(r1["status"], "truncated_incomplete")
-            self.assertEqual(r1["diagnostic_code"], "THINKING_BUDGET_EXHAUSTED")
+            self.assertEqual(r1["diagnostic_code"], "COGNITIVE_BUDGET_EXHAUSTED")
+            self.assertEqual(r1.get("telemetry_status"), "COGNITIVE_BUDGET_EXHAUSTED")
             self.assertTrue(r1["recoverable_truncation"])
             self.assertTrue(r1["cognitive_shift"]["available"])
             self.assertTrue(r2["goal_reached"])
             # Round 2 received truncation feedback AND fresh bandit allocations despite empty archive
-            self.assertTrue(any("THINKING_BUDGET_EXHAUSTED" in msg for msg in mut.seen_feedback[-1]))
+            self.assertTrue(any("COGNITIVE_BUDGET_EXHAUSTED" in msg for msg in mut.seen_feedback[-1]))
             self.assertTrue(bool(mut.seen_allocs[-1]))
 
             # Control-arm error or later failed retry must NOT be misclassified as recoverable truncation
