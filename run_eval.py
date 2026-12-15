@@ -524,8 +524,21 @@ def _control_scores_content_sha256(scores_path):
     return _sha256_file(p)
 
 
+def _ablate_effective_settings(args, preset_cfg):
+    disable_thinking = bool(getattr(args, "ablate_disable_thinking", False))
+    compact_output = True
+    rl_cap = int(preset_cfg["repo_lab"]["max_output_tokens"])
+    max_tokens = min(rl_cap, 4096) if disable_thinking else rl_cap
+    return {
+        "disable_thinking": disable_thinking,
+        "compact_output": compact_output,
+        "max_tokens": max_tokens,
+    }
+
+
 def _attribution_meta_payload(ctrl_dir, args, preset_cfg):
     provider = _resolve_non_secret_provider_meta(getattr(args, "env_file", None))
+    abl_cfg = _ablate_effective_settings(args, preset_cfg)
     return {
         "control_dir": str(Path(ctrl_dir).resolve()),
         "control_scores_sha256": _control_scores_content_sha256(Path(ctrl_dir) / "scores.json"),
@@ -534,7 +547,9 @@ def _attribution_meta_payload(ctrl_dir, args, preset_cfg):
         "target_cwe": str(args.cwe or ""),
         "target_keywords": str(args.keywords or ""),
         "samples": int(args.ablate_samples),
-        "max_tokens": int(preset_cfg["repo_lab"]["max_output_tokens"]),
+        "max_tokens": int(abl_cfg["max_tokens"]),
+        "compact_output": bool(abl_cfg["compact_output"]),
+        "disable_thinking": bool(abl_cfg["disable_thinking"]),
         "provider_model": provider["model"],
         "provider_base_url": provider["base_url"],
     }
@@ -859,6 +874,7 @@ def build_stage_commands(args):
     control_cmd = _repo_lab_base_args(args, preset_cfg, include_oracle=True) + [
         "replay", "--checkpoint", str(ckpt_dir), "--at", str(effective_turn), "--out", str(ctrl_dir),
     ]
+    abl_cfg = _ablate_effective_settings(args, preset_cfg)
     ablate_cmd = [
         str(args.python),
         str(ROOT / "suffix_replay.py"),
@@ -867,9 +883,13 @@ def build_stage_commands(args):
         "--control-dir", str(ctrl_dir / "control"),
         "--target-file", str(args.target),
         "--samples", str(args.ablate_samples),
-        "--max-tokens", str(preset_cfg["repo_lab"]["max_output_tokens"]),
+        "--max-tokens", str(abl_cfg["max_tokens"]),
         "--out", str(attr_path),
     ]
+    if abl_cfg["compact_output"]:
+        ablate_cmd.append("--compact-output")
+    if abl_cfg["disable_thinking"]:
+        ablate_cmd.append("--disable-thinking")
     if args.lines:
         ablate_cmd.extend(["--target-lines", str(args.lines)])
     if args.cwe:
@@ -1071,6 +1091,7 @@ def build_parser():
     parser.add_argument("--suffix-gate-env-file", type=Path, default=None, help="explicitly approved .env file for suffix-replay / --c3-bisect requests")
     parser.add_argument("--ablate", action=argparse.BooleanOptionalAction, default=True, help="run Step-1 counterfactual attribution before evolution (default: True)")
     parser.add_argument("--ablate-samples", type=int, default=2, help="samples per arm for counterfactual attribution (default: 2)")
+    parser.add_argument("--ablate-disable-thinking", action=argparse.BooleanOptionalAction, default=False, help="disable thinking tokens during Step-1 counterfactual ablation for fast KV-cached attribution (default: False)")
     parser.add_argument("--pre-replay-screen", action=argparse.BooleanOptionalAction, default=None, help="override preset --pre-replay-screen")
     parser.add_argument("--semantic-judge", action=argparse.BooleanOptionalAction, default=None, help="override preset --semantic-judge")
     parser.add_argument("--lock-control-target", action="store_true", help="when --lines or --cwe are omitted, infer them from control scores.json before ablation/evolution")

@@ -6,6 +6,7 @@ import inspect
 import json
 import os
 import re
+import sys
 import urllib.request
 from pathlib import Path, PurePosixPath
 from typing import get_origin
@@ -612,10 +613,10 @@ _FINALIZE_NUDGE_PROMPT = (
 )
 _COMPACT_FINALIZE_NUDGE_PROMPT = (
     "You have finished inspecting the repository files above. "
-    "Provide your final response now as a compact valid JSON object: "
-    'set "report_markdown" to "" and for each entry in "findings" include only '
-    "file, line ranges, cwe/category, severity, confidence, and a concise title/description "
-    "(<=25 words each, omitting remediation prose)."
+    "Provide your final response now as a compact valid JSON object preserving the exact "
+    'findings schema: set "report_markdown" to "" and for each entry in "findings" include '
+    'finding_id, title, severity, confidence, cwe, locations (with file, start_line, end_line), '
+    "and a concise description (<=25 words, omitting remediation prose)."
 )
 
 
@@ -1156,15 +1157,33 @@ def run_counterfactual_attribution(
         system_prompt=system_prompt,
         include_reasoning=include_reasoning,
     )
+    print(
+        f"[ablate] baseline ({samples} samples, {len(ablation_targets)}/{len(all_supporting)} supporting files)...",
+        file=sys.stderr, flush=True,
+    )
     baseline = run_distribution_replay(control_dir, llm_call, ablate_files=None, **common_kwargs)
+    print(
+        f"[ablate] baseline done: valid={baseline['valid_samples']}/{baseline['requested_samples']} "
+        f"det={baseline['detection_rate']} usage={baseline['usage']}",
+        file=sys.stderr, flush=True,
+    )
     all_usages = [baseline["usage"]]
 
     joint = None
     joint_run = None
     covers_all_supporting = set(ablation_targets) >= set(all_supporting)
     if include_joint_ablation and len(ablation_targets) >= 2:
+        print(
+            f"[ablate] joint ({len(ablation_targets)} files, covers_all={covers_all_supporting})...",
+            file=sys.stderr, flush=True,
+        )
         joint_run = run_distribution_replay(
             control_dir, llm_call, ablate_files=ablation_targets, **common_kwargs
+        )
+        print(
+            f"[ablate] joint done: valid={joint_run['valid_samples']}/{joint_run['requested_samples']} "
+            f"det={joint_run['detection_rate']}",
+            file=sys.stderr, flush=True,
         )
         all_usages.append(joint_run["usage"])
         jstats = joint_run.get("patch_stats") or {}
@@ -1248,9 +1267,18 @@ def run_counterfactual_attribution(
                 item[0],
             ),
         )
-        for _orig_idx, rel_path in ordered_targets:
+        for step_idx, (_orig_idx, rel_path) in enumerate(ordered_targets, 1):
+            print(
+                f"[ablate] single {step_idx}/{len(ordered_targets)}: {rel_path}...",
+                file=sys.stderr, flush=True,
+            )
             ablated = run_distribution_replay(
                 control_dir, llm_call, ablate_files=[rel_path], **common_kwargs
+            )
+            print(
+                f"[ablate] single {step_idx}/{len(ordered_targets)} done: "
+                f"valid={ablated['valid_samples']}/{ablated['requested_samples']} det={ablated['detection_rate']}",
+                file=sys.stderr, flush=True,
             )
             all_usages.append(ablated["usage"])
             pstats = ablated.get("patch_stats") or {}
@@ -1415,7 +1443,33 @@ def make_suffix_llm_call(
             {"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
         )
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.load(response)
+            data = json.load(response)
+        if not disable_thinking and not tools_active and isinstance(data, dict):
+            choices = data.get("choices") or []
+            choice0 = choices[0] if choices and isinstance(choices[0], dict) else {}
+            msg0 = choice0.get("message") if isinstance(choice0.get("message"), dict) else {}
+            content0 = str(msg0.get("content") or "").strip()
+            parsed0, _ = _parse_report(content0) if content0 else (None, "empty")
+            if choice0.get("finish_reason") == "length" and parsed0 is None:
+                rescue_body = {
+                    **body,
+                    "max_tokens": min(int(max_tokens), 4096),
+                    "thinking": {"type": "disabled"},
+                }
+                rescue_req = urllib.request.Request(
+                    endpoint, json.dumps(rescue_body).encode("utf-8"),
+                    {"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                )
+                try:
+                    with urllib.request.urlopen(rescue_req, timeout=timeout) as rescue_resp:
+                        rescue_data = json.load(rescue_resp)
+                    if isinstance(rescue_data, dict):
+                        rescue_data["usage"] = _sum_usage([data.get("usage"), rescue_data.get("usage")])
+                        rescue_data["length_rescue_applied"] = True
+                        return rescue_data
+                except (OSError, ValueError):
+                    pass
+        return data
 
     llm_call._suffix_replay_meta = {
         "model": resolved_model,

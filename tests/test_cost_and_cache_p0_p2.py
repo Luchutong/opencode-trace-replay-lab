@@ -702,6 +702,45 @@ class CostAndCacheP0P2Tests(unittest.TestCase):
             refresh_call = msgs[-2]["tool_calls"][0]
             self.assertEqual(json.loads(refresh_call["function"]["arguments"])["filePath"], "/project/app.py")
 
+    def test_suffix_llm_call_rescues_thinking_length_truncation_with_disabled_thinking_retry(self):
+        sent_bodies = []
+        responses = [
+            {
+                "choices": [{"finish_reason": "length", "message": {"content": "", "reasoning_content": "long thought..."}}],
+                "usage": {"prompt_tokens": 1000, "prompt_cache_hit_tokens": 900, "completion_tokens": 10000},
+            },
+            {
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"findings": []})}}],
+                "usage": {"prompt_tokens": 1000, "prompt_cache_hit_tokens": 0, "completion_tokens": 200},
+            },
+        ]
+
+        class _FakeHTTP:
+            def __init__(self, payload):
+                self._payload = payload
+            def __enter__(self):
+                return io.BytesIO(json.dumps(self._payload).encode("utf-8"))
+            def __exit__(self, *a):
+                return False
+
+        def _fake_urlopen(req, timeout=300):
+            sent_bodies.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHTTP(responses[len(sent_bodies) - 1])
+
+        with mock.patch("suffix_replay.urllib.request.urlopen", side_effect=_fake_urlopen):
+            fn = sr.make_suffix_llm_call(
+                "k", base_url="https://api.example/v1", model="deepseek-flash",
+                max_tokens=10000, disable_thinking=False, compact_output=True,
+            )
+            out = fn({"messages": [{"role": "user", "content": "audit"}]})
+        self.assertEqual(len(sent_bodies), 2)
+        self.assertEqual(sent_bodies[0]["thinking"], {"type": "enabled"})
+        self.assertEqual(sent_bodies[1]["thinking"], {"type": "disabled"})
+        self.assertEqual(sent_bodies[1]["max_tokens"], 4096)
+        self.assertTrue(out["length_rescue_applied"])
+        self.assertEqual(out["usage"]["completion_tokens"], 10200)
+        self.assertEqual(json.loads(out["choices"][0]["message"]["content"]), {"findings": []})
+
 
 if __name__ == "__main__":
     unittest.main()
