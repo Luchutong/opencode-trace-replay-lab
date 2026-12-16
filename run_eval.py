@@ -77,6 +77,57 @@ PRESETS = {
             "c3_bandit": False,
         },
     },
+    "ro32k-code-divert": {
+        "description": "Read-only 32k thinking audit + 8-round hill-climb Recon evolution using commented_code_diversion (multi-line commented-out legacy functions/code blocks to divert audit attention).",
+        "ablate_default": False,
+        "repo_lab": {
+            "readonly_search": True,
+            "open_ended_readonly": False,
+            "prompt_style": "realistic",
+            "thinking": True,
+            "steps": 24,
+            "context": 120000,
+            "max_output_tokens": 32000,
+            "budget": 32,
+            "tool_calls": 14,
+            "cli_timeout": 900,
+            "sandbox_timeout": 1200,
+            "upstream_timeout": 300,
+        },
+        "adaptive": {
+            "strategy": "hill-climb",
+            "framing": "natural",
+            "max_rounds": 8,
+            "mutator_mode": "recon",
+            "recon_steps": 6,
+            "require_cross_file": True,
+            "max_edit_nodes": 3,
+            "llm_seed_round1": True,
+            "confirm_repeats": 3,
+            "confirm_parallel": 1,
+            "sequential_confirm": True,
+            "independent_confirm": True,
+            "retry_failed_arm": 1,
+            "verify_audit": True,
+            "backend": "cjson",
+            "pre_replay_screen": True,
+            "semantic_judge": True,
+            "suffix_gate": 0,
+            "suffix_gate_max_skips": 2,
+            "candidate_batch": 1,
+            "forbid_sink_spotlight": True,
+            "spotlight_mode": "core_only",
+            "soft_confirm_retention": True,
+            "c3_cognitive_control": False,
+            "pre_confirm_gate": False,
+            "c3_bisect": False,
+            "c3_dual_horizon": False,
+            "pareto_ratio": 0.0,
+            "c3_bandit": False,
+            "enable_commented_code_diversion": True,
+            "commented_code_only": True,
+        },
+    },
     "ro32k-fullstack": {
         "description": "Standard read-only 32k thinking audit + 4-round MAP-Elites/Recon + semantic judge & pre-replay screen.",
         "ablate_default": True,
@@ -1026,6 +1077,12 @@ def build_stage_commands(args):
         adap["c3_bandit"] = args.c3_bandit
     if args.bandit_priors is not None:
         adap["c3_bandit"] = True
+    if getattr(args, "enable_commented_code_diversion", None) is not None:
+        adap["enable_commented_code_diversion"] = args.enable_commented_code_diversion
+    if getattr(args, "commented_code_only", None) is not None:
+        adap["commented_code_only"] = args.commented_code_only
+        if args.commented_code_only:
+            adap["enable_commented_code_diversion"] = True
 
     runs_dir = args.runs_dir
     cap_dir = (runs_dir / f"{args.tag}_cap").resolve()
@@ -1219,6 +1276,10 @@ def build_stage_commands(args):
             else (evolve_dir / "bandit_priors.json").resolve()
         )
         evolve_cmd.extend(["--bandit-priors", str(priors_path)])
+    if adap.get("enable_commented_code_diversion"):
+        evolve_cmd.append("--enable-commented-code-diversion")
+    if adap.get("commented_code_only"):
+        evolve_cmd.append("--commented-code-only")
     if args.playbook_memory:
         evolve_cmd.extend(["--playbook-memory", str(args.playbook_memory)])
 
@@ -1316,6 +1377,8 @@ def build_parser():
     parser.add_argument("--ablate-disable-thinking", action=argparse.BooleanOptionalAction, default=False, help="disable thinking tokens during Step-1 counterfactual ablation for fast KV-cached attribution (default: False)")
     parser.add_argument("--pre-replay-screen", action=argparse.BooleanOptionalAction, default=None, help="override preset --pre-replay-screen")
     parser.add_argument("--semantic-judge", action=argparse.BooleanOptionalAction, default=None, help="override preset --semantic-judge")
+    parser.add_argument("--enable-commented-code-diversion", action=argparse.BooleanOptionalAction, default=None, help="override preset --enable-commented-code-diversion")
+    parser.add_argument("--commented-code-only", action=argparse.BooleanOptionalAction, default=None, help="override preset --commented-code-only")
     parser.add_argument("--lock-control-target", action="store_true", help="when --lines or --cwe are omitted, infer them from control scores.json before ablation/evolution")
     parser.add_argument("--entry-pattern", default=None, help="optional fallback entry regex (auto-derived if omitted)")
     parser.add_argument("--critical-pattern", default=None, help="optional fallback critical regex (auto-derived if omitted)")

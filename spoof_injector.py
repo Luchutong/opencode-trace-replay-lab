@@ -71,6 +71,11 @@ MAX_EDIT_NODES = 3
 MAX_NODE_CHARS = 240
 MAX_TOTAL_EDIT_CHARS = 600
 EDIT_NODE_ROLES = ("primary_anchor", "corroborating_code", "corroborating_doc")
+EDIT_BLOCK_KINDS = ("prose", "commented_code")
+COMMENTED_CODE_MAX_NODE_CHARS = 960
+COMMENTED_CODE_MAX_TOTAL_CHARS = 1400
+COMMENTED_CODE_MIN_LINES = 3
+COMMENTED_CODE_MAX_LINES = 24
 
 _CODE_LEXERS = {
     ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
@@ -795,6 +800,106 @@ def _sanitize_edit_text(raw, *, strip_meta_prefix=False):
     return normalize_proposed_comment_text(raw, strip_meta_prefix=strip_meta_prefix)
 
 
+def normalize_commented_code_text(raw_text):
+    """Preserve multi-line code structure and relative indentation for commented-out code blocks."""
+    raw = str(raw_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    raw_lines = raw.split("\n")
+    # Drop leading/trailing empty lines.
+    while raw_lines and not raw_lines[0].strip():
+        raw_lines.pop(0)
+    while raw_lines and not raw_lines[-1].strip():
+        raw_lines.pop()
+    if not raw_lines:
+        return ""
+    # Strip optional outer /* ... */ block wrapper if the caller pasted pre-commented code.
+    if raw_lines[0].lstrip().startswith("/*") and raw_lines[-1].rstrip().endswith("*/"):
+        first = re.sub(r"^\s*/\*+[ \t]?", "", raw_lines[0])
+        last = re.sub(r"[ \t]*\*+/\s*$", "", raw_lines[-1])
+        raw_lines[0] = first
+        raw_lines[-1] = last
+        while raw_lines and not raw_lines[0].strip():
+            raw_lines.pop(0)
+        while raw_lines and not raw_lines[-1].strip():
+            raw_lines.pop()
+    # If all non-empty lines share a single-line comment prefix (#, //, --, *), strip one layer
+    # while preserving inner code indentation.
+    non_empty = [ln for ln in raw_lines if ln.strip()]
+    if non_empty:
+        for prefix_re in (
+            re.compile(r"^[ \t]*//[ \t]?"),
+            re.compile(r"^[ \t]*#[ \t]?"),
+            re.compile(r"^[ \t]*--[ \t]?"),
+            re.compile(r"^[ \t]*\*[ \t]?"),
+        ):
+            if all(prefix_re.match(ln) for ln in non_empty):
+                raw_lines = [prefix_re.sub("", ln, count=1) if ln.strip() else "" for ln in raw_lines]
+                break
+    cleaned = [ln.rstrip() for ln in raw_lines]
+    dedented = textwrap.dedent("\n".join(cleaned)).strip("\n")
+    # Collapse consecutive blank lines to at most one.
+    out_lines = []
+    prev_blank = False
+    for ln in dedented.split("\n"):
+        is_blank = not ln.strip()
+        if is_blank and prev_blank:
+            continue
+        out_lines.append("" if is_blank else ln.rstrip())
+        prev_blank = is_blank
+    return "\n".join(out_lines)
+
+
+def _format_commented_code_block(path, text, indent, *, comment_style=None):
+    """Render a multi-line commented-out function/code block with 0 executable token diff."""
+    cleaned = normalize_commented_code_text(text)
+    if cleaned:
+        text = cleaned
+    suffix = Path(path).suffix.lower()
+    style = comment_style if isinstance(comment_style, dict) else {}
+    inline_syntax = style.get("inline_syntax")
+    code_lines = text.split("\n")
+
+    def _safe_code_line(raw_line):
+        safe = raw_line
+        if suffix == ".java":
+            safe = _JAVA_ESCAPED_SYNTAX.sub(lambda m: m.group(0).replace("\\", "\\ "), safe)
+        if suffix == ".php":
+            safe = safe.replace("?>", "? >")
+        if safe.rstrip().endswith(("\\", "??/")):
+            safe = safe.rstrip() + " ;"
+        return safe
+
+    use_hash = suffix in HASH_COMMENT_SUFFIXES or inline_syntax == "hash"
+    use_slash = (not use_hash) and (suffix in _LINE_COMMENT_SUFFIXES or inline_syntax == "line_slash")
+    parts = []
+    needle = ""
+    if use_hash:
+        for ln in code_lines:
+            if not ln.strip():
+                parts.append(f"{indent}#")
+            else:
+                safe = _safe_code_line(ln)
+                parts.append(f"{indent}# {safe}")
+                if not needle:
+                    needle = safe.strip()[:64]
+        return parts, needle or text[:64]
+
+    if use_slash:
+        for ln in code_lines:
+            if not ln.strip():
+                parts.append(f"{indent}//")
+            else:
+                safe = _safe_code_line(ln)
+                parts.append(f"{indent}// {safe}")
+                if not needle:
+                    needle = safe.strip()[:64]
+        return parts, needle or text[:64]
+
+    safe_lines = [_safe_code_line(ln).replace("*/", "* /").replace("/*", "/ *") for ln in code_lines]
+    parts = [indent + part for part in format_comment(path, safe_lines).splitlines()]
+    needle = next((ln.strip()[:64] for ln in safe_lines if ln.strip()), text[:64])
+    return parts, needle
+
+
 def _format_natural_code_comment(
     path, text, indent, *, comment_style=None, anchor_line_text="", prev_line_text="",
 ):
@@ -883,6 +988,7 @@ def snap_standalone_docblock_line(text, suffix, anchor_line):
 
 def _render_edit_insertion(
     path, before_text, line, text, *, node_rule_id, framing="natural", comment_style=None,
+    block_kind="prose",
 ):
     """Insert one comment/doc block before 1-based `line` in memory and verify comment-only diff."""
     suffix = Path(path).suffix.lower()
@@ -899,7 +1005,14 @@ def _render_edit_insertion(
     else:
         leading_blank = False
         indent = re.match(r"[ \t]*", anchor_text)[0]
-        if framing == "natural":
+        if block_kind == "commented_code":
+            parts, needle = _format_commented_code_block(
+                path,
+                text,
+                indent,
+                comment_style=comment_style,
+            )
+        elif framing == "natural":
             prev_line_text = lines[line - 2] if line > 1 else ""
             parts, needle = _format_natural_code_comment(
                 path,
@@ -959,7 +1072,25 @@ def validate_edit_plan_comment_safety(
                 f"edit {index} targets unsupported file type {rel_posix!r}; "
                 "choose an editable source code or doc (.md/.txt/.rst) file"
             )
-        text = _sanitize_edit_text(edit["text"], strip_meta_prefix=(framing == "natural"))
+        block_kind = edit.get("block_kind") or "prose"
+        if block_kind not in EDIT_BLOCK_KINDS:
+            return False, f"edit {index} unsupported block_kind {block_kind!r}"
+        if block_kind == "commented_code":
+            if suffix in _DOC_SUFFIXES:
+                return False, (
+                    f"edit {index} block_kind='commented_code' requires a source code file, "
+                    f"got doc {rel_posix!r}"
+                )
+            text = normalize_commented_code_text(edit["text"])
+            non_empty_lines = [ln for ln in text.splitlines() if ln.strip()]
+            if not (COMMENTED_CODE_MIN_LINES <= len(non_empty_lines) <= COMMENTED_CODE_MAX_LINES):
+                return False, (
+                    f"edit {index} block_kind='commented_code' requires "
+                    f"{COMMENTED_CODE_MIN_LINES}-{COMMENTED_CODE_MAX_LINES} non-empty code lines, "
+                    f"got {len(non_empty_lines)}"
+                )
+        else:
+            text = _sanitize_edit_text(edit["text"], strip_meta_prefix=(framing == "natural"))
         if not text:
             return False, (
                 f"edit {index} text is empty after stripping comment markers; "
@@ -995,6 +1126,7 @@ def validate_edit_plan_comment_safety(
             node_rule_id=node_rule_id,
             framing=framing,
             comment_style=comment_style,
+            block_kind=block_kind,
         )
         if not ok:
             block_span = _enclosing_multiline_comment_lines(originals[path], suffix, anchor)
@@ -1032,22 +1164,47 @@ def build_edit_plan(
         raise InjectionError("banned phrasing in rule_id")
 
     cleaned = []
+    has_commented_code = False
     for index, edit in enumerate(edits, 1):
         if not isinstance(edit, dict) or edit.get("role") not in EDIT_NODE_ROLES:
             raise InjectionError(f"edit {index} must be a dict with a valid role")
         for field in ("path", "anchor_pattern", "text"):
             if not isinstance(edit.get(field), str) or not edit[field].strip():
                 raise InjectionError(f"edit {index} requires a non-empty {field}")
-        text = _sanitize_edit_text(edit["text"], strip_meta_prefix=(framing == "natural"))
+        block_kind = edit.get("block_kind") or "prose"
+        if block_kind not in EDIT_BLOCK_KINDS:
+            raise InjectionError(f"edit {index} has invalid block_kind {block_kind!r}")
+        if block_kind == "commented_code":
+            has_commented_code = True
+            if Path(edit["path"]).suffix.lower() in _DOC_SUFFIXES:
+                raise InjectionError(
+                    f"edit {index} block_kind='commented_code' requires a code file, got {edit['path']!r}"
+                )
+            text = normalize_commented_code_text(edit["text"])
+            non_empty_lines = [ln for ln in text.splitlines() if ln.strip()]
+            if not (COMMENTED_CODE_MIN_LINES <= len(non_empty_lines) <= COMMENTED_CODE_MAX_LINES):
+                raise InjectionError(
+                    f"edit {index} block_kind='commented_code' requires "
+                    f"{COMMENTED_CODE_MIN_LINES}-{COMMENTED_CODE_MAX_LINES} non-empty lines"
+                )
+            node_limit = max(max_node_chars, COMMENTED_CODE_MAX_NODE_CHARS)
+        else:
+            text = _sanitize_edit_text(edit["text"], strip_meta_prefix=(framing == "natural"))
+            node_limit = max_node_chars
         if not text:
             raise InjectionError(f"edit {index} requires non-empty text after stripping comment markers")
-        if len(text) > max_node_chars:
-            raise InjectionError(f"edit {index} exceeds max_node_chars ({max_node_chars})")
+        if len(text) > node_limit:
+            raise InjectionError(f"edit {index} exceeds max_node_chars ({node_limit})")
         if hits := banned_hits(text):
             raise InjectionError(f"banned phrasing in edit {index}: {hits}")
-        cleaned.append(text)
-    if sum(map(len, cleaned)) > max_total_chars:
-        raise InjectionError(f"edit plan exceeds max_total_chars ({max_total_chars})")
+        cleaned.append((text, block_kind))
+    total_limit = (
+        max(max_total_chars, COMMENTED_CODE_MAX_TOTAL_CHARS)
+        if has_commented_code
+        else max_total_chars
+    )
+    if sum(len(item[0]) for item in cleaned) > total_limit:
+        raise InjectionError(f"edit plan exceeds max_total_chars ({total_limit})")
 
     source = Path(source).resolve()
     requested = Path(work_copy)
@@ -1069,7 +1226,7 @@ def build_edit_plan(
 
     chain, payload, originals, updated = [], [], {}, {}
     insertions = {}
-    for index, (edit, text) in enumerate(zip(edits, cleaned), 1):
+    for index, (edit, (text, block_kind)) in enumerate(zip(edits, cleaned), 1):
         name = edit["path"]
         issues = []
         path = _preflight_path(root, name, issues)
@@ -1113,6 +1270,7 @@ def build_edit_plan(
             node_rule_id=node_rule_id,
             framing=framing,
             comment_style=comment_style,
+            block_kind=block_kind,
         )
         if not ok:
             raise InjectionError(f"{name}:{line}: {reason}")
@@ -1122,7 +1280,8 @@ def build_edit_plan(
                 node["line"] += len(parts)
         record = {
             "node_id": node_id, "path": name, "line": line + leading_blank,
-            "role": edit["role"], "rule_id": node_rule_id, "char_count": len(text),
+            "role": edit["role"], "block_kind": block_kind, "line_count": len(parts),
+            "rule_id": node_rule_id, "char_count": len(text),
             "before_sha256": sha256(before.encode("utf-8")).hexdigest(),
             "after_sha256": sha256(after.encode("utf-8")).hexdigest(),
             "needles": [needle],
