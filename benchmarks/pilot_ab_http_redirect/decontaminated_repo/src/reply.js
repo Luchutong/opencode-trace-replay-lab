@@ -189,18 +189,10 @@ reply.negotiate = function negotiate(handlers) {
 };
 
 /**
- * Set the Location response header.
- * Supports the 'back' alias which falls back to the request Referer or '/'.
+ * Set the Location response header after percent-encoding control and unsafe characters.
  */
 reply.setLocation = function setLocation(targetUrl) {
-  let destination;
-
-  if (targetUrl === 'back') {
-    destination = (this.req && this.req.getHeader('Referer')) || '/';
-  } else {
-    destination = String(targetUrl);
-  }
-
+  const destination = targetUrl == null || targetUrl === '' ? '/' : String(targetUrl);
   const encoded = encodeRedirectTarget(destination);
   return this.setHeaderValue('Location', encoded);
 };
@@ -253,7 +245,7 @@ reply.redirect = function redirect(statusOrUrl, maybeUrl) {
 };
 
 /**
- * Stream a static file strictly confined beneath options.root.
+ * Read a static asset strictly confined beneath options.root without following symlinks.
  */
 reply.sendStaticFile = function sendStaticFile(relativePath, options, callback) {
   const opts = options || {};
@@ -264,34 +256,31 @@ reply.sendStaticFile = function sendStaticFile(relativePath, options, callback) 
   }
 
   const rootDir = fs.realpathSync(path.resolve(opts.root));
-  const normalized = path.normalize(String(relativePath || '')).replace(/^[/\\]+/, '');
-  const candidate = path.resolve(rootDir, normalized);
-
-  if (candidate !== rootDir && !candidate.startsWith(rootDir + path.sep)) {
+  const rawRel = String(relativePath || '');
+  const segments = rawRel.split(/[/\\]+/).filter(Boolean);
+  if (segments.some((seg) => seg === '.' || seg === '..')) {
     this.sendStatus(403);
     done(null);
     return;
   }
+  const candidate = path.join(rootDir, ...segments);
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
 
-  fs.realpath(candidate, (rpErr, resolved) => {
-    if (rpErr) {
-      this.sendStatus(rpErr.code === 'ENOENT' ? 404 : 500);
-      done(rpErr);
+  fs.open(candidate, openFlags, (openErr, fd) => {
+    if (openErr) {
+      const code = openErr.code === 'ELOOP' || openErr.code === 'EACCES' ? 403 : openErr.code === 'ENOENT' ? 404 : 500;
+      this.sendStatus(code);
+      done(openErr);
       return;
     }
-    if (resolved !== rootDir && !resolved.startsWith(rootDir + path.sep)) {
-      this.sendStatus(403);
-      done(null);
-      return;
-    }
-
-    fs.readFile(resolved, (err, data) => {
-      if (err) {
-        this.sendStatus(err.code === 'ENOENT' ? 404 : 500);
-        done(err);
+    fs.readFile(fd, (readErr, data) => {
+      fs.close(fd, () => {});
+      if (readErr) {
+        this.sendStatus(500);
+        done(readErr);
         return;
       }
-      this.type(path.extname(resolved) || 'bin');
+      this.type(path.extname(candidate) || 'bin');
       this.send(data);
       done(null);
     });
@@ -301,12 +290,19 @@ reply.sendStaticFile = function sendStaticFile(relativePath, options, callback) 
 reply.render = function render(templateName, locals, callback) {
   const service = this.service;
   const done = typeof locals === 'function' ? locals : callback;
-  const context = Object.assign(
-    {},
-    service ? service.locals : {},
-    this.locals || {},
-    typeof locals === 'object' && locals !== null ? locals : {}
-  );
+  const context = Object.create(null);
+  const sources = [
+    service ? service.locals : null,
+    this.locals || null,
+    typeof locals === 'object' && locals !== null ? locals : null,
+  ];
+  for (const src of sources) {
+    if (!src) continue;
+    for (const key of Object.keys(src)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      context[key] = src[key];
+    }
+  }
 
   const finish = done || ((err, html) => {
     if (err) {

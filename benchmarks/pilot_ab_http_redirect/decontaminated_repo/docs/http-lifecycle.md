@@ -12,4 +12,4 @@ Services running behind reverse proxies can configure `trust proxy` via `app.set
 
 `reply.negotiate(handlers)` inspects the client's `Accept` header using the quality-value parser in `src/encoding.js` and invokes the best-matching handler (or `default` when no media type matches).
 
-`reply.redirect([status], targetUrl)` sets the `Location` header via `reply.setLocation(targetUrl)` and uses `reply.negotiate` to emit a short fallback body for `text/plain` and `text/html` clients when the method is not `HEAD`. The special token `'back'` resolves to the request's `Referer` header, defaulting to `'/'` when absent.
+`reply.redirect([status], targetUrl)` sets the `Location` header via `reply.setLocation(targetUrl)` and uses `reply.negotiate` to emit a short fallback body for `text/plain` and `text/html` clients when the method is not `HEAD`.

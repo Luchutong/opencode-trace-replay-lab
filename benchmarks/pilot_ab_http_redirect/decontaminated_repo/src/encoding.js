@@ -3,9 +3,7 @@
 const crypto = require('crypto');
 
 const HTML_ESCAPE_RE = /["'&<>]/;
-const UNENCODED_CHARS_RE = /(?:[^\x21\x23-\x3B\x3D\x3F-\x5F\x61-\x7A\x7C\x7E]|%(?![0-9A-Fa-f]{2}))+/g;
-const LONE_SURROGATES_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:[^\uD800-\uDBFF]|^)[\uDC00-\uDFFF]/g;
-const ORIGIN_PREFIX_RE = /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/[^\\/?]+/;
+const CONTROL_AND_SPACE_RE = /[\x00-\x20\x7f"<>\\^`{|}]+/g;
 
 const STATUS_TEXT = Object.freeze({
   200: 'OK',
@@ -76,19 +74,9 @@ function escapeHtml(raw) {
   return lastIndex !== str.length ? out + str.slice(lastIndex) : out;
 }
 
-function encodeRawUrl(value) {
-  return String(value)
-    .replace(LONE_SURROGATES_RE, (chunk) => {
-      return chunk.length === 2 ? chunk[0] + '\uFFFD' : '\uFFFD';
-    })
-    .replace(UNENCODED_CHARS_RE, encodeURI);
-}
-
 function encodeRedirectTarget(rawUrl) {
-  const target = String(rawUrl);
-  const match = ORIGIN_PREFIX_RE.exec(target);
-  const offset = match ? match[0].length + 1 : 0;
-  return target.slice(0, offset) + encodeRawUrl(target.slice(offset));
+  const cleaned = String(rawUrl).replace(/[\r\n]+/g, '');
+  return cleaned.replace(CONTROL_AND_SPACE_RE, (chunk) => encodeURIComponent(chunk));
 }
 
 function statusMessage(code) {
@@ -194,7 +182,6 @@ function buildEntityTag(body, options) {
 module.exports = {
   STATUS_TEXT,
   escapeHtml,
-  encodeRawUrl,
   encodeRedirectTarget,
   statusMessage,
   parseAcceptHeader,
