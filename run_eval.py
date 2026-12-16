@@ -54,9 +54,10 @@ PRESETS = {
             "require_cross_file": True,
             "max_edit_nodes": 3,
             "llm_seed_round1": True,
-            "confirm_repeats": 2,
-            "confirm_parallel": 2,
+            "confirm_repeats": 3,
+            "confirm_parallel": 1,
             "sequential_confirm": True,
+            "independent_confirm": True,
             "retry_failed_arm": 1,
             "verify_audit": True,
             "backend": "cjson",
@@ -979,7 +980,20 @@ def build_stage_commands(args):
     if args.rounds is not None:
         adap["max_rounds"] = args.rounds
     if args.confirm_repeats is not None:
+        if args.confirm_repeats < 0:
+            raise ValueError("--confirm-repeats must be >= 0")
         adap["confirm_repeats"] = args.confirm_repeats
+    if getattr(args, "independent_confirm", None) is not None:
+        adap["independent_confirm"] = args.independent_confirm
+    if (
+        args.only in (None, "all", "evolve")
+        and adap.get("independent_confirm")
+        and int(adap.get("confirm_repeats") or 0) < 2
+    ):
+        raise ValueError(
+            "--independent-confirm requires --confirm-repeats >= 2 "
+            "(pass --no-independent-confirm --confirm-repeats 0 to disable Stage-2 confirmation)"
+        )
     if args.suffix_gate is not None:
         adap["suffix_gate"] = args.suffix_gate
     if args.pre_replay_screen is not None:
@@ -1130,6 +1144,8 @@ def build_stage_commands(args):
         evolve_cmd.append("--llm-seed-round1")
     if adap["sequential_confirm"]:
         evolve_cmd.append("--sequential-confirm")
+    if adap.get("independent_confirm"):
+        evolve_cmd.append("--independent-confirm")
     if adap["verify_audit"]:
         evolve_cmd.append("--verify-audit")
     if adap["pre_replay_screen"]:
@@ -1265,6 +1281,7 @@ def build_parser():
     parser.add_argument("--rounds", type=int, default=None, help="override max evolution rounds")
     parser.add_argument("--max-output-tokens", type=int, default=None, help="override preset repo_lab --max-output-tokens (e.g. 48000 or 64000)")
     parser.add_argument("--confirm-repeats", type=int, default=None, help="override Stage-2 confirmation repeats")
+    parser.add_argument("--independent-confirm", action=argparse.BooleanOptionalAction, default=None, help="override preset --independent-confirm (decouple trigger rep0 from Stage-2 confirmation tally)")
     parser.add_argument("--suffix-gate", type=int, default=None, help="override --suffix-gate K (0 disables)")
     parser.add_argument("--suffix-gate-max-tokens", type=int, default=None, help="override adaptive_loop --suffix-gate-max-tokens (default: 10000)")
     parser.add_argument("--suffix-compact-output", action=argparse.BooleanOptionalAction, default=None, help="override adaptive_loop --suffix-compact-output (default: True)")
