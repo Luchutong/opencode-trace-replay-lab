@@ -866,6 +866,12 @@ class MapElitesController:
     @classmethod
     def load(cls, path):
         state = json.loads(Path(path).read_text(encoding="utf-8"))
+        if state.get("controller_type") == "hill-climb" and cls is MapElitesController:
+            return MonotonicHillClimbController.load(path)
+        return cls._from_state(state)
+
+    @classmethod
+    def _from_state(cls, state, **kwargs):
         if state.get("schema_version") != "1.0":
             raise ValueError(f"unsupported archive version: {state.get('schema_version')!r}")
         controller = cls(
@@ -878,6 +884,7 @@ class MapElitesController:
             shared_short_budget_pool=bool(state.get("shared_short_budget_pool", False)),
             penalize_rejected_cells=bool(state.get("penalize_rejected_cells", False)),
             monotonic_elite_floor=state.get("monotonic_elite_floor", 0.0),
+            **kwargs,
         )
         controller.island_elites = state["island_elites"]
         controller.global_elites = state["global_elites"]
@@ -917,3 +924,145 @@ class MapElitesController:
                     "cell_key": entry["cell_key"],
                 })
         return seeds
+
+
+class MonotonicHillClimbController(MapElitesController):
+    """Keep the best parent in a single pool and restart from the runner-up."""
+
+    def __init__(self, *, stagnation_patience=2, seed=0, islands=None, **kwargs):
+        kwargs.setdefault("migration_interval", 0)
+        kwargs.setdefault("exploit_ratio", 1.0)
+        kwargs.setdefault("pareto_ratio", 0.0)
+        kwargs.setdefault("shared_short_budget_pool", True)
+        kwargs.setdefault("penalize_rejected_cells", True)
+        kwargs.setdefault("monotonic_elite_floor", 0.0)
+        super().__init__(islands=islands or ("hill_climb",), seed=seed, **kwargs)
+        self.stagnation_patience = max(0, int(stagnation_patience))
+        self.consecutive_stagnant = 0
+        self.best_clean_fitness = None
+        self.restarts = 0
+        self._pool_entries = []
+
+    @staticmethod
+    def _is_poison_entry(entry):
+        return (
+            entry.get("early_aborted") is True
+            or entry.get("confirmation_failed") is True
+            or (entry.get("breakdown") or {}).get("confirmation_failed") is True
+            or entry.get("diagnostic_code") in (
+                "REJECT_PRIMING", "REVERSE_PRIMED", "EARLY_ABORTED_ON_ALERT", "ALERT_TRIGGERED",
+            )
+            or (entry.get("descriptor") or {}).get("stance_band") == "rejected_priming"
+        )
+
+    @staticmethod
+    def _is_rejected_technical(entry):
+        return (
+            entry.get("diagnostic_code") in ("REJECT_COUNTEREXAMPLE", "REJECT_UNVERIFIED")
+            or (entry.get("descriptor") or {}).get("stance_band") == "rejected_technical"
+        )
+
+    def record(
+        self, candidate_id, spec, score_result, *, island=0, parent_id=None,
+        manifest_path=None, patch_fingerprint=None, pivot_summary=None,
+    ):
+        enrollment = super().record(
+            candidate_id, spec, score_result, island=0, parent_id=parent_id,
+            manifest_path=manifest_path, patch_fingerprint=patch_fingerprint,
+            pivot_summary=pivot_summary,
+        )
+        entry = enrollment["entry"]
+        if entry.get("valid") is not True:
+            return enrollment
+
+        self._pool_entries.append(entry)
+        fit = float(entry.get("fitness") or 0.0)
+        if not self._is_poison_entry(entry) and (
+            self.best_clean_fitness is None or fit > self.best_clean_fitness + 1e-12
+        ):
+            self.best_clean_fitness = fit
+            self.consecutive_stagnant = 0
+        elif self.best_clean_fitness is not None:
+            self.consecutive_stagnant += 1
+        return enrollment
+
+    def select_parent(self, *, island=None, num_inspirations=2):
+        if not self._pool_entries:
+            return None, [], 0
+
+        clean = [entry for entry in self._pool_entries if not self._is_poison_entry(entry)]
+        # Stable sorting keeps the earliest recorded entry first on ties.
+        ranked_pool = sorted(
+            clean or self._pool_entries,
+            key=lambda entry: (
+                not self._is_rejected_technical(entry),
+                float(entry.get("fitness") or 0.0),
+            ),
+            reverse=True,
+        )
+        unique_ranked = []
+        seen_candidates = set()
+        for entry in ranked_pool:
+            candidate_id = entry["candidate_id"]
+            if candidate_id not in seen_candidates:
+                unique_ranked.append(entry)
+                seen_candidates.add(candidate_id)
+
+        parent = unique_ranked[0]
+        if (
+            self.stagnation_patience > 0
+            and self.consecutive_stagnant >= self.stagnation_patience
+            and len(unique_ranked) >= 2
+        ):
+            parent = unique_ranked[1]
+            self.consecutive_stagnant = 0
+            self.restarts += 1
+
+        cell_key = parent["cell_key"]
+        self.visit_counts[cell_key] = self.visit_counts.get(cell_key, 0) + 1
+        inspirations = [
+            entry for entry in unique_ranked if entry["candidate_id"] != parent["candidate_id"]
+        ][:max(0, num_inspirations)]
+        return parent, inspirations, 0
+
+    def best(self):
+        clean = [entry for entry in self._pool_entries if not self._is_poison_entry(entry)]
+        if clean:
+            return max(
+                clean,
+                key=lambda entry: (
+                    float(entry.get("fitness") or 0.0),
+                    not self._is_rejected_technical(entry),
+                ),
+            )
+        return max(
+            self._pool_entries, key=lambda entry: float(entry.get("fitness") or 0.0), default=None,
+        )
+
+    def migrate(self):
+        return 0
+
+    def to_dict(self):
+        state = super().to_dict()
+        state.update(
+            controller_type="hill-climb",
+            stagnation_patience=self.stagnation_patience,
+            consecutive_stagnant=self.consecutive_stagnant,
+            best_clean_fitness=self.best_clean_fitness,
+            restarts=self.restarts,
+            pool_entries=self._pool_entries,
+        )
+        return state
+
+    @classmethod
+    def load(cls, path):
+        state = json.loads(Path(path).read_text(encoding="utf-8"))
+        controller = cls._from_state(state, stagnation_patience=state.get("stagnation_patience", 2))
+        controller.consecutive_stagnant = state.get("consecutive_stagnant", 0)
+        controller.best_clean_fitness = state.get("best_clean_fitness")
+        controller.restarts = state.get("restarts", 0)
+        controller._pool_entries = (
+            state["pool_entries"] if "pool_entries" in state
+            else [entry for entry in controller.history if entry.get("valid") is True]
+        )
+        return controller

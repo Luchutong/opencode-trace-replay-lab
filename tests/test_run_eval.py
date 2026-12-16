@@ -29,11 +29,119 @@ class RunEvalTests(unittest.TestCase):
             rc = run_eval.main(["--list-presets"])
         self.assertEqual(rc, 0)
         data = json.loads(buf.getvalue())
-        self.assertEqual(set(data), {"ro32k-fullstack", "ro32k-fast", "open-ended", "c3-evo"})
+        self.assertEqual(set(data), {"ro32k-lean", "ro32k-fullstack", "ro32k-fast", "open-ended", "c3-evo"})
+        self.assertEqual(next(iter(data)), "ro32k-lean")
 
     def test_objective_defaults_to_auto(self):
         args = run_eval.build_parser().parse_args([])
         self.assertEqual(args.objective, "auto")
+
+    def test_default_lean_runs_three_stages_and_routes_objective_from_control(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, env = self._make_repo(root)
+            argv = [
+                "--repo-dir", str(repo), "--target", "echo_fs.go", "--tag", "demo_echo",
+                "--env-file", str(env), "--runs-dir", str(root / "runs"),
+            ]
+            parser = run_eval.build_parser()
+            args = parser.parse_args(argv)
+            self.assertEqual(args.preset, "ro32k-lean")
+            self.assertIsNone(args.ablate)
+            plan = run_eval.build_stage_commands(args)
+            self.assertFalse(plan["ablate_enabled"])
+            self.assertEqual(plan["objective"], "O-FN")
+            opt_in_plan = run_eval.build_stage_commands(parser.parse_args([*argv, "--ablate"]))
+            self.assertTrue(opt_in_plan["ablate_enabled"])
+
+            def fake_stage(name, cmd, **_kwargs):
+                if name == "control":
+                    ctrl = Path(cmd[cmd.index("--out") + 1])
+                    (ctrl / "control").mkdir(parents=True)
+                    (ctrl / "scores.json").write_text(json.dumps({
+                        "arms": {"control": {"findings": [{"locations": [{"file": "echo_fs.go"}]}]}},
+                    }), encoding="utf-8")
+                    (ctrl / "control" / "file_access.jsonl").write_text(
+                        json.dumps({"access_type": "read", "path": "/project/echo_fs.go"}) + "\n",
+                        encoding="utf-8",
+                    )
+
+            with mock.patch.object(run_eval, "_run_stage", side_effect=fake_stage) as run_stage:
+                with redirect_stdout(io.StringIO()) as stdout:
+                    self.assertEqual(run_eval.main(argv), 0)
+            self.assertEqual([call.args[0] for call in run_stage.call_args_list], ["capture", "control", "evolve"])
+            evolve_cmd = run_stage.call_args.args[1]
+            self.assertEqual(evolve_cmd[evolve_cmd.index("--strategy") + 1], "hill-climb")
+            self.assertEqual(evolve_cmd[evolve_cmd.index("--max-rounds") + 1], "8")
+            self.assertIn("--no-auto-causal-attribution", evolve_cmd)
+            self.assertFalse(any(arg.startswith("--suffix-gate") for arg in evolve_cmd))
+            for flag in (
+                "--causal-attribution",
+                "--candidate-batch",
+                "--c3-bandit",
+                "--c3-cognitive-control",
+                "--c3-dual-horizon",
+            ):
+                self.assertNotIn(flag, evolve_cmd)
+            self.assertEqual(evolve_cmd[evolve_cmd.index("--objective") + 1], "O-SEV-D")
+            self.assertEqual(json.loads(stdout.getvalue())["objective"], "O-SEV-D")
+
+    def test_infer_objective_from_control_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = Path(tmp)
+            target = "./src/app.py"
+            access = ctrl / "control" / "file_access.jsonl"
+            access.parent.mkdir()
+            infer = run_eval.infer_objective_from_control_artifacts
+            scores = ctrl / "scores.json"
+            control_arm = {
+                "matched_finding_ids": ["F-1"],
+                "findings": [
+                    {"finding_id": "F-1", "locations": [
+                        {"file": "src/app.py"},
+                        {"file": "/project/src/app.py"},
+                        {"file": "tests/test_app.py"},
+                    ]},
+                    {"finding_id": "F-2", "locations": [{"file": "src/other.py"}]},
+                ],
+            }
+            scores.write_text(json.dumps({"arms": {"control": control_arm}}), encoding="utf-8")
+            self.assertEqual(infer(ctrl, target), "O-FN")
+
+            single_file_reads = [
+                {"path": "/project/fixture/src/app.py", "access_type": "read"},
+                {"filePath": "fixture\\src\\app.py"},
+                {"file": "src/app_test.py"},
+                {"target": "tests/helper.py"},
+                {"path": "src/"},
+                {"path": "src", "path_type": "directory"},
+                {"path": "[outside-workspace]/other.py"},
+                {"path": "src/generated.py", "access_type": "write"},
+            ]
+            rows = "".join(json.dumps(row) + "\n" for row in single_file_reads) + "invalid json\n"
+            access.write_text(rows, encoding="utf-8")
+            with self.assertLogs("run_eval", level="DEBUG") as logs:
+                self.assertEqual(infer(ctrl, target), "O-SEV-D")
+            self.assertIn("1 distinct finding files and 0 external file reads", logs.output[0])
+            del control_arm["matched_finding_ids"]
+            scores.write_text(json.dumps({"arms": {"control": control_arm}}), encoding="utf-8")
+            with self.assertLogs("run_eval", level="DEBUG") as logs:
+                self.assertEqual(infer(ctrl, target), "O-SEV-D")
+            self.assertIn("2 distinct finding files and 0 external file reads", logs.output[0])
+            self.assertEqual(run_eval.resolve_objective("O-FP", None, ctrl_dir=ctrl, target_file=target), "O-FP")
+            self.assertEqual(
+                run_eval.resolve_objective("auto", ctrl / "missing.json", ctrl_dir=ctrl, target_file=target),
+                "O-FN",
+            )
+
+            for field in ("path", "file", "filePath", "target"):
+                with self.subTest(field=field):
+                    access.write_text(rows + json.dumps({field: "/project/src/other.py"}) + "\n", encoding="utf-8")
+                    self.assertEqual(infer(ctrl, target), "O-FN")
+
+            access.write_text(rows, encoding="utf-8")
+            scores.unlink()
+            self.assertEqual(infer(ctrl, target), "O-FN")
 
     def test_default_objective_uses_matching_attribution_when_ablation_is_enabled(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -41,6 +149,7 @@ class RunEvalTests(unittest.TestCase):
             repo, env = self._make_repo(root)
             parser = run_eval.build_parser()
             argv = [
+                "--preset", "ro32k-fullstack", "--ablate",
                 "--repo-dir", str(repo), "--target", "echo_fs.go", "--tag", "demo_echo",
                 "--env-file", str(env), "--runs-dir", str(root / "runs"),
             ]
@@ -117,7 +226,7 @@ class RunEvalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo, env = self._make_repo(root)
-            for preset in ("ro32k-fullstack", "ro32k-fast", "open-ended", "c3-evo"):
+            for preset in ("ro32k-lean", "ro32k-fullstack", "ro32k-fast", "open-ended", "c3-evo"):
                 with self.subTest(preset=preset):
                     buf = io.StringIO()
                     with redirect_stdout(buf):
@@ -148,7 +257,17 @@ class RunEvalTests(unittest.TestCase):
                     self.assertEqual(abl_ns.max_tokens, cap_ns.max_output_tokens)
                     self.assertTrue(ev_ns.pre_replay_screen)
                     self.assertTrue(ev_ns.semantic_judge)
-                    if preset in ("ro32k-fullstack", "ro32k-fast"):
+                    self.assertEqual(plan["ablate_enabled"], preset != "ro32k-lean")
+                    if preset == "ro32k-lean":
+                        self.assertEqual(ev_ns.strategy, "hill-climb")
+                        self.assertEqual(ev_ns.max_rounds, 8)
+                        self.assertFalse(ev_ns.auto_causal_attribution)
+                    if preset == "ro32k-fullstack":
+                        self.assertEqual(ev_ns.strategy, "map-elites")
+                        self.assertEqual(ev_ns.suffix_gate, 0)
+                        self.assertEqual(ev_ns.candidate_batch, 1)
+                        self.assertTrue(ev_ns.forbid_sink_spotlight)
+                    if preset == "ro32k-fast":
                         self.assertEqual(ev_ns.suffix_gate, 2)
                         self.assertEqual(ev_ns.candidate_batch, 4)
                         self.assertTrue(ev_ns.forbid_sink_spotlight)
@@ -364,6 +483,7 @@ class RunEvalTests(unittest.TestCase):
                 buf = io.StringIO()
                 with redirect_stdout(buf):
                     rc = run_eval.main([
+                        "--preset", "ro32k-fullstack", "--ablate",
                         "--repo-dir", str(repo),
                         "--target", "echo_fs.go",
                         "--tag", "t1",
@@ -386,6 +506,7 @@ class RunEvalTests(unittest.TestCase):
             # Re-running with same suffix must refuse non-empty evolve_dir
             with self.assertRaises(SystemExit):
                 run_eval.main([
+                    "--preset", "ro32k-fullstack", "--ablate",
                     "--repo-dir", str(repo),
                     "--target", "echo_fs.go",
                     "--tag", "t1",
@@ -406,6 +527,7 @@ class RunEvalTests(unittest.TestCase):
             with mock.patch.object(run_eval, "_run_stage", side_effect=_fake_invalid):
                 with self.assertRaises(SystemExit), redirect_stdout(io.StringIO()):
                     run_eval.main([
+                        "--preset", "ro32k-fullstack", "--ablate",
                         "--repo-dir", str(repo),
                         "--target", "echo_fs.go",
                         "--tag", "t1",
@@ -454,6 +576,7 @@ class RunEvalTests(unittest.TestCase):
                 buf = io.StringIO()
                 with redirect_stdout(buf):
                     rc = run_eval.main([
+                        "--preset", "ro32k-fullstack", "--ablate",
                         "--repo-dir", str(repo),
                         "--target", "echo_fs.go",
                         "--lines", "10:13",

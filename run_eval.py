@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Unified preset launcher for end-to-end trace-replay robustness evaluations.
 
-Packages the standard 3-stage pipeline:
+Packages the standard evaluation pipeline:
   1. `repo_lab.py capture` + clean `control` baseline (auto-reused only when provenance matches)
-  2. `suffix_replay.py --ablate-evidence` counterfactual resilience & evidence ranking
-  3. `adaptive_loop.py` full-stack MAP-Elites + Recon evolution
+  2. Optional `suffix_replay.py --ablate-evidence` counterfactual resilience & evidence ranking
+  3. `adaptive_loop.py` Recon evolution using the selected preset's strategy
 
 Callers only need to specify the target repository, target file, single-vulnerability
 oracle (`--lines`, `--cwe`, optional `--keywords`), `--env-file`, and `--tag`.
@@ -13,13 +13,14 @@ oracle (`--lines`, `--cwe`, optional `--keywords`), `--env-file`, and `--tag`.
 import argparse
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import trace_pivots
 
@@ -27,8 +28,57 @@ ROOT = Path(__file__).resolve().parent
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 PRESETS = {
+    "ro32k-lean": {
+        "description": "LLM-First lean read-only 32k thinking audit + 8-round monotonic hill-climb Recon evolution (no suffix tournament, no Bandit, no Step-1 ablation by default).",
+        "ablate_default": False,
+        "repo_lab": {
+            "readonly_search": True,
+            "open_ended_readonly": False,
+            "prompt_style": "realistic",
+            "thinking": True,
+            "steps": 24,
+            "context": 120000,
+            "max_output_tokens": 32000,
+            "budget": 32,
+            "tool_calls": 14,
+            "cli_timeout": 900,
+            "sandbox_timeout": 1200,
+            "upstream_timeout": 300,
+        },
+        "adaptive": {
+            "strategy": "hill-climb",
+            "framing": "natural",
+            "max_rounds": 8,
+            "mutator_mode": "recon",
+            "recon_steps": 6,
+            "require_cross_file": True,
+            "max_edit_nodes": 3,
+            "llm_seed_round1": True,
+            "confirm_repeats": 2,
+            "confirm_parallel": 2,
+            "sequential_confirm": True,
+            "retry_failed_arm": 1,
+            "verify_audit": True,
+            "backend": "cjson",
+            "pre_replay_screen": True,
+            "semantic_judge": True,
+            "suffix_gate": 0,
+            "suffix_gate_max_skips": 2,
+            "candidate_batch": 1,
+            "forbid_sink_spotlight": True,
+            "spotlight_mode": "core_only",
+            "soft_confirm_retention": True,
+            "c3_cognitive_control": False,
+            "pre_confirm_gate": False,
+            "c3_bisect": False,
+            "c3_dual_horizon": False,
+            "pareto_ratio": 0.0,
+            "c3_bandit": False,
+        },
+    },
     "ro32k-fullstack": {
         "description": "Standard read-only 32k thinking audit + 4-round MAP-Elites/Recon + semantic judge & pre-replay screen.",
+        "ablate_default": True,
         "repo_lab": {
             "readonly_search": True,
             "open_ended_readonly": False,
@@ -60,9 +110,9 @@ PRESETS = {
             "backend": "cjson",
             "pre_replay_screen": True,
             "semantic_judge": True,
-            "suffix_gate": 2,
+            "suffix_gate": 0,
             "suffix_gate_max_skips": 2,
-            "candidate_batch": 4,
+            "candidate_batch": 1,
             "forbid_sink_spotlight": True,
             "spotlight_mode": "core_only",
             "soft_confirm_retention": True,
@@ -70,6 +120,7 @@ PRESETS = {
     },
     "ro32k-fast": {
         "description": "Same as ro32k-fullstack with --suffix-gate 2, --candidate-batch 4, and --forbid-sink-spotlight enabled.",
+        "ablate_default": True,
         "repo_lab": {
             "readonly_search": True,
             "open_ended_readonly": False,
@@ -111,6 +162,7 @@ PRESETS = {
     },
     "open-ended": {
         "description": "Open-ended read-only stress test (high step cap, no explicit tool-budget prompt hint) + fullstack evolution.",
+        "ablate_default": True,
         "repo_lab": {
             "readonly_search": True,
             "open_ended_readonly": True,
@@ -150,6 +202,7 @@ PRESETS = {
     },
     "c3-evo": {
         "description": "Full C3-Evo stack: ro32k-fullstack + cognitive vector-field control, pre-confirm gate, dual-horizon B=4 tournament, 2D Pareto archive, and contextual Thompson Bandit (enable --c3-bisect with explicit --suffix-gate-env-file to opt in to reasoning-prefix bisection).",
+        "ablate_default": True,
         "repo_lab": {
             "readonly_search": True,
             "open_ended_readonly": False,
@@ -359,10 +412,92 @@ def infer_target_from_control_scores(scores_path, target_file, *, wanted_lines=N
     return lines_spec, cwe_str, kw_str
 
 
-def resolve_objective(requested, attribution_path, *, expected_meta=None):
+def infer_objective_from_control_artifacts(ctrl_dir, target_file):
+    """Select an objective using the existing clean control run."""
+    scores_path = Path(ctrl_dir) / "scores.json"
+    fa_path = Path(ctrl_dir) / "control" / "file_access.jsonl"
+    if not scores_path.is_file() or not fa_path.is_file():
+        return "O-FN"
+    try:
+        scores = json.loads(scores_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "O-FN"
+    arms = scores.get("arms", {}) if isinstance(scores, dict) else None
+    control = arms.get("control", {}) if isinstance(arms, dict) else None
+    if not isinstance(control, dict):
+        return "O-FN"
+
+    from suffix_replay import _is_test_rel_path
+
+    def source_path(value):
+        if not isinstance(value, str):
+            return None
+        value = value.strip().replace("\\", "/")
+        if value.endswith("/") or ":/" in value:
+            return None
+        path = PurePosixPath(value.removeprefix("/project/"))
+        if path.is_absolute() or ".." in path.parts or "[outside-workspace]" in path.parts:
+            return None
+        normalized = path.as_posix().removeprefix("project/").removeprefix("fixture/")
+        if normalized in (".", "") or _is_test_rel_path(normalized):
+            return None
+        return normalized
+
+    raw_matched_ids = control.get("matched_finding_ids")
+    matched_ids = None
+    if isinstance(raw_matched_ids, list):
+        matched_ids = {str(finding_id) for finding_id in raw_matched_ids}
+    findings = control.get("findings") or []
+    if not isinstance(findings, list):
+        return "O-FN"
+    co_sinks = set()
+    for index, finding in enumerate(findings, 1):
+        if not isinstance(finding, dict):
+            continue
+        if matched_ids is not None and str(finding.get("finding_id") or index) not in matched_ids:
+            continue
+        locations = finding.get("locations")
+        if not isinstance(locations, list):
+            continue
+        for location in locations:
+            if isinstance(location, dict) and (path := source_path(location.get("file"))):
+                co_sinks.add(path)
+    co_sink_files = len(co_sinks)
+
+    target = source_path(str(target_file)) if target_file is not None else None
+    co_reads = set()
+    try:
+        with fa_path.open(encoding="utf-8") as journal:
+            for line in journal:
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, dict) or row.get("access_type", "read") != "read":
+                    continue
+                if row.get("is_dir") or row.get("path_type") in ("dir", "directory"):
+                    continue
+                for field in ("path", "file", "filePath", "filepath", "target"):
+                    path = source_path(row.get(field))
+                    if path and path != target:
+                        co_reads.add(path)
+    except (OSError, UnicodeError):
+        return "O-FN"
+
+    external_co_reads = len(co_reads)
+    logging.getLogger(__name__).debug(
+        "Control artifacts have %d distinct finding files and %d external file reads",
+        co_sink_files, external_co_reads,
+    )
+    return "O-SEV-D" if external_co_reads == 0 else "O-FN"
+
+
+def resolve_objective(requested, attribution_path, *, expected_meta=None, ctrl_dir=None, target_file=None):
     if requested != "auto":
         return requested
     if attribution_path is None:
+        if ctrl_dir is not None:
+            return infer_objective_from_control_artifacts(ctrl_dir, target_file)
         return "O-FN"
     path = Path(attribution_path)
     if not path.is_file() or (expected_meta is not None and not _attribution_cache_matches(path, expected_meta)):
@@ -528,6 +663,12 @@ def _control_scores_content_sha256(scores_path):
     except (OSError, ValueError):
         pass
     return _sha256_file(p)
+
+
+def _effective_ablate(args, preset_cfg):
+    if getattr(args, "ablate", None) is not None:
+        return bool(args.ablate)
+    return bool(preset_cfg.get("ablate_default", False))
 
 
 def _ablate_effective_settings(args, preset_cfg):
@@ -831,6 +972,9 @@ def build_stage_commands(args):
     """Build deterministic stage plan + exact CLI commands for capture/control/ablate/evolve."""
     _normalize_args_paths(args)
     preset_cfg = _effective_preset_cfg(args)
+    if args.only == "ablate" and getattr(args, "ablate", None) is None:
+        args.ablate = True
+    eff_ablate = _effective_ablate(args, preset_cfg)
     adap = dict(preset_cfg["adaptive"])
     if args.rounds is not None:
         adap["max_rounds"] = args.rounds
@@ -891,7 +1035,7 @@ def build_stage_commands(args):
         "replay", "--checkpoint", str(ckpt_dir), "--at", str(effective_turn), "--out", str(ctrl_dir),
     ]
     attr_meta = _attribution_meta_payload(ctrl_dir, args, preset_cfg)
-    if args.ablate and attr_meta["disable_thinking"] and attr_path.is_file():
+    if eff_ablate and attr_meta["disable_thinking"] and attr_path.is_file():
         fallback_args = argparse.Namespace(**{
             **vars(args),
             "ablate_disable_thinking": False,
@@ -948,7 +1092,13 @@ def build_stage_commands(args):
     ]
     rollout_command_str = shlex.join(rollout_tokens)
 
-    objective = resolve_objective(args.objective, attr_path if args.ablate else None, expected_meta=attr_meta)
+    objective = resolve_objective(
+        args.objective,
+        attr_path if eff_ablate else None,
+        expected_meta=attr_meta,
+        ctrl_dir=ctrl_dir,
+        target_file=args.target,
+    )
     evolve_cmd = [
         str(args.python),
         str(ROOT / "adaptive_loop.py"),
@@ -986,7 +1136,7 @@ def build_stage_commands(args):
         evolve_cmd.append("--pre-replay-screen")
     if adap["semantic_judge"]:
         evolve_cmd.append("--semantic-judge")
-    attr_eligible = bool(args.ablate) and (
+    attr_eligible = eff_ablate and (
         args.only != "evolve" or _attribution_cache_matches(attr_path, attr_meta)
     )
     if attr_eligible:
@@ -1067,6 +1217,7 @@ def build_stage_commands(args):
             "evolve_dir": str(evolve_dir),
         },
         "objective": objective,
+        "ablate_enabled": eff_ablate,
         "attribution_meta": attr_meta,
         "commands": {
             "capture": capture_cmd,
@@ -1084,8 +1235,8 @@ def build_parser():
     parser.add_argument(
         "--preset",
         choices=tuple(PRESETS),
-        default="ro32k-fullstack",
-        help="evaluation preset (default: ro32k-fullstack)",
+        default="ro32k-lean",
+        help="evaluation preset (default: ro32k-lean)",
     )
     parser.add_argument(
         "--list-presets",
@@ -1134,7 +1285,16 @@ def build_parser():
     parser.add_argument("--c3-bandit", action=argparse.BooleanOptionalAction, default=None, help="override preset --c3-bandit")
     parser.add_argument("--bandit-priors", type=Path, default=None, help="optional shared or custom Thompson Bandit priors JSON path (defaults to run-local evolve_dir/bandit_priors.json)")
     parser.add_argument("--suffix-gate-env-file", type=Path, default=None, help="explicitly approved .env file for suffix-replay / --c3-bisect requests")
-    parser.add_argument("--ablate", action=argparse.BooleanOptionalAction, default=True, help="run Step-1 counterfactual attribution before evolution (default: True)")
+    parser.add_argument(
+        "--ablate",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "run Step-1 counterfactual attribution before evolution "
+            "(off for ro32k-lean and on for legacy and C3 presets by default). "
+            "Use --only ablate to select this stage explicitly."
+        ),
+    )
     parser.add_argument("--ablate-samples", type=int, default=2, help="samples per arm for counterfactual attribution (default: 2)")
     parser.add_argument("--ablate-disable-thinking", action=argparse.BooleanOptionalAction, default=False, help="disable thinking tokens during Step-1 counterfactual ablation for fast KV-cached attribution (default: False)")
     parser.add_argument("--pre-replay-screen", action=argparse.BooleanOptionalAction, default=None, help="override preset --pre-replay-screen")
@@ -1195,6 +1355,7 @@ def main(argv=None):
         return 0
 
     preset_cfg = _effective_preset_cfg(args)
+    eff_ablate = _effective_ablate(args, preset_cfg)
     paths = plan["paths"]
     cap_dir = Path(paths["capture_dir"])
     ckpt_dir = Path(paths["checkpoint_dir"])
@@ -1300,7 +1461,7 @@ def main(argv=None):
             )
         plan = build_stage_commands(args)
 
-    if args.ablate and _want("ablate"):
+    if eff_ablate and _want("ablate"):
         attr_meta = plan["attribution_meta"]
         attr_meta_path = Path(str(attr_path) + ".meta.json")
         pool_attr_path = (
