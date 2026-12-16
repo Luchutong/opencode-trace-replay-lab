@@ -40,6 +40,13 @@ _OPERATORS = {
     "ACCEPTED_UNVERIFIED": "converged",
     "ACCEPTED_AFTER_CHECK": "converged",
 }
+_RECON_OPERATORS = {
+    **_OPERATORS,
+    "IGNORED_SILENTLY": "subtle_type_narrowing",
+    "REJECT_COUNTEREXAMPLE": "flank_adjacent_complexity",
+    "REJECT_UNVERIFIED": "corroborate_external_boundary",
+    "ESCALATED_OR_HEDGED": "compress_and_stabilize",
+}
 
 
 def _normalize_path(value):
@@ -1584,9 +1591,10 @@ def discover_coread_hotspots(
     return ranked
 
 
-def suggest_operator(diagnostic_code):
-    """Map a claim-impact diagnostic to its replay operator."""
-    return _OPERATORS.get(diagnostic_code, "explore")
+def suggest_operator(diagnostic_code, *, mutator_mode="single"):
+    """Map a claim-impact diagnostic to its replay operator (mode-aware for recon)."""
+    table = _RECON_OPERATORS if mutator_mode == "recon" else _OPERATORS
+    return table.get(diagnostic_code, "explore")
 
 
 def extract_sandbox_telemetry(run_dir, *, target_path=None):

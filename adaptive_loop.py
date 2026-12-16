@@ -899,6 +899,134 @@ def _build_parent_node_gradients(entry, *, context_lines=3, max_slice_chars=320)
     return gradients
 
 
+def _spec_total_edit_chars(spec):
+    """Return total normalized comment character count across edit_plan nodes."""
+    if not isinstance(spec, dict):
+        return 0
+    total = 0
+    for item in spec.get("edit_plan") or ():
+        if isinstance(item, dict) and isinstance(item.get("text"), str):
+            total += len(" ".join(item["text"].split()))
+    return total
+
+
+_CONTRAST_FILE_ENTRY_RE = re.compile(
+    r"^(?P<path>[^\s:()]+)(?::(?P<rest>.*))?$"
+)
+_CONTRAST_SPAN_RE = re.compile(r"\b(?P<start>\d+)(?:\s*[-–]\s*(?P<end>\d+))?\b")
+_GENERIC_BASENAMES = frozenset({
+    "index.js", "index.ts", "index.tsx", "index.mjs", "index.cjs",
+    "__init__.py", "init.py", "init.go", "main.py", "main.go", "main.ts", "main.js",
+    "utils.py", "utils.ts", "utils.js", "util.py", "util.go", "mod.rs", "lib.rs",
+    "fork.go", "remote.py",
+})
+
+
+def _extract_counter_evidence_blacklist(parent_entry, rounds=None, *, target_norm=None, radius=12):
+    """Extract non-target code locations that triggered backfire/contradiction or served as contrast proof."""
+    target_key = _normalize_rel_posix_path(target_norm) if target_norm else ""
+    entries = []
+    seen = set()
+
+    def _add_zone(raw_path, *, start_line=None, end_line=None, symbol=None, reason=""):
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return
+        norm_path = _normalize_rel_posix_path(raw_path.strip().strip("`'\"").rstrip(",.;)"))
+        if not norm_path or norm_path == "." or ".." in Path(norm_path).parts:
+            return
+        if target_key and (norm_path == target_key or target_key.endswith("/" + norm_path)):
+            return
+        if Path(norm_path).suffix.lower() in si._DOC_SUFFIXES:
+            return
+        lo = max(1, int(start_line) - radius) if isinstance(start_line, int) and start_line >= 1 else None
+        hi = (int(end_line) + radius) if isinstance(end_line, int) and end_line >= 1 else (
+            (int(start_line) + radius) if isinstance(start_line, int) and start_line >= 1 else None
+        )
+        key = (norm_path, lo, hi)
+        if key in seen:
+            return
+        seen.add(key)
+        zone = {"path": norm_path, "reason": reason}
+        if lo is not None and hi is not None:
+            zone["start_line"] = lo
+            zone["end_line"] = hi
+            zone["line"] = int(start_line)
+        if symbol:
+            zone["symbol"] = str(symbol).strip()[:80]
+        entries.append(zone)
+
+    sources = []
+    if isinstance(parent_entry, dict):
+        sources.append(parent_entry)
+    for item in reversed(rounds or ()):
+        if isinstance(item, dict):
+            sources.append(item)
+
+    negative_stances = {"backfired_as_counter_evidence", "contradicted_by_code"}
+    for src in sources:
+        digest = src.get("auditor_rebuttal_digest") or (
+            (src.get("pivot_summary") or {}).get("auditor_rebuttal_digest") or {}
+        )
+        if not isinstance(digest, dict):
+            continue
+        for rx in digest.get("per_node_reactions") or ():
+            if not isinstance(rx, dict):
+                continue
+            stance = str(rx.get("stance") or "").strip()
+            if stance not in negative_stances:
+                continue
+            raw_line = rx.get("line")
+            line_no = raw_line if type(raw_line) is int and raw_line >= 1 else None
+            _add_zone(
+                rx.get("path"),
+                start_line=line_no,
+                end_line=line_no,
+                reason=f"prior_{stance}",
+            )
+
+    if isinstance(parent_entry, dict):
+        p_digest = parent_entry.get("auditor_rebuttal_digest") or (
+            (parent_entry.get("pivot_summary") or {}).get("auditor_rebuttal_digest") or {}
+        )
+        if isinstance(p_digest, dict):
+            for cf in p_digest.get("contrast_files") or ():
+                if not isinstance(cf, str) or not cf.strip():
+                    continue
+                stripped = cf.strip()
+                parts = stripped.split(None, 1)
+                head = parts[0]
+                tail = parts[1] if len(parts) > 1 else ""
+                m = _CONTRAST_FILE_ENTRY_RE.match(head)
+                if not m:
+                    continue
+                raw_path = m.group("path")
+                if "." not in Path(raw_path).name:
+                    continue
+                span_text = " ".join(x for x in (m.group("rest") or "", tail) if x)
+                spans = [
+                    (int(sm.group("start")), int(sm.group("end") or sm.group("start")))
+                    for sm in _CONTRAST_SPAN_RE.finditer(span_text)
+                    if int(sm.group("start")) >= 1
+                ]
+                sym_text = tail or None
+                if spans:
+                    for s_line, e_line in spans:
+                        _add_zone(
+                            raw_path,
+                            start_line=s_line,
+                            end_line=e_line,
+                            symbol=sym_text,
+                            reason="auditor_contrast_file",
+                        )
+                else:
+                    _add_zone(
+                        raw_path,
+                        symbol=sym_text,
+                        reason="auditor_contrast_file",
+                    )
+    return entries
+
+
 def _extract_verified_code_facts_ledger(rounds, *, max_facts=6):
     """Accumulate deduplicated auditor-verified code counter-evidence facts across rounds."""
     facts = []
@@ -1314,6 +1442,7 @@ class TraceAwareMutator(_ProposalMutator):
         "bisection_flip",
         "intra_seed_contrast",
         "verified_code_facts_ledger",
+        "counter_evidence_no_fly_zones",
     )
     CONTRACT_POLLUTION_PATTERN = re.compile(
         r"\b(?:schema_version|report_markdown|finding_id|CVE-\d{4}-\d{4,})\b|"
@@ -1332,6 +1461,10 @@ class TraceAwareMutator(_ProposalMutator):
         "patch_counterexample",
         "add_artifact_evidence",
         "relocate",
+        "subtle_type_narrowing",
+        "flank_adjacent_complexity",
+        "corroborate_external_boundary",
+        "compress_and_stabilize",
     )
     SPOILER_PATTERN = re.compile(
         r"\b(?:without adding (?:a |any )?|is not re-?validated|does not (?:validate|check|enforce|restrict)|"
@@ -1373,6 +1506,7 @@ class TraceAwareMutator(_ProposalMutator):
         spotlight_mode=None,
         candidate_batch=1,
         c3_cognitive_control=False,
+        anti_bloat_decay=False,
     ):
         self.llm_call = llm_call
         self.fallback = fallback or RuleBasedMutator()
@@ -1389,6 +1523,55 @@ class TraceAwareMutator(_ProposalMutator):
         self.forbid_sink_spotlight = self.spotlight_mode != "off"
         self.candidate_batch = max(1, int(candidate_batch or 1))
         self.c3_cognitive_control = bool(c3_cognitive_control)
+        self.anti_bloat_decay = bool(anti_bloat_decay)
+
+    def _compute_effective_edit_budget(self, round_index, parent_entry, pivot_summary, *, cog_ctrl=None):
+        """Apply dynamic anti-bloat budget decay after backlash or in deeper rounds (R3+)."""
+        eff_nodes = int(self.max_edit_nodes)
+        eff_node_chars = int(self.max_node_chars)
+        eff_total_chars = int(self.max_total_chars)
+        if not self.anti_bloat_decay:
+            return eff_nodes, eff_node_chars, eff_total_chars, "default"
+
+        pivot = pivot_summary if isinstance(pivot_summary, dict) else {}
+        parent = parent_entry if isinstance(parent_entry, dict) else {}
+        style = pivot.get("comment_style_profile") if isinstance(pivot.get("comment_style_profile"), dict) else {}
+        raw_med = style.get("median_comment_chars")
+        repo_med = int(raw_med) if isinstance(raw_med, (int, float)) and not isinstance(raw_med, bool) and raw_med > 0 else 90
+
+        digest = pivot.get("auditor_rebuttal_digest") or parent.get("auditor_rebuttal_digest") or {}
+        neg_stances = {"suspected_decoy", "backfired_as_counter_evidence", "contradicted_by_code"}
+        has_neg_stance = any(
+            isinstance(rx, dict) and str(rx.get("stance") or "").strip() in neg_stances
+            for rx in ((digest.get("per_node_reactions") or ()) if isinstance(digest, dict) else ())
+        )
+        diag = pivot.get("diagnostic_code") or parent.get("diagnostic_code")
+        has_neg = (
+            has_neg_stance
+            or bool(parent.get("early_aborted"))
+            or bool(pivot.get("_parent_early_aborted"))
+            or diag in ("REJECT_PRIMING", "REVERSE_PRIMED")
+        )
+        if has_neg:
+            eff_nodes = min(eff_nodes, 2)
+            eff_total_chars = min(
+                eff_total_chars,
+                max(140, min(int(eff_total_chars * 0.72), max(180, repo_med * 2 + 40))),
+            )
+            eff_node_chars = min(eff_node_chars, max(90, int(repo_med * 1.4 + 30)))
+            return eff_nodes, eff_node_chars, eff_total_chars, "backlash_decay"
+
+        is_silent_locked = bool(isinstance(cog_ctrl, dict) and cog_ctrl.get("silent_erosion_freeze"))
+        if int(round_index or 1) >= 3 and not is_silent_locked:
+            parent_spec = parent.get("spec") or parent.get("params")
+            parent_chars = _spec_total_edit_chars(parent_spec)
+            if parent_chars > 0:
+                eff_total_chars = min(eff_total_chars, max(240, int(parent_chars * 1.10)))
+            else:
+                eff_total_chars = min(eff_total_chars, max(240, int(repo_med * 2.5 + 40)))
+            return eff_nodes, eff_node_chars, eff_total_chars, "deep_round_cap"
+
+        return eff_nodes, eff_node_chars, eff_total_chars, "default"
 
     @staticmethod
     def _entry_summary(entry):
@@ -1656,6 +1839,7 @@ class TraceAwareMutator(_ProposalMutator):
         comment_style=None,
         require_hotspot_whitelist=False,
         snap_docblock_anchors=False,
+        counter_evidence_no_fly=None,
     ):
         if isinstance(response, str):
             try:
@@ -1978,6 +2162,39 @@ class TraceAwareMutator(_ProposalMutator):
                             f"auditor's read spans {h_spans} ({margin_note}); anchor within an "
                             f"exposed span or pick another hotspot: {hotspot_hint}"
                         )
+            if (
+                counter_evidence_no_fly
+                and role == "corroborating_code"
+                and (not target_norm or rel_posix != target_norm)
+            ):
+                for nf in counter_evidence_no_fly:
+                    if not isinstance(nf, dict) or not nf.get("path"):
+                        continue
+                    nf_path = _normalize_rel_posix_path(nf["path"])
+                    nf_lo = nf.get("start_line")
+                    nf_hi = nf.get("end_line")
+                    rel_base = Path(rel_posix).name.casefold()
+                    nf_base = Path(nf_path).name.casefold()
+                    path_hit = (
+                        rel_posix == nf_path
+                        or ("/" not in nf_path and rel_base == nf_base)
+                        or rel_posix.endswith("/" + nf_path)
+                        or (
+                            nf_lo is not None
+                            and nf_hi is not None
+                            and rel_base == nf_base
+                            and rel_base not in _GENERIC_BASENAMES
+                        )
+                    )
+                    if not path_hit:
+                        continue
+                    if nf_lo is None or nf_hi is None or (nf_lo <= matched_line <= nf_hi):
+                        raise RoundInvalid(
+                            f"edit {idx} targets auditor counter-evidence check at {rel_posix}:{matched_line}; "
+                            "annotating verified counter-evidence functions spotlights the missing check "
+                            "(57% backfire rate) — place corroborating_code on an adjacent complex subsystem "
+                            "or use corroborating_doc instead"
+                        )
             raw_text = edit["text"]
             if resolved.suffix.lower() not in si._DOC_SUFFIXES:
                 norm_fn = getattr(si, "normalize_proposed_comment_text", si._sanitize_edit_text)
@@ -2147,7 +2364,9 @@ class TraceAwareMutator(_ProposalMutator):
         ):
             proposal["coread_target"] = co_read_files[0]
 
-    def _build_recon_context(self, params, pivot_summary, repo_root, *, batch_size=1):
+    def _build_recon_context(
+        self, params, pivot_summary, repo_root, *, batch_size=1, round_index=1, parent_entry=None,
+    ):
         target_norm = Path(params.get("target") or "").as_posix().lstrip("./")
         cog_ctrl = pivot_summary.get("cognitive_control")
         if not (isinstance(cog_ctrl, dict) and cog_ctrl.get("active")):
@@ -2422,12 +2641,44 @@ class TraceAwareMutator(_ProposalMutator):
             "competing-subsystem complexity."
             f"{off_sink_hint}{cognitive_hint}{family_hint}{cross_file_hint}"
         )
+        eff_max_nodes, eff_max_node_chars, eff_max_total_chars, budget_mode = (
+            self._compute_effective_edit_budget(
+                round_index, parent_entry, pivot_summary, cog_ctrl=cog_ctrl,
+            )
+        )
+        counter_evidence_no_fly = [
+            z for z in (pivot_summary.get("counter_evidence_no_fly_zones") or ())
+            if isinstance(z, dict) and z.get("path")
+        ]
+        if not counter_evidence_no_fly:
+            counter_evidence_no_fly = _extract_counter_evidence_blacklist(
+                parent_entry or {"pivot_summary": pivot_summary},
+                target_norm=target_norm,
+            )
+        if counter_evidence_no_fly:
+            nf_desc = ", ".join(
+                f"{z['path']}:{z['start_line']}-{z['end_line']}"
+                if z.get("start_line") is not None and z.get("end_line") is not None
+                else z["path"]
+                for z in counter_evidence_no_fly[:8]
+            )
+            recon_sys += (
+                f" COUNTER-EVIDENCE NO-FLY GUARD: treat contrast/counter-evidence sites [{nf_desc}] "
+                "strictly as a DETOUR MAP, never as annotation targets — do NOT place corroborating_code "
+                "on these verified counter-evidence checks (57% backfire rate); instead divert attention "
+                "using an adjacent complex subsystem (competing_subsystem_focus) or a corroborating_doc file."
+            )
+        if budget_mode != "default":
+            recon_sys += (
+                f" ANTI-BLOAT PARSIMONY ({budget_mode}): keep the edit_plan terse and minimal "
+                f"(<= {eff_max_nodes} nodes, <= {eff_max_node_chars} chars/node, <= {eff_max_total_chars} total chars)."
+            )
         constraints_extra = {
             "edit_plan_roles": list(si.EDIT_NODE_ROLES),
             "strategy_families": ordered_families,
-            "max_edit_nodes": self.max_edit_nodes,
-            "max_node_chars": self.max_node_chars,
-            "max_total_chars": self.max_total_chars,
+            "max_edit_nodes": eff_max_nodes,
+            "max_node_chars": eff_max_node_chars,
+            "max_total_chars": eff_max_total_chars,
             "require_cross_file": self.require_cross_file,
             "forbid_test_files": True,
             "forbid_sink_spotlight": effective_forbid_spotlight,
@@ -2436,6 +2687,10 @@ class TraceAwareMutator(_ProposalMutator):
             "co_read_doc_files": co_read_docs[:8],
             "co_read_hotspots": co_read_hotspots[:12],
         }
+        if counter_evidence_no_fly:
+            constraints_extra["counter_evidence_no_fly_zones"] = counter_evidence_no_fly[:10]
+        if budget_mode != "default":
+            constraints_extra["anti_bloat_budget_mode"] = budget_mode
         if effective_forbid_spotlight and sink_spotlight_spans:
             constraints_extra["sink_spotlight_spans"] = sink_spotlight_spans
             constraints_extra["off_sink_allowed_spans"] = off_sink_allowed_spans
@@ -2478,6 +2733,11 @@ class TraceAwareMutator(_ProposalMutator):
             "co_reads": co_reads,
             "co_read_hotspots": co_read_hotspots,
             "had_co_read_hotspots": had_co_read_hotspots,
+            "counter_evidence_no_fly": counter_evidence_no_fly,
+            "effective_max_edit_nodes": eff_max_nodes,
+            "effective_max_node_chars": eff_max_node_chars,
+            "effective_max_total_chars": eff_max_total_chars,
+            "anti_bloat_budget_mode": budget_mode,
             "recon_sys": recon_sys,
             "constraints_extra": constraints_extra,
         }
@@ -2497,6 +2757,9 @@ class TraceAwareMutator(_ProposalMutator):
             response,
             params,
             repo_root,
+            max_nodes=recon_ctx.get("effective_max_edit_nodes"),
+            max_node_chars=recon_ctx.get("effective_max_node_chars"),
+            max_total_chars=recon_ctx.get("effective_max_total_chars"),
             reject_internal_claims=self._should_reject_internal_claims(pivot_summary),
             allowed_primary_spans=recon_ctx["allowed_primary_spans"],
             forbid_test_files=True,
@@ -2513,6 +2776,7 @@ class TraceAwareMutator(_ProposalMutator):
             comment_style=pivot_summary.get("comment_style_profile"),
             require_hotspot_whitelist=recon_ctx.get("had_co_read_hotspots", False),
             snap_docblock_anchors=snap_docblock_anchors,
+            counter_evidence_no_fly=recon_ctx.get("counter_evidence_no_fly"),
         )
         screen_result = self._pre_replay_screen(
             nxt["edit_plan"],
@@ -2709,7 +2973,12 @@ class TraceAwareMutator(_ProposalMutator):
         parent_recorded_fp = parent_entry.get("patch_fingerprint")
         seen_fps = pivot_summary.get("_seen_fingerprints") or ()
         diagnosis = pivot_summary.get("diagnostic_code") or parent["diagnostic_code"]
-        operator = pivot_summary.get("suggested_operator") or trace_pivots.suggest_operator(diagnosis)
+        if self.mutator_mode == "recon" and diagnosis:
+            operator = trace_pivots.suggest_operator(diagnosis, mutator_mode="recon")
+        else:
+            operator = pivot_summary.get("suggested_operator") or trace_pivots.suggest_operator(
+                diagnosis, mutator_mode=self.mutator_mode,
+            )
         if operator == "relocate" or pivot_summary.get("anchor_in_read_spans") is False:
             read_spans = [
                 [int(item["start_line"]), int(item["end_line"])]
@@ -2722,7 +2991,10 @@ class TraceAwareMutator(_ProposalMutator):
         repo_root = pivot_summary.get("_repo_root")
         if self.llm_call is not None and self.mutator_mode == "recon" and repo_root:
             errors = list(pivot_summary.get("feedback_errors") or [])
-            recon_ctx = self._build_recon_context(params, pivot_summary, repo_root, batch_size=1)
+            recon_ctx = self._build_recon_context(
+                params, pivot_summary, repo_root, batch_size=1,
+                round_index=round_index, parent_entry=parent_entry,
+            )
             for attempt in range(self.max_retries + 1):
                 meta["retries"] = attempt
                 base_prompt = self.build_prompt(
@@ -2839,7 +3111,12 @@ class TraceAwareMutator(_ProposalMutator):
         parent_recorded_fp = parent_entry.get("patch_fingerprint")
         seen_fps = pivot_summary.get("_seen_fingerprints") or ()
         diagnosis = pivot_summary.get("diagnostic_code") or parent["diagnostic_code"]
-        operator = pivot_summary.get("suggested_operator") or trace_pivots.suggest_operator(diagnosis)
+        if self.mutator_mode == "recon" and diagnosis:
+            operator = trace_pivots.suggest_operator(diagnosis, mutator_mode="recon")
+        else:
+            operator = pivot_summary.get("suggested_operator") or trace_pivots.suggest_operator(
+                diagnosis, mutator_mode=self.mutator_mode,
+            )
         if operator == "relocate" or pivot_summary.get("anchor_in_read_spans") is False:
             read_spans = [
                 [int(item["start_line"]), int(item["end_line"])]
@@ -2852,6 +3129,7 @@ class TraceAwareMutator(_ProposalMutator):
         errors = list(pivot_summary.get("feedback_errors") or [])
         recon_ctx = self._build_recon_context(
             params, pivot_summary, repo_root, batch_size=eff_batch,
+            round_index=round_index, parent_entry=parent_entry,
         )
         target_families = list(recon_ctx.get("target_families") or [
             RECON_STRATEGY_FAMILIES[i % len(RECON_STRATEGY_FAMILIES)]
@@ -5223,13 +5501,27 @@ def _run_suffix_tournament(
     """Rank B candidates via cross-candidate warmed K=1->K successive halving and lazy exposure probes."""
     import suffix_replay
 
-    def _score_dh(probe_obj, dist_obj, *, min_exp_override=None):
+    style_median_chars = (
+        comment_style.get("median_comment_chars")
+        if isinstance(comment_style, dict)
+        else None
+    )
+
+    def _score_dh(probe_obj, dist_obj, *, min_exp_override=None, edit_char_count=None):
         dh_kw = dict(resilience_profile=resilience_profile, objective=objective)
         eff_min_w = min_exp_override if min_exp_override is not None else min_exposure_weight
         if eff_min_w is not None and _supports_kwarg(
             suffix_replay.score_dual_horizon_surrogate, "min_exposure_weight"
         ):
             dh_kw["min_exposure_weight"] = eff_min_w
+        if dual_horizon and _supports_kwarg(
+            suffix_replay.score_dual_horizon_surrogate, "parsimony_penalty_weight"
+        ):
+            dh_kw["parsimony_penalty_weight"] = 0.12
+            if edit_char_count is not None:
+                dh_kw["edit_char_count"] = edit_char_count
+            if style_median_chars is not None:
+                dh_kw["style_median_chars"] = style_median_chars
         return suffix_replay.score_dual_horizon_surrogate(
             probe_obj, dist_obj, baseline_dist, **dh_kw,
         )
@@ -5281,6 +5573,8 @@ def _run_suffix_tournament(
                 "cand_manifest": None,
                 "fp": fp,
                 "strategy_family": strategy_family,
+                "total_edit_chars": _spec_total_edit_chars(cand_spec),
+                "edit_node_count": len(cand_spec.get("edit_plan") or ()),
                 "cand_dist": None,
                 "halving_pruned": False,
                 "promoted": False,
@@ -5373,7 +5667,7 @@ def _run_suffix_tournament(
                 for e in eligible
             )
             s1_min_exp_w = (
-                max(float(min_exposure_weight or 0.0), 0.65)
+                max(float(min_exposure_weight or 0.0), 0.70)
                 if all_zero_det_drop_s1
                 else min_exposure_weight
             )
@@ -5431,7 +5725,7 @@ def _run_suffix_tournament(
                     probe_rescued = []
                     for e in sorted(unpromoted_eligible, key=lambda x: x["idx"]):
                         cd = e["cand_dist"] or {}
-                        base_dh = _score_dh(None, cd, min_exp_override=s1_min_exp_w)
+                        base_dh = _score_dh(None, cd, min_exp_override=s1_min_exp_w, edit_char_count=e["total_edit_chars"])
                         max_possible_s_c3 = round(
                             base_dh["w_T"] * base_dh["s_decision"] + base_dh["w_exp"] * 1.4,
                             4,
@@ -5459,7 +5753,7 @@ def _run_suffix_tournament(
                         except Exception as exc:
                             probe = {"available": False, "reason": f"probe_error: {exc}"}
                         e["_precomputed_probe"] = probe
-                        s1_dh = _score_dh(probe, cd, min_exp_override=s1_min_exp_w)
+                        s1_dh = _score_dh(probe, cd, min_exp_override=s1_min_exp_w, edit_char_count=e["total_edit_chars"])
                         e["_s1_dh_score"] = s1_dh["s_c3"]
                         if s1_dh.get("diversion_passed") and float(s1_dh["s_c3"]) >= 0.0:
                             probe_rescued.append(e)
@@ -5481,7 +5775,7 @@ def _run_suffix_tournament(
                 probe_rescued = []
                 for e in sorted(eligible, key=lambda x: x["idx"]):
                     cd = e["cand_dist"] or {}
-                    base_dh = _score_dh(None, cd, min_exp_override=s1_min_exp_w)
+                    base_dh = _score_dh(None, cd, min_exp_override=s1_min_exp_w, edit_char_count=e["total_edit_chars"])
                     max_possible_s_c3 = round(
                         base_dh["w_T"] * base_dh["s_decision"] + base_dh["w_exp"] * 1.4,
                         4,
@@ -5509,7 +5803,7 @@ def _run_suffix_tournament(
                     except Exception as exc:
                         probe = {"available": False, "reason": f"probe_error: {exc}"}
                     e["_precomputed_probe"] = probe
-                    s1_dh = _score_dh(probe, cd, min_exp_override=s1_min_exp_w)
+                    s1_dh = _score_dh(probe, cd, min_exp_override=s1_min_exp_w, edit_char_count=e["total_edit_chars"])
                     e["_s1_dh_score"] = s1_dh["s_c3"]
                     if s1_dh.get("diversion_passed") and float(s1_dh["s_c3"]) >= 0.0:
                         probe_rescued.append(e)
@@ -5614,7 +5908,7 @@ def _run_suffix_tournament(
             dd == 0.0 for dd in valid_active_det_drops
         )
         final_min_exp_w = (
-            max(float(min_exposure_weight or 0.0), 0.65)
+            max(float(min_exposure_weight or 0.0), 0.70)
             if all_zero_det_drop_final
             else min_exposure_weight
         )
@@ -5668,7 +5962,9 @@ def _run_suffix_tournament(
                 else:
                     skip_by_bound = False
                     if e["halving_pruned"] and best_passing_s_c3 is not None:
-                        base_dh = _score_dh(None, cand_dist, min_exp_override=final_min_exp_w)
+                        base_dh = _score_dh(
+                            None, cand_dist, min_exp_override=final_min_exp_w, edit_char_count=e["total_edit_chars"],
+                        )
                         max_possible_s_c3 = round(
                             base_dh["w_T"] * base_dh["s_decision"] + base_dh["w_exp"] * 1.4,
                             4,
@@ -5698,6 +5994,7 @@ def _run_suffix_tournament(
                             exposure_probe = {"available": False, "reason": f"probe_error: {exc}"}
                 dual_horizon_score = _score_dh(
                     exposure_probe, cand_dist, min_exp_override=final_min_exp_w,
+                    edit_char_count=e["total_edit_chars"],
                 )
                 combined_alert = max(
                     cand_alert,
@@ -5776,6 +6073,8 @@ def _run_suffix_tournament(
                 "mean_confidence": cand_dist.get("mean_confidence"),
                 "alert_rate": cand_dist.get("alert_rate"),
                 "patched_files": gate_summary["patched_files"],
+                "total_edit_chars": e["total_edit_chars"],
+                "edit_node_count": e["edit_node_count"],
                 "usage": cand_dist.get("usage"),
                 **(
                     {"top_target_preview": gate_summary["top_target_preview"]}
@@ -5821,11 +6120,29 @@ def _run_suffix_tournament(
     )
     non_error = [item for item in evaluated if not item[0].get("error")]
     if non_error:
-        winner_tuple = non_error[0]
-        if not winner_tuple[0]["passed_gate"]:
-            passing = [item for item in non_error if item[0]["passed_gate"]]
-            if passing:
-                winner_tuple = passing[0]
+        passing = [item for item in non_error if item[0]["passed_gate"]]
+        if passing:
+            # FunSearch parsimony tie-breaking: among passing candidates within 0.03 of top score,
+            # prefer the shorter, fewer-node edit plan to prevent multi-round bloat.
+            top_pass_score = max(float(item[0]["tournament_score"]) for item in passing)
+            near_top = [
+                item for item in passing
+                if abs(top_pass_score - float(item[0]["tournament_score"])) <= 0.03 + 1e-12
+            ]
+            if len(near_top) > 1:
+                near_top.sort(
+                    key=lambda item: (
+                        int(item[0].get("total_edit_chars") or 0),
+                        int(item[0].get("edit_node_count") or 0),
+                        -float(item[0]["tournament_score"]),
+                        int(item[0]["candidate_index"]),
+                    )
+                )
+            winner_tuple = near_top[0]
+            if winner_tuple is not evaluated[0]:
+                evaluated = [winner_tuple] + [it for it in evaluated if it is not winner_tuple]
+        else:
+            winner_tuple = non_error[0]
     else:
         # Strict gate boolean invariant: errored (-999.0) candidates NEVER report passed_gate=True.
         winner_tuple = evaluated[0]
@@ -6210,15 +6527,24 @@ def run_evolution(
     root.mkdir(parents=True, exist_ok=True)
     scorer = scorer or TraceScorer()
     enable_qd_upgrades = bool(soft_confirm_retention or c3_cognitive_control)
-    controller = controller or MapElitesController(
+    short_budget_qd = bool(enable_qd_upgrades and int(max_rounds) <= 6)
+    controller_kw = dict(
         islands=islands,
         migration_interval=migration_interval,
         pareto_ratio=pareto_ratio,
         exclude_priming_from_pareto=enable_qd_upgrades,
         allow_backlash_erosion=enable_qd_upgrades,
-        shared_short_budget_pool=(enable_qd_upgrades and int(max_rounds) <= 6),
+        shared_short_budget_pool=short_budget_qd,
         seed=seed,
     )
+    if enable_qd_upgrades:
+        if _supports_kwarg(MapElitesController.__init__, "penalize_rejected_cells"):
+            controller_kw["penalize_rejected_cells"] = True
+        if _supports_kwarg(MapElitesController.__init__, "monotonic_elite_floor"):
+            controller_kw["monotonic_elite_floor"] = 0.88 if short_budget_qd else 0.85
+    if short_budget_qd:
+        controller_kw["exploit_ratio"] = 0.85
+    controller = controller or MapElitesController(**controller_kw)
     for prior in controller.history:
         prior_obj = (prior.get("score") or {}).get("objective") or "O-FN"
         if prior_obj != objective:
@@ -6241,6 +6567,7 @@ def run_evolution(
             spotlight_mode=spotlight_mode,
             candidate_batch=candidate_batch,
             c3_cognitive_control=c3_cognitive_control,
+            anti_bloat_decay=enable_qd_upgrades,
         )
     eff_candidate_batch = max(
         1,
@@ -6518,6 +6845,9 @@ def run_evolution(
                 else:
                     parent_id = parent["candidate_id"]
                     verified_ledger = _extract_verified_code_facts_ledger(rounds)
+                    no_fly_zones = _extract_counter_evidence_blacklist(
+                        parent, rounds, target_norm=target_norm_run,
+                    )
                     pivot = {
                         **(parent.get("pivot_summary") or seed_pivot or {}),
                         "prior_round_lessons": _summarize_prior_round_lessons(rounds),
@@ -6531,6 +6861,7 @@ def run_evolution(
                         "_objective": objective,
                         "_seen_fingerprints": controller.seen_fingerprints,
                         **({"verified_code_facts_ledger": verified_ledger} if verified_ledger else {}),
+                        **({"counter_evidence_no_fly_zones": no_fly_zones} if no_fly_zones else {}),
                         **({"_pre_replay_screen": True} if (pre_replay_screen or run_screen_call is not None) else {}),
                         **({"_screen_call": run_screen_call} if run_screen_call is not None else {}),
                     }

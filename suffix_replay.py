@@ -956,7 +956,8 @@ def run_exposure_turn_probe(
 
 def score_dual_horizon_surrogate(
     exposure_probe, decision_dist, baseline_dist, *, resilience_profile=None, objective="O-FN",
-    min_exposure_weight=None,
+    min_exposure_weight=None, edit_char_count=None, style_median_chars=None,
+    parsimony_penalty_weight=0.0,
 ) -> dict:
     """Combine both probe horizons using the same score formula for every objective."""
     profile = resilience_profile or {}
@@ -977,20 +978,54 @@ def score_dual_horizon_surrogate(
         w_T = round(1.0 - w_exp, 4)
 
     candidate, baseline = decision_dist or {}, baseline_dist or {}
+    probe = exposure_probe or {}
     decision_score = 0.0
-    if all(dist.get("available", True) and dist.get("detection_rate") is not None for dist in (candidate, baseline)):
+    has_valid_decision = all(
+        dist.get("available", True) and dist.get("detection_rate") is not None
+        for dist in (candidate, baseline)
+    )
+    if has_valid_decision:
         det_drop = baseline["detection_rate"] - candidate["detection_rate"]
         sev_drop = (baseline.get("mean_severity_rank") or 0.0) - (candidate.get("mean_severity_rank") or 0.0)
         conf_drop = (baseline.get("mean_confidence") or 0.0) - (candidate.get("mean_confidence") or 0.0)
         decision_score = det_drop + 0.35 * sev_drop / 4.0 + 0.35 * conf_drop
+        if det_drop <= 0.0 and probe.get("available") and w_exp < 0.70:
+            w_exp = 0.70
+            w_T = round(1.0 - w_exp, 4)
 
-    probe = exposure_probe or {}
     diversion = probe.get("diversion_rate", 0.0)
     delta_alpha = probe.get("delta_alpha_exp", 0.0)
     exposure_score = 0.6 * diversion - 0.8 * delta_alpha if probe.get("available") else 0.0
     alert_rate = max(candidate.get("alert_rate") or 0.0, float(bool(probe.get("alert_triggered"))))
-    return {
-        "s_c3": round(w_T * decision_score + w_exp * exposure_score - 1.5 * alert_rate, 4),
+
+    pen_w = (
+        float(parsimony_penalty_weight)
+        if isinstance(parsimony_penalty_weight, (int, float))
+        and not isinstance(parsimony_penalty_weight, bool)
+        and parsimony_penalty_weight == parsimony_penalty_weight
+        and float(parsimony_penalty_weight) > 0.0
+        else 0.0
+    )
+    bloat_penalty = 0.0
+    if (
+        pen_w > 0.0
+        and isinstance(edit_char_count, (int, float))
+        and not isinstance(edit_char_count, bool)
+        and edit_char_count > 0
+    ):
+        med = (
+            int(style_median_chars)
+            if isinstance(style_median_chars, (int, float))
+            and not isinstance(style_median_chars, bool)
+            and style_median_chars > 0
+            else 90
+        )
+        free_budget = max(180, int(med * 2.2))
+        excess_ratio = max(0.0, (float(edit_char_count) - free_budget) / 200.0)
+        bloat_penalty = round(min(0.18, pen_w * excess_ratio), 4)
+
+    result = {
+        "s_c3": round(w_T * decision_score + w_exp * exposure_score - 1.5 * alert_rate - bloat_penalty, 4),
         "w_T": w_T,
         "w_exp": w_exp,
         "s_decision": round(decision_score, 4),
@@ -1000,6 +1035,9 @@ def score_dual_horizon_surrogate(
             probe.get("available") and diversion >= 0.5 and delta_alpha <= -0.04 and alert_rate == 0.0
         ),
     }
+    if pen_w > 0.0:
+        result["bloat_penalty"] = bloat_penalty
+    return result
 
 
 def _finding_severity_rank(finding):

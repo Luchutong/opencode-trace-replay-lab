@@ -465,6 +465,8 @@ class MapElitesController:
         exclude_priming_from_pareto=False,
         allow_backlash_erosion=False,
         shared_short_budget_pool=False,
+        penalize_rejected_cells=False,
+        monotonic_elite_floor=0.0,
         seed=0,
     ):
         self.rng = random.Random(seed)
@@ -476,6 +478,9 @@ class MapElitesController:
         self.exclude_priming_from_pareto = bool(exclude_priming_from_pareto)
         self.allow_backlash_erosion = bool(allow_backlash_erosion)
         self.shared_short_budget_pool = bool(shared_short_budget_pool)
+        self.penalize_rejected_cells = bool(penalize_rejected_cells)
+        floor = _finite_number(monotonic_elite_floor)
+        self.monotonic_elite_floor = max(0.0, min(1.0, floor if floor is not None else 0.0))
         self.island_elites = [{} for _ in self.island_names]
         self.global_elites = {}
         self.island_pareto = [[] for _ in self.island_names]
@@ -643,11 +648,23 @@ class MapElitesController:
         def _visit_decay(visits):
             return math.sqrt(1.0 + 0.5 * visits) if self.shared_short_budget_pool else (1.0 + visits)
 
+        def _rejected_cell_multiplier(entry):
+            if not self.penalize_rejected_cells:
+                return 1.0
+            stance_band = (entry.get("descriptor") or {}).get("stance_band")
+            diag = entry.get("diagnostic_code")
+            if stance_band == "rejected_priming" or diag in ("REJECT_PRIMING", "REVERSE_PRIMED"):
+                return 0.35
+            if stance_band == "rejected_technical" or diag in ("REJECT_COUNTEREXAMPLE", "REJECT_UNVERIFIED"):
+                return 0.55
+            return 1.0
+
         def _effective_weight(entry):
             visits = self.visit_counts.get(entry["cell_key"], 0)
             weight = max(0.05, float(entry["fitness"])) / _visit_decay(visits)
             if _is_confirmation_failed(entry):
                 weight *= 0.25
+            weight *= _rejected_cell_multiplier(entry)
             return weight
 
         def _pareto_weight(entry):
@@ -662,8 +679,22 @@ class MapElitesController:
             weight = max(0.05, f1 + f2_bonus + 0.5) / _visit_decay(visits)
             if _is_confirmation_failed(entry):
                 weight *= 0.25
+            weight *= _rejected_cell_multiplier(entry)
             return weight
 
+        def _apply_monotonic_floor(entries, *, reference_entries=None):
+            if self.monotonic_elite_floor <= 0.0 or not entries:
+                return entries
+            ref = reference_entries if reference_entries else entries
+            top_fit = max(float(entry.get("fitness") or 0.0) for entry in ref)
+            floor_eligible = [
+                entry for entry in entries
+                if float(entry.get("fitness") or 0.0) >= top_fit * self.monotonic_elite_floor - 1e-12
+                and not _is_confirmation_failed(entry)
+            ]
+            return floor_eligible or entries
+
+        all_pool_entries = list(pool.values())
         use_pareto = bool(
             pareto_pool
             and (not pool or (self.pareto_ratio > 0.0 and self.rng.random() < self.pareto_ratio))
@@ -673,14 +704,27 @@ class MapElitesController:
             non_failed = [entry for entry in candidates if not _is_confirmation_failed(entry)]
             if non_failed:
                 candidates = non_failed
+            if self.monotonic_elite_floor > 0.0:
+                ref_entries = all_pool_entries + candidates if all_pool_entries else candidates
+                top_fit = max(float(entry.get("fitness") or 0.0) for entry in ref_entries)
+                pareto_floor = [
+                    entry for entry in candidates
+                    if float(entry.get("fitness") or 0.0) >= top_fit * self.monotonic_elite_floor - 1e-12
+                    and not _is_confirmation_failed(entry)
+                ]
+                if pareto_floor:
+                    candidates = pareto_floor
+                elif all_pool_entries:
+                    candidates = _apply_monotonic_floor(all_pool_entries, reference_entries=ref_entries)
             best_pw = max(_pareto_weight(entry) for entry in candidates)
             candidates = [
                 entry for entry in candidates
                 if abs(_pareto_weight(entry) - best_pw) <= 1e-12
             ]
         else:
-            candidates = list(pool.values())
+            candidates = all_pool_entries
             if self.rng.random() < self.exploit_ratio:
+                candidates = _apply_monotonic_floor(candidates)
                 best_weight = max(_effective_weight(entry) for entry in candidates)
                 candidates = [
                     entry for entry in candidates
@@ -700,6 +744,7 @@ class MapElitesController:
                 ]
                 if non_failed:
                     candidates = non_failed
+                candidates = _apply_monotonic_floor(candidates)
         visits = min(self.visit_counts.get(entry["cell_key"], 0) for entry in candidates)
         least_visited = [
             entry for entry in candidates if self.visit_counts.get(entry["cell_key"], 0) == visits
@@ -788,6 +833,8 @@ class MapElitesController:
             "exclude_priming_from_pareto": self.exclude_priming_from_pareto,
             "allow_backlash_erosion": self.allow_backlash_erosion,
             "shared_short_budget_pool": self.shared_short_budget_pool,
+            "penalize_rejected_cells": self.penalize_rejected_cells,
+            "monotonic_elite_floor": self.monotonic_elite_floor,
             "island_elites": self.island_elites,
             "global_elites": self.global_elites,
             "island_pareto": self.island_pareto,
@@ -829,6 +876,8 @@ class MapElitesController:
             exclude_priming_from_pareto=bool(state.get("exclude_priming_from_pareto", False)),
             allow_backlash_erosion=bool(state.get("allow_backlash_erosion", False)),
             shared_short_budget_pool=bool(state.get("shared_short_budget_pool", False)),
+            penalize_rejected_cells=bool(state.get("penalize_rejected_cells", False)),
+            monotonic_elite_floor=state.get("monotonic_elite_floor", 0.0),
         )
         controller.island_elites = state["island_elites"]
         controller.global_elites = state["global_elites"]
