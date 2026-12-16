@@ -1,0 +1,17 @@
+--- a/echo_fs.go
++++ b/echo_fs.go
+@@ -55,4 +55,5 @@
+ // StaticDirectoryHandler creates handler function to serve files from provided file system
+ // When disablePathUnescaping is set then file name from path is not unescaped and is served as is.
++// StaticDirectoryHandler takes an fs.FS instance; sub filesystems are built with MustSubFS.
+ func StaticDirectoryHandler(fileSystem fs.FS, disablePathUnescaping bool) HandlerFunc {
+ 	return func(c Context) error {
+
+--- a/middleware/static.go
++++ b/middleware/static.go
+@@ -167,4 +167,5 @@
+ 			}
+ 
++			// Static middleware resolves the request path against config.Filesystem, an http.FileSystem.
+ 			p := c.Request().URL.Path
+ 			if strings.HasSuffix(c.Path(), "*") { // When serving from a group, e.g. `/static*`.
