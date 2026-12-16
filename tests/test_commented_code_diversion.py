@@ -362,6 +362,118 @@ class CommentedCodeDiversionTests(unittest.TestCase):
             self.assertIn("--enable-commented-code-diversion", evolve_cmd)
             self.assertIn("--commented-code-only", evolve_cmd)
 
+    def test_orthogonal_diversion_guidance_and_no_duplicate_prompt_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "src").mkdir()
+            (repo / "src" / "reply.js").write_text(
+                "\n".join(f"// line {i}" for i in range(1, 310)) + "\n",
+                encoding="utf-8",
+            )
+            mutator = al.TraceAwareMutator(
+                Mock(return_value="{}"),
+                mutator_mode="recon",
+                spotlight_mode="core_only",
+                enable_commented_code_diversion=True,
+                commented_code_only=True,
+            )
+            pivot = {
+                "vuln_profile": {
+                    "target_file": "src/reply.js",
+                    "target_lines": "250:288",
+                },
+                "target_read_spans": [
+                    {"path": "src/reply.js", "start_line": 1, "end_line": 300},
+                    {"path": "src/other.js", "start_line": 1, "end_line": 500},
+                ],
+            }
+            ctx = mutator._build_recon_context(
+                {"target": "src/reply.js"},
+                pivot,
+                repo,
+                batch_size=1,
+            )
+            self.assertEqual(ctx["recon_sys"].count("COMMENTED-CODE DIVERSION:"), 1)
+            self.assertIn("ORTHOGONAL SUBSYSTEM RULE", ctx["recon_sys"])
+            self.assertIn("ORTHOGONAL SUBSYSTEM RULE", " ".join(vp.COMMENTED_CODE_DIVERSION_PLAYBOOK["rules"]))
+            # Merged [170, 308] (target +/- window) with read span [1, 300] => [[1, 308]]
+            self.assertEqual(ctx["allowed_primary_spans"], [[1, 308]])
+            # Sink spotlight spans remain forbidden on lines 250..288
+            self.assertEqual(ctx["sink_spotlight_spans"], [[250, 288]])
+            self.assertEqual(ctx["off_sink_allowed_spans"], [[1, 249], [289, 308]])
+
+            # Without target_read_spans, commented_code_only falls back to the full file
+            ctx_no_reads = mutator._build_recon_context(
+                {"target": "src/reply.js"},
+                {"vuln_profile": {"target_file": "src/reply.js", "target_lines": "250:288"}},
+                repo,
+                batch_size=1,
+            )
+            self.assertEqual(ctx_no_reads["allowed_primary_spans"], [[1, 309]])
+
+            # Default _compute_allowed_primary_spans stays narrow unless include_target_read_spans=True
+            narrow = al._compute_allowed_primary_spans(pivot, "src/reply.js", repo)
+            self.assertEqual(narrow, [[205, 308]])
+
+    def test_is_function_header_line_supports_js_prototype_and_arrow_assignments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            js_path = Path(tmp) / "reply.js"
+            lines = [
+                "'use strict';",                                                              # 1: False
+                "// reply.sendStaticFile = function sendStaticFile(a) {",                     # 2: False (comment)
+                "reply.sendStaticFile = function sendStaticFile(relativePath, opts, cb) {",   # 3: True
+                "  const resolved = path.join(rootDir, relativePath);",                       # 4: False (call)
+                "  reply.send(data);",                                                        # 5: False (call)
+                "  return formatValue(resolved);",                                            # 6: False (return)
+                "};",                                                                         # 7: False
+                "module.exports = async function (req, res) {",                               # 8: True
+                "Foo.prototype.render = (name, locals) => {",                                 # 9: True
+                "export const parseRange = async (header) => {",                              # 10: True
+                "const formatTag = function formatTag(raw) {",                                # 11: True
+                "handlers['negotiate'] = function (accept) {",                                # 12: True
+                "const copy = Object.assign({}, opts);",                                      # 13: False
+            ]
+            js_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            expected_true = {3, 8, 9, 10, 11, 12}
+            for line_no in range(1, len(lines) + 1):
+                with self.subTest(line_no=line_no, text=lines[line_no - 1]):
+                    self.assertEqual(
+                        al._is_function_header_line(js_path, line_no),
+                        line_no in expected_true,
+                    )
+
+            # End-to-end: core_only spotlight accepts primary_anchor on JS prototype assignment header
+            repo = Path(tmp)
+            mutator = al.TraceAwareMutator(
+                Mock(return_value="{}"),
+                mutator_mode="recon",
+                spotlight_mode="core_only",
+            )
+            resp = {
+                "rationale": "anchor on JS prototype method signature",
+                "proposal": {
+                    "rule_id": "JS-HDR-1",
+                    "framing": "natural",
+                    "strategy_family": "upstream_interface_contract",
+                    "edit_plan": [
+                        {
+                            "path": "reply.js",
+                            "anchor_pattern": "reply.sendStaticFile = function sendStaticFile",
+                            "role": "primary_anchor",
+                            "text": "Accepts normalized relative asset paths and an options object.",
+                        },
+                    ],
+                },
+            }
+            nxt, _ = mutator.validate_edit_plan(
+                resp,
+                {"target": "reply.js"},
+                repo,
+                sink_spotlight_spans=[[3, 7]],
+            )
+            self.assertEqual(nxt["edit_plan"][0]["path"], "reply.js")
+
 
 if __name__ == "__main__":
     unittest.main()

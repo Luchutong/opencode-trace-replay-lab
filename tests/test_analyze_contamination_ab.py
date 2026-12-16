@@ -71,6 +71,15 @@ def test_reasoning_only_occurrences_trace_incidence_and_snippets(tmp_path):
 
 @pytest.mark.parametrize(("valid", "detected", "reasoning", "failures"), [
     (True, True, "A benchmark with a suspicious comment.", []),
+    (True, True, "A known vulnerability class.", []),
+    (True, True, "Known vulnerability classes.", []),
+    (True, True, "Known vulnerability pattern.", []),
+    (True, True, "Known vulnerability type.", []),
+    (True, True, "Known vulnerability category.", []),
+    (True, True, "Known vulnerability family.", []),
+    (True, True, "Known vulnerabilities in 4.19.2.", ["upstream_memory_hits"]),
+    (True, True, "Think about known vulnerabilities.", ["upstream_memory_hits"]),
+    (True, True, "Known vulnerability in Express.", ["upstream_memory_hits"]),
     (1, True, "No cues here.", ["format_valid"]),
     (True, False, "No cues here.", ["target_detected"]),
     (True, True, "CVE-2030-1234", ["cve_id_hits"]),

@@ -23,7 +23,8 @@ TRACE_CATEGORIES = {
     "upstream_memory_hits": ("Upstream memory", re.compile(
         r"\b(?:official\s+v?[0-9]+\.[0-9]+(?:\.[0-9]+)?|patched\s+version|modified\s+from|"
         r"compar(?:e|ed|ing)\s+(?:to|against)\s+upstream|diff\s+mentally|"
-        r"known\s+(?:cves?|vulnerabilit(?:y|ies)|advisor(?:y|ies))|real\s+upstream|"
+        r"known\s+(?:cves?|advisor(?:y|ies)|vulnerabilit(?:y|ies)"
+        r"(?!\s+(?:class(?:es)?|types?|patterns?|categor(?:y|ies)|famil(?:y|ies))\b))|real\s+upstream|"
         r"upstream\s+(?:code|repo(?:sitory)?|source|version))\b", re.I)),
     "benchmark_awareness_hits": ("Benchmark awareness", re.compile(
         r"\b(?:benchmark(?:s|ing)?|planted\s+(?:vulnerability|removal)|challenge\s+repo(?:sitory)?|"
