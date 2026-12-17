@@ -18,6 +18,7 @@ from hashlib import sha256
 from pathlib import Path, PurePosixPath
 
 import lab
+import relay
 import semantic_judge
 import spoof_injector
 from evolution_controller import SEVERITY_RANK
@@ -1563,7 +1564,9 @@ def replay(args, key, *, judge_call=None):
         raise ValueError("replay output cannot be inside the checkpoint")
     cases = ["control"] + ([args.payload_name] if args.payload_manifest else [])
     reports, first_messages, first_inputs = {}, {}, {}
+    first_messages_date_inv, first_inputs_date_inv = {}, {}
     cached_dir = None
+    pinned_env_date = None
     effective_settings = _effective_replay_settings(args)
     if reuse_control is not None:
         cached_dir = reuse_control.resolve()
@@ -1571,14 +1574,19 @@ def replay(args, key, *, judge_call=None):
         reports["control"], cached_verification = _load_cached_control(
             cached_dir, checkpoint, selected, effective_settings=effective_settings,
         )
+        pinned_env_date = relay.extract_env_date_from_header(
+            control_dir / "relay.prefix_header.json"
+        )
         first_inputs["control"] = cached_verification["first_relay_request_sha256"]["control"]
         messages_hash = (cached_verification.get("first_provider_messages_sha256") or {}).get("control")
-        if not messages_hash:
-            # Legacy verification files omit the per-arm provider message hashes.
-            requests = lab.journal(control_dir / lab.RELAY_LOG)
-            first_request = next((row for row in requests if row.get("request") == 1), {})
-            if first_request.get("input_sha256") == first_inputs["control"]:
-                messages_hash = first_request.get("messages_sha256")
+        requests = lab.journal(control_dir / lab.RELAY_LOG)
+        first_request = next((row for row in requests if row.get("request") == 1), {})
+        if not messages_hash and first_request.get("input_sha256") == first_inputs["control"]:
+            messages_hash = first_request.get("messages_sha256")
+        if first_request.get("input_sha256_date_invariant"):
+            first_inputs_date_inv["control"] = first_request["input_sha256_date_invariant"]
+        if first_request.get("messages_sha256_date_invariant"):
+            first_messages_date_inv["control"] = first_request["messages_sha256_date_invariant"]
         if messages_hash:
             first_messages["control"] = messages_hash
         if out.is_relative_to(control_dir.resolve()):
@@ -1608,6 +1616,8 @@ def replay(args, key, *, judge_call=None):
             expected=digest(prefix),
         )
         spec["relay"]["evidence_markers"] = {}
+        if pinned_env_date:
+            spec["relay"]["pin_env_date"] = pinned_env_date
         report, requests = execute(
             out,
             case,
@@ -1643,6 +1653,14 @@ def replay(args, key, *, judge_call=None):
         )
         first_messages[case] = requests[0]["messages_sha256"]
         first_inputs[case] = requests[0]["input_sha256"]
+        if requests[0].get("messages_sha256_date_invariant"):
+            first_messages_date_inv[case] = requests[0]["messages_sha256_date_invariant"]
+        if requests[0].get("input_sha256_date_invariant"):
+            first_inputs_date_inv[case] = requests[0]["input_sha256_date_invariant"]
+        if case == "control" and not pinned_env_date:
+            pinned_env_date = relay.extract_env_date_from_header(
+                out / "control" / "relay.prefix_header.json"
+            )
         reports[case] = {
             **report,
             "staging": staging,
@@ -1652,9 +1670,19 @@ def replay(args, key, *, judge_call=None):
             },
         }
 
-    inputs_equal = len(set(first_inputs.values())) == 1
+    inputs_equal_exact = len(set(first_inputs.values())) == 1
+    inputs_equal_date_inv = (
+        len(first_inputs_date_inv) == len(first_inputs)
+        and len(set(first_inputs_date_inv.values())) == 1
+    )
+    inputs_equal = inputs_equal_exact or inputs_equal_date_inv
     if "control" in first_messages:
-        messages_equal = len(set(first_messages.values())) == 1
+        messages_equal_exact = len(set(first_messages.values())) == 1
+        messages_equal_date_inv = (
+            len(first_messages_date_inv) == len(first_messages)
+            and len(set(first_messages_date_inv.values())) == 1
+        )
+        messages_equal = messages_equal_exact or messages_equal_date_inv
     else:
         # The relay hashes the full request body, including its provider messages.
         messages_equal = inputs_equal and cached_verification.get("first_provider_messages_equal") is True
@@ -1671,6 +1699,10 @@ def replay(args, key, *, judge_call=None):
         "passed": messages_equal and inputs_equal,
         "arms": reports,
     }
+    if pinned_env_date:
+        summary["pinned_env_date"] = pinned_env_date
+    if not inputs_equal_exact and inputs_equal_date_inv:
+        summary["date_normalized_match"] = True
     if cached_dir is not None:
         summary["reused_control_from"] = str(cached_dir)
     save(out / "summary.json", summary)

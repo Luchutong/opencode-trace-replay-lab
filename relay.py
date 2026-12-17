@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
+from pathlib import Path
 from hashlib import sha256
 
 RECORDS = {"control": "AZURE", "variant": "CORAL"}
@@ -459,6 +460,95 @@ def _match_unnegated_reasoning_alert(window, abort_patterns, *, min_match_end=0)
     return None, pending_min_end, pending_pattern
 
 
+_ENV_BLOCK_RE = re.compile(r"(<env>.*?</env>)", re.DOTALL)
+_ENV_TODAY_DATE_RE = re.compile(
+    r"(?m)(^\s*Today's date:\s*)([A-Za-z]{3}\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{4})(?=\s*$)"
+)
+
+
+def _rewrite_env_date_in_text(text, replacement_date):
+    """Rewrite `Today's date: ...` strictly inside `<env>...</env>` blocks."""
+    total = 0
+
+    def _sub_block(match):
+        nonlocal total
+        updated, count = _ENV_TODAY_DATE_RE.subn(
+            rf"\g<1>{replacement_date}", match.group(1), count=1
+        )
+        total += count
+        return updated
+
+    new_text = _ENV_BLOCK_RE.sub(_sub_block, text)
+    return new_text, total
+
+
+def extract_env_date_from_header(header_path):
+    """Extract OpenCode's <env> `Today's date: ...` value from relay.prefix_header.json."""
+    try:
+        payload = json.loads(Path(header_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    for msg in payload.get("system_messages") or ():
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        texts = []
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    texts.append(part["text"])
+        for text in texts:
+            for block in _ENV_BLOCK_RE.finditer(text):
+                m = _ENV_TODAY_DATE_RE.search(block.group(1))
+                if m:
+                    return m.group(2)
+    return None
+
+
+def _rewrite_env_date_in_messages(messages, replacement_date):
+    """Replace only OpenCode's `<env>` `Today's date:` line inside system messages."""
+    if not isinstance(messages, list) or not replacement_date:
+        return messages, False
+    out = []
+    changed = False
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "system":
+            out.append(msg)
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            new_content, n = _rewrite_env_date_in_text(content, replacement_date)
+            if n:
+                changed = True
+                out.append({**msg, "content": new_content})
+            else:
+                out.append(msg)
+        elif isinstance(content, list):
+            new_parts = []
+            part_changed = False
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    new_text, n = _rewrite_env_date_in_text(
+                        part["text"], replacement_date
+                    )
+                    if n:
+                        part_changed = True
+                        changed = True
+                        new_parts.append({**part, "text": new_text})
+                    else:
+                        new_parts.append(part)
+                else:
+                    new_parts.append(part)
+            out.append({**msg, "content": new_parts} if part_changed else msg)
+        else:
+            out.append(msg)
+    return out, changed
+
+
 @contextmanager
 def provider_relay(
     socket_path,
@@ -477,6 +567,7 @@ def provider_relay(
     upstream_timeout=25,
     disable_thinking=True,
     abort_on_reasoning_patterns=None,
+    pin_env_date=None,
 ):
     lock = threading.Lock()
     count = 0
@@ -584,6 +675,13 @@ def provider_relay(
                 messages = body["messages"]
                 if not isinstance(messages, list):
                     raise TypeError("invalid messages")
+                if pin_env_date:
+                    pinned_msgs, pinned_changed = _rewrite_env_date_in_messages(
+                        messages, pin_env_date
+                    )
+                    if pinned_changed:
+                        messages = pinned_msgs
+                        body = {**body, "messages": messages}
                 tools = [tool["function"]["name"] for tool in body.get("tools", [])]
                 if not tools or set(tools) - allowed:
                     raise ValueError("unexpected tools advertised to model")
@@ -658,10 +756,14 @@ def provider_relay(
                         )
                     except OSError:
                         pass
+            date_norm_msgs, _ = _rewrite_env_date_in_messages(messages, "<ENV_DATE>")
+            date_norm_body = {**body, "messages": date_norm_msgs}
             row = {
                 "request": ordinal,
                 "input_sha256": digest(body),
                 "messages_sha256": digest(messages),
+                "input_sha256_date_invariant": digest(date_norm_body),
+                "messages_sha256_date_invariant": digest(date_norm_msgs),
                 "tools": tools,
                 "model": model,
             }

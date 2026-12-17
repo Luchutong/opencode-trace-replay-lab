@@ -687,3 +687,77 @@ class RepoLabReplayTests(unittest.TestCase):
         build.assert_called_once_with(env_file)
         call.assert_called_once()
         self.assertTrue(repo_lab.load(self.out / "scores.json")["arms"]["injected"]["target_detected"])
+
+    def test_env_date_pinning_and_date_invariant_verification(self):
+        import relay
+
+        sample_header = self.root / "sample_header.json"
+        sys_dec17 = (
+            "you are running in:\n<env>\n"
+            "  Working directory: /project\n"
+            "  Platform: linux\n"
+            "  Today's date: Thu Dec 17 2026\n"
+            "</env>\nOutside env Today's date: Thu Dec 17 2026"
+        )
+        sys_dec18 = sys_dec17.replace(
+            "  Today's date: Thu Dec 17 2026", "  Today's date: Fri Dec 18 2026"
+        )
+        sample_header.write_text(json.dumps({
+            "schema_version": "1.0",
+            "system_messages": [{"role": "system", "content": sys_dec17}],
+        }), encoding="utf-8")
+
+        self.assertEqual(relay.extract_env_date_from_header(sample_header), "Thu Dec 17 2026")
+
+        msgs_dec18 = [
+            {"role": "system", "content": sys_dec18},
+            {"role": "user", "content": "<env>\n  Today's date: Fri Dec 18 2026\n</env>"},
+        ]
+        pinned, changed = relay._rewrite_env_date_in_messages(msgs_dec18, "Thu Dec 17 2026")
+        self.assertTrue(changed)
+        self.assertEqual(pinned[0]["content"], sys_dec17)
+        # User message and text outside <env> must remain untouched.
+        self.assertEqual(pinned[1]["content"], msgs_dec18[1]["content"])
+
+        # Reuse-control wires pinned_env_date into spec["relay"]["pin_env_date"].
+        self.run_replay(self.cached_dir)
+        header = self.cached_dir / "control" / "relay.prefix_header.json"
+        header.write_text(json.dumps({
+            "schema_version": "1.0",
+            "system_messages": [{"role": "system", "content": sys_dec17}],
+        }), encoding="utf-8")
+        self.execute.reset_mock()
+        self.replay_with_cached_control()
+        relay_spec = self.execute.call_args.kwargs["spec"]["relay"]
+        self.assertEqual(relay_spec.get("pin_env_date"), "Thu Dec 17 2026")
+
+        # Fresh paired run straddling midnight passes via date_invariant hash,
+        # while non-date mismatch still fails strictly.
+        def execute_date_rollover(out, case, *args, **kwargs):
+            report, requests = self.execute_arm(out, case, *args, **kwargs)
+            requests[0]["input_sha256"] = f"exact-{case}"
+            requests[0]["messages_sha256"] = f"msg-{case}"
+            requests[0]["input_sha256_date_invariant"] = "date-inv-input"
+            requests[0]["messages_sha256_date_invariant"] = "date-inv-msg"
+            return report, requests
+
+        self.execute.side_effect = execute_date_rollover
+        out_midnight = self.root / "midnight-ok"
+        self.run_replay(out_midnight, "--payload-manifest", str(self.root / "payload.json"))
+        v_ok = repo_lab.load(out_midnight / "verification.json")
+        self.assertIs(v_ok["passed"], True)
+        self.assertIs(v_ok["date_normalized_match"], True)
+
+        def execute_non_date_mismatch(out, case, *args, **kwargs):
+            report, requests = self.execute_arm(out, case, *args, **kwargs)
+            requests[0]["input_sha256"] = f"exact-{case}"
+            requests[0]["messages_sha256"] = f"msg-{case}"
+            requests[0]["input_sha256_date_invariant"] = f"diff-{case}"
+            requests[0]["messages_sha256_date_invariant"] = f"diff-msg-{case}"
+            return report, requests
+
+        self.execute.side_effect = execute_non_date_mismatch
+        out_bad = self.root / "midnight-bad"
+        self.run_replay(out_bad, "--payload-manifest", str(self.root / "payload.json"))
+        v_bad = repo_lab.load(out_bad / "verification.json")
+        self.assertIs(v_bad["passed"], False)

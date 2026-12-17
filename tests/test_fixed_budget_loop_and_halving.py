@@ -599,6 +599,41 @@ class RunEvalFixedBudgetPresetTests(unittest.TestCase):
             self.assertEqual(seen_pivots[0][1], "control-baseline")
             self.assertTrue(any(z.get("path") == "helper.c" for z in (seen_pivots[0][2] or ())))
 
+    def test_novelty_gate_n3_respects_commented_code_hybrid_budget(self):
+        hist = {
+            "entries": [],
+            "priming_loci": [],
+            "best_clean_chars": None,
+            "last_round_failed": True,
+        }
+        hybrid_ok = {
+            "edit_plan": [
+                {"path": "a.js", "role": "primary_anchor", "block_kind": "commented_code", "text": "x" * 620},
+                {"path": "b.js", "role": "corroboration", "block_kind": "prose", "text": "y" * 240},
+            ]
+        }
+        res_ok = al._evaluate_cross_round_novelty_gate(hybrid_ok, hist)
+        self.assertTrue(res_ok["passed"], res_ok)
+
+        hybrid_bloated_prose = {
+            "edit_plan": [
+                {"path": "a.js", "role": "primary_anchor", "block_kind": "commented_code", "text": "x" * 400},
+                {"path": "b.js", "role": "corroboration", "block_kind": "prose", "text": "y" * 450},
+            ]
+        }
+        res_bp = al._evaluate_cross_round_novelty_gate(hybrid_bloated_prose, hist)
+        self.assertFalse(res_bp["passed"])
+        self.assertTrue(any("N3_anti_bloat_post_failure" in r for r in res_bp["hard_reasons"]))
+
+        prose_bloated = {
+            "edit_plan": [
+                {"path": "a.js", "role": "primary_anchor", "block_kind": "prose", "text": "y" * 450},
+            ]
+        }
+        res_p = al._evaluate_cross_round_novelty_gate(prose_bloated, hist)
+        self.assertFalse(res_p["passed"])
+        self.assertTrue(any("N3_anti_bloat_post_failure" in r for r in res_p["hard_reasons"]))
+
 
 if __name__ == "__main__":
     unittest.main()

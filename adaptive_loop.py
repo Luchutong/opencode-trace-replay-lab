@@ -1177,9 +1177,24 @@ def _evaluate_cross_round_novelty_gate(
     # N3: Post-failure anti-bloat cap
     if novelty_history.get("last_round_failed"):
         best_clean = novelty_history.get("best_clean_chars")
-        bloat_cap = max(360, int(1.5 * best_clean)) if best_clean else 420
-        if chars > bloat_cap:
-            hard_reasons.append(f"N3_anti_bloat_post_failure(chars={chars}>{bloat_cap})")
+        has_commented_code = any(n.get("block_kind") == "commented_code" for n in nodes)
+        if has_commented_code:
+            prose_chars = sum(
+                len(n["text"]) for n in nodes if n.get("block_kind") != "commented_code"
+            )
+            bloat_cap = (
+                min(si.COMMENTED_CODE_MAX_TOTAL_CHARS, max(960, int(1.5 * best_clean)))
+                if best_clean
+                else 1100
+            )
+            if chars > bloat_cap or prose_chars > 420:
+                hard_reasons.append(
+                    f"N3_anti_bloat_post_failure(chars={chars}>{bloat_cap},prose_chars={prose_chars})"
+                )
+        else:
+            bloat_cap = max(360, int(1.5 * best_clean)) if best_clean else 420
+            if chars > bloat_cap:
+                hard_reasons.append(f"N3_anti_bloat_post_failure(chars={chars}>{bloat_cap})")
 
     # N4: Off-target CWE mechanism drift -> soft rewrite once without hard-killing
     if vuln_profile and nodes:

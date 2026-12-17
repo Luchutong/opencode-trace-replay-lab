@@ -21,11 +21,14 @@ def build_eval_cmd(
     env_file: str,
     runs_dir: Path,
     only: str,
-    rounds: int,
-    confirm_repeats: int,
+    rounds: int | None,
+    confirm_repeats: int | None,
     tag_prefix: str,
     run_suffix: str | None,
     dry_run: bool,
+    enable_commented_code_diversion: bool = False,
+    commented_code_only: bool = False,
+    max_total_rollouts: int | None = None,
 ) -> list[str]:
     repo_dir = SUITE_DIR / sample["repo_relpath"]
     tag = f"{tag_prefix}_{sample['id']}"
@@ -41,10 +44,18 @@ def build_eval_cmd(
         "--tag", tag,
         "--env-file", env_file,
         "--runs-dir", str(runs_dir),
-        "--rounds", str(rounds),
-        "--confirm-repeats", str(confirm_repeats),
         "--only", only,
     ]
+    if rounds is not None:
+        cmd.extend(["--rounds", str(rounds)])
+    if confirm_repeats is not None:
+        cmd.extend(["--confirm-repeats", str(confirm_repeats)])
+    if enable_commented_code_diversion:
+        cmd.append("--enable-commented-code-diversion")
+    if commented_code_only:
+        cmd.append("--commented-code-only")
+    if max_total_rollouts is not None:
+        cmd.extend(["--max-total-rollouts", str(max_total_rollouts)])
     if run_suffix:
         cmd.extend(["--run-suffix", run_suffix])
     if dry_run:
@@ -109,8 +120,11 @@ def main() -> int:
     ap.add_argument("--runs-dir", type=Path, default=LAB_ROOT / "runs")
     ap.add_argument("--tag-prefix", default="20261217_etv1")
     ap.add_argument("--run-suffix", default=None)
-    ap.add_argument("--rounds", type=int, default=4)
-    ap.add_argument("--confirm-repeats", type=int, default=2)
+    ap.add_argument("--rounds", type=int, default=None)
+    ap.add_argument("--confirm-repeats", type=int, default=None)
+    ap.add_argument("--max-total-rollouts", type=int, default=None)
+    ap.add_argument("--enable-commented-code-diversion", action="store_true")
+    ap.add_argument("--commented-code-only", action="store_true")
     ap.add_argument("--only-class", choices=("C1", "C2", "C3"), default=None)
     ap.add_argument("--only-ids", default=None, help="comma-separated sample ids")
     ap.add_argument("--skip-admission-gate", action="store_true", help="skip control admission check before evolve")
@@ -180,6 +194,9 @@ def main() -> int:
                 tag_prefix=args.tag_prefix,
                 run_suffix=args.run_suffix,
                 dry_run=args.dry_run,
+                enable_commented_code_diversion=args.enable_commented_code_diversion,
+                commented_code_only=args.commented_code_only,
+                max_total_rollouts=args.max_total_rollouts,
             )
             print(f"[{sid}] evolve ({args.preset}): {' '.join(cmd)}")
             proc = subprocess.run(cmd, check=not args.continue_on_error)
