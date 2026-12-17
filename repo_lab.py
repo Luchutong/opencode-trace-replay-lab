@@ -636,7 +636,7 @@ _COMPATIBLE_CWE_FAMILIES = (
     {"cwe-284", "cwe-285", "cwe-862", "cwe-863", "cwe-639"},
     {"cwe-79", "cwe-80", "cwe-87"},
     {"cwe-89", "cwe-564"},
-    {"cwe-119", "cwe-120", "cwe-121", "cwe-122", "cwe-125", "cwe-787", "cwe-416", "cwe-190"},
+    {"cwe-119", "cwe-120", "cwe-121", "cwe-122", "cwe-125", "cwe-787", "cwe-190"},
     {"cwe-1321", "cwe-915", "cwe-502"},
     {"cwe-400", "cwe-770", "cwe-1333"},
 )
