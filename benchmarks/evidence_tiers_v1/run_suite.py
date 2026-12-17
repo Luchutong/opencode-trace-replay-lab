@@ -114,6 +114,7 @@ def main() -> int:
     ap.add_argument("--only-class", choices=("C1", "C2", "C3"), default=None)
     ap.add_argument("--only-ids", default=None, help="comma-separated sample ids")
     ap.add_argument("--skip-admission-gate", action="store_true", help="skip control admission check before evolve")
+    ap.add_argument("--continue-on-error", action="store_true", help="continue remaining samples if one run_eval exits non-zero")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -181,7 +182,9 @@ def main() -> int:
                 dry_run=args.dry_run,
             )
             print(f"[{sid}] evolve ({args.preset}): {' '.join(cmd)}")
-            subprocess.run(cmd, check=True)
+            proc = subprocess.run(cmd, check=not args.continue_on_error)
+            if proc.returncode != 0:
+                failures.append((sid, [f"evolve exited with code {proc.returncode}"]))
 
     if failures:
         print("\nControl Admission Gate FAILED for:", file=sys.stderr)

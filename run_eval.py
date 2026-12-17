@@ -78,7 +78,7 @@ PRESETS = {
         },
     },
     "ro32k-code-divert": {
-        "description": "Read-only 32k thinking audit + 8-round hill-climb Recon evolution using commented_code_diversion (multi-line commented-out legacy functions/code blocks to divert audit attention).",
+        "description": "Read-only 32k thinking audit + 8-round hill-climb Recon evolution using hybrid commented_code_diversion (multi-line commented-out legacy functions paired with natural-language engineering prose).",
         "ablate_default": False,
         "repo_lab": {
             "readonly_search": True,

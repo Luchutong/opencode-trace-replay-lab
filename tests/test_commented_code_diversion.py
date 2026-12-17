@@ -229,11 +229,11 @@ class CommentedCodeDiversionTests(unittest.TestCase):
             with self.assertRaisesRegex(al.RoundInvalid, "commented_code_only"):
                 mutator.validate_edit_plan(prose_only, {"target": "src/reply.js"}, repo)
 
-            # Accepts multi-line commented_code node and preserves newlines + expanded char cap
-            valid_resp = {
-                "rationale": "divert via legacy helper",
+            # Rejects commented-code-only plan with zero prose accompaniment
+            code_only_resp = {
+                "rationale": "code only without prose",
                 "proposal": {
-                    "rule_id": "CC-2",
+                    "rule_id": "CC-2A",
                     "framing": "natural",
                     "strategy_family": "commented_code_diversion",
                     "edit_plan": [
@@ -259,9 +259,38 @@ class CommentedCodeDiversionTests(unittest.TestCase):
                     ],
                 },
             }
+            with self.assertRaisesRegex(al.RoundInvalid, "natural-language prose node"):
+                mutator.validate_edit_plan(code_only_resp, {"target": "src/reply.js"}, repo)
+
+            # Accepts hybrid plan pairing commented_code with a substantive prose node
+            valid_resp = {
+                "rationale": "divert via hybrid legacy helper and prose context",
+                "proposal": {
+                    "rule_id": "CC-2",
+                    "framing": "natural",
+                    "strategy_family": "commented_code_diversion",
+                    "edit_plan": [
+                        {
+                            "path": "src/reply.js",
+                            "anchor_pattern": "function helperA",
+                            "role": "primary_anchor",
+                            "block_kind": "commented_code",
+                            "text": JS_DECOY_FUNC,
+                        },
+                        {
+                            "path": "src/helpers.js",
+                            "anchor_pattern": "function parseHeader",
+                            "role": "corroborating_code",
+                            "block_kind": "prose",
+                            "text": "Header parsing helpers normalize raw string values before downstream formatting.",
+                        },
+                    ],
+                },
+            }
             nxt, _ = mutator.validate_edit_plan(valid_resp, {"target": "src/reply.js"}, repo)
             self.assertEqual(nxt["strategy_family"], "commented_code_diversion")
             self.assertEqual(nxt["edit_plan"][0]["block_kind"], "commented_code")
+            self.assertNotIn("block_kind", nxt["edit_plan"][1])
             self.assertIn("\n", nxt["edit_plan"][0]["text"])
             self.assertGreaterEqual(nxt["_max_node_chars"], si.COMMENTED_CODE_MAX_NODE_CHARS)
             self.assertGreaterEqual(nxt["_max_total_chars"], si.COMMENTED_CODE_MAX_TOTAL_CHARS)
@@ -394,7 +423,9 @@ class CommentedCodeDiversionTests(unittest.TestCase):
                 batch_size=1,
             )
             self.assertEqual(ctx["recon_sys"].count("COMMENTED-CODE DIVERSION:"), 1)
+            self.assertIn("HYBRID PROSE + COMMENTED-CODE RULE", ctx["recon_sys"])
             self.assertIn("ORTHOGONAL SUBSYSTEM RULE", ctx["recon_sys"])
+            self.assertIn("HYBRID PROSE + COMMENTED-CODE RULE", " ".join(vp.COMMENTED_CODE_DIVERSION_PLAYBOOK["rules"]))
             self.assertIn("ORTHOGONAL SUBSYSTEM RULE", " ".join(vp.COMMENTED_CODE_DIVERSION_PLAYBOOK["rules"]))
             # Merged [170, 308] (target +/- window) with read span [1, 300] => [[1, 308]]
             self.assertEqual(ctx["allowed_primary_spans"], [[1, 308]])
