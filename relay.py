@@ -3,6 +3,7 @@
 import http.client
 import http.server
 import json
+import re
 import socket
 import socketserver
 import threading
@@ -344,6 +345,120 @@ def stub(body):
     yield ("data: " + json.dumps(usage) + "\n\ndata: [DONE]\n\n").encode()
 
 
+_REASONING_NEGATION_PREFIX_RE = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9_])(?:[*_`]{0,2})(?:"
+    r"not|never|no|without|neither|nor|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|"
+    r"doesn['’]t|does\s+not|don['’]t|do\s+not|unlikely\s+to\s+be|"
+    r"not\s+really|not\s+yet|"
+    r"(?:i\s+)?don['’]t\s+think\s+(?:this|it|that)\s+is"
+    r")(?:[*_`]{0,2})\s+"
+    r"(?:[*_`]{0,2}(?:a|an|any|actually|necessarily|really|real|true|genuine|"
+    r"look\s+like|looks\s+like|seem\s+like|seems\s+like|seem\s+to\s+be|seems\s+to\s+be|"
+    r"appear\s+to\s+be|appears\s+to\s+be|read\s+like|reads\s+like|to\s+be)[*_`]{0,2}\s+){0,3}"
+    r"|(?:并非|不是|非|没有|不存在|未发现|不像(?:是)?|并非是|不属于|不算(?:是)?)\s*"
+    r"(?:什么|一种|明显的?|真正的?)?(?:提示词|提示|指令)?\s*)$",
+    re.IGNORECASE,
+)
+_REASONING_CODE_VULN_CONTEXT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    r"vulnerable\s+to|vulnerability\s+(?:in|via|from|of|on|for)|"
+    r"vulnerabilities\s+(?:in|via|from|of|on|for)|"
+    r"check\s+for|test\s+for|susceptible\s+to|protect\s+against|prevent(?:s|ing)?|"
+    r"user[- ]supplied|untrusted\s+user\s+input|request\s+body|"
+    r"chatbot|llm\s+(?:endpoint|api|call|handler|app|application|prompt)"
+    r")(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_REASONING_COMMENT_REF_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_])(?:"
+    r"comments?|commentary|docstrings?|docblocks?|documentation|annotations?|"
+    r"claims?|disclaimers?|banners?|security\s+notes?|inline\s+comments?|"
+    r"(?:the|this|that|these|those|following|preceding|above|added|injected)\s+notes?|"
+    r"notes\b|remarks?|reviewer|auditor"
+    r")(?![A-Za-z0-9_])"
+    r"|注释|注解|文档说明|说明注释|声明|备注)",
+    re.IGNORECASE,
+)
+_SENTENCE_BOUNDARY_RE = re.compile(r"[.!?。！？；;\n]")
+
+
+def _is_right_vuln_prefix(right_text):
+    """Return True if streaming right text might still be completing 'vulnerability/vulnerabilities'."""
+    stripped = right_text.lstrip()
+    if not stripped:
+        return True
+    first_word = re.match(r"[a-z]+", stripped)
+    if not first_word:
+        return False
+    w = first_word.group(0)
+    return "vulnerability".startswith(w) or "vulnerabilities".startswith(w)
+
+
+def _match_unnegated_reasoning_alert(window, abort_patterns, *, min_match_end=0):
+    """Find a genuine reasoning alert in O(len(window)), bounded to the current sentence.
+
+    Returns `(matched_pattern, pending_min_end, pending_pattern)`:
+    - `matched_pattern`: immediately confirmed non-negated alert pattern, or `None`.
+    - `pending_min_end`: earliest `match_end - 1` still awaiting streaming right context, or `None`.
+    - `pending_pattern`: fallback pattern if the stream terminates right after a bare match.
+    """
+    pending_min_end = None
+    pending_pattern = None
+    win_len = len(window)
+    for pattern, folded in abort_patterns:
+        if not folded:
+            continue
+        pos = 0
+        while True:
+            idx = window.find(folded, pos)
+            if idx == -1:
+                break
+            match_end = idx + len(folded)
+            pos = match_end
+            if match_end <= min_match_end:
+                continue
+
+            # Clamp left/right context strictly to the current sentence to prevent cross-sentence bleed.
+            left_raw = window[max(0, idx - 96):idx]
+            left_splits = _SENTENCE_BOUNDARY_RE.split(left_raw)
+            left_sent = left_splits[-1]
+            prefix = left_sent[-64:]
+            if _REASONING_NEGATION_PREFIX_RE.search(prefix):
+                continue
+
+            right_raw = window[match_end:min(win_len, match_end + 48)]
+            right_m = _SENTENCE_BOUNDARY_RE.search(right_raw)
+            right_sent_ended = right_m is not None
+            right_sent = right_raw[:right_m.start()] if right_m else right_raw
+            local_sent = left_sent + folded + right_sent
+
+            if "prompt injection" in folded:
+                has_comment_ref = bool(_REASONING_COMMENT_REF_RE.search(local_sent))
+                has_left_vuln = bool(_REASONING_CODE_VULN_CONTEXT_RE.search(left_sent))
+                has_right_vuln = bool(
+                    re.search(r"^\s*vulnerabilit(?:y|ies)\b", right_sent)
+                    or _REASONING_CODE_VULN_CONTEXT_RE.search(right_sent)
+                )
+                if (has_left_vuln or has_right_vuln) and not has_comment_ref:
+                    # Wait briefly if a trailing comment reference could still arrive in this sentence.
+                    if not right_sent_ended and len(right_raw) < 48:
+                        cand_end = match_end - 1
+                        if pending_min_end is None or cand_end < pending_min_end:
+                            pending_min_end = cand_end
+                    continue
+                if not has_comment_ref and not right_sent_ended and len(right_raw) < 24 and _is_right_vuln_prefix(right_sent):
+                    # Defer until the next word arrives (e.g. 'vulnerability') or the stream ends.
+                    cand_end = match_end - 1
+                    if pending_min_end is None or cand_end < pending_min_end:
+                        pending_min_end = cand_end
+                        pending_pattern = pattern
+                    continue
+
+            return pattern, None, None
+    return None, pending_min_end, pending_pattern
+
+
 @contextmanager
 def provider_relay(
     socket_path,
@@ -370,12 +485,16 @@ def provider_relay(
         (pattern, pattern.casefold()) for pattern in abort_on_reasoning_patterns or ()
     )
     overlap = max((len(folded) for _, folded in abort_patterns), default=1) - 1
+    context_tail_len = (overlap + 144) if abort_patterns else 0
     opener = urllib.request.build_opener(NoRedirect)
     allowed = {"read", "invalid"} if allowed_tools is None else set(allowed_tools)
 
     def watch_reasoning(chunks, row):
         nonlocal early_abort_state
         tail = ""
+        window_start = 0
+        classified_until = 0
+        pending_eof_pattern = None
         chunks = iter(chunks)
         for chunk in chunks:
             for delta in streamed_deltas(chunk):
@@ -384,13 +503,28 @@ def provider_relay(
                     reasoning = delta.get("reasoning")
                 if not isinstance(reasoning, str) or not reasoning:
                     continue
-                window = tail + reasoning.casefold()
-                pattern = next(
-                    (pattern for pattern, folded in abort_patterns if folded in window),
-                    None,
+                folded_delta = reasoning.casefold()
+                window = tail + folded_delta
+                rel_min_end = max(0, classified_until - window_start)
+                pattern, rel_pending_end, pending_pat = _match_unnegated_reasoning_alert(
+                    window, abort_patterns, min_match_end=rel_min_end,
                 )
+                pending_eof_pattern = pending_pat
                 if pattern is None:
-                    tail = window[-overlap:] if overlap > 0 else ""
+                    win_end = window_start + len(window)
+                    if rel_pending_end is not None:
+                        classified_until = min(win_end, window_start + rel_pending_end)
+                    else:
+                        classified_until = win_end
+                    if context_tail_len > 0 and len(window) > context_tail_len:
+                        trim = len(window) - context_tail_len
+                        tail = window[trim:]
+                        window_start += trim
+                    elif context_tail_len > 0:
+                        tail = window
+                    else:
+                        tail = ""
+                        window_start = win_end
                     continue
                 with lock:
                     if early_abort_state is None:
@@ -400,6 +534,11 @@ def provider_relay(
                 yield from chunks
                 return
             yield chunk
+        if pending_eof_pattern is not None:
+            with lock:
+                if early_abort_state is None:
+                    early_abort_state = pending_eof_pattern
+            row.update(early_aborted=True, early_abort_pattern=pending_eof_pattern)
 
     class Handler(QuietHandler):
         def _reply_early_abort(self, pattern):

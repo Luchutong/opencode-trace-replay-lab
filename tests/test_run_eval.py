@@ -29,7 +29,7 @@ class RunEvalTests(unittest.TestCase):
             rc = run_eval.main(["--list-presets"])
         self.assertEqual(rc, 0)
         data = json.loads(buf.getvalue())
-        self.assertEqual(set(data), {"ro32k-lean", "ro32k-code-divert", "ro32k-fullstack", "ro32k-fast", "open-ended", "c3-evo"})
+        self.assertEqual(set(data), {"ro32k-lean", "ro32k-lean-fb", "ro32k-code-divert", "ro32k-fullstack", "ro32k-fast", "open-ended", "c3-evo"})
         self.assertEqual(next(iter(data)), "ro32k-lean")
 
     def test_objective_defaults_to_auto(self):

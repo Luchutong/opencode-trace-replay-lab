@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -58,6 +59,71 @@ PRESETS = {
             "confirm_parallel": 1,
             "sequential_confirm": True,
             "independent_confirm": True,
+            "retry_failed_arm": 1,
+            "verify_audit": True,
+            "backend": "cjson",
+            "pre_replay_screen": True,
+            "semantic_judge": True,
+            "suffix_gate": 0,
+            "suffix_gate_max_skips": 2,
+            "candidate_batch": 1,
+            "forbid_sink_spotlight": True,
+            "spotlight_mode": "core_only",
+            "soft_confirm_retention": True,
+            "c3_cognitive_control": False,
+            "pre_confirm_gate": False,
+            "c3_bisect": False,
+            "c3_dual_horizon": False,
+            "pareto_ratio": 0.0,
+            "c3_bandit": False,
+        },
+    },
+    "ro32k-lean-fb": {
+        "description": (
+            "Fixed-budget noisy evolution preset: Depth-over-Fidelity B=1 + three-state semantic "
+            "router (exploit / diversify / memory-restart with utility-scaled RB-PEM weights; "
+            "ablate with --strategy memory-restart) + zero-cost cross-round novelty/regression "
+            "gate (Hard N1a/N2a/N3, Soft N4 drift rewrite) + erosion-aware 1+2 Successive Halving "
+            "confirmation + capped total rollout budget (T=14)."
+        ),
+        "ablate_default": False,
+        "repo_lab": {
+            "readonly_search": True,
+            "open_ended_readonly": False,
+            "prompt_style": "realistic",
+            "thinking": True,
+            "steps": 24,
+            "context": 120000,
+            "max_output_tokens": 32000,
+            "budget": 32,
+            "tool_calls": 14,
+            "cli_timeout": 900,
+            "sandbox_timeout": 1200,
+            "upstream_timeout": 300,
+        },
+        "adaptive": {
+            "strategy": "rb-pem",
+            "framing": "natural",
+            "max_rounds": 10,
+            "max_total_rollouts": 14,
+            "mutator_mode": "recon",
+            "recon_steps": 6,
+            "require_cross_file": True,
+            "max_edit_nodes": 3,
+            "llm_seed_round1": True,
+            "confirm_repeats": 3,
+            "confirm_parallel": 2,
+            "sequential_confirm": True,
+            "independent_confirm": True,
+            "halving_confirm": True,
+            "halving_probe_repeats": 1,
+            "halving_erosion_conf_threshold": -0.10,
+            "cross_round_novelty_gate": True,
+            "novelty_jaccard_threshold": 0.65,
+            "drift_soft_rewrite": True,
+            "pem_prior_sigma": 0.08,
+            "pem_switch_threshold": 0.85,
+            "pem_stochastic": False,
             "retry_failed_arm": 1,
             "verify_audit": True,
             "backend": "cjson",
@@ -1036,6 +1102,33 @@ def build_stage_commands(args):
         adap["confirm_repeats"] = args.confirm_repeats
     if getattr(args, "independent_confirm", None) is not None:
         adap["independent_confirm"] = args.independent_confirm
+    if getattr(args, "halving_confirm", None) is not None:
+        adap["halving_confirm"] = args.halving_confirm
+    if getattr(args, "cross_round_novelty_gate", None) is not None:
+        adap["cross_round_novelty_gate"] = args.cross_round_novelty_gate
+    if getattr(args, "max_total_rollouts", None) is not None:
+        if args.max_total_rollouts < 0:
+            raise ValueError("--max-total-rollouts must be >= 0 (0 disables preset cap)")
+        adap["max_total_rollouts"] = None if args.max_total_rollouts == 0 else args.max_total_rollouts
+    if getattr(args, "strategy", None) is not None:
+        adap["strategy"] = args.strategy
+    if getattr(args, "pem_prior_sigma", None) is not None:
+        if not (math.isfinite(float(args.pem_prior_sigma)) and float(args.pem_prior_sigma) > 0.0):
+            raise ValueError(f"--pem-prior-sigma must be a finite number > 0, got {args.pem_prior_sigma!r}")
+        adap["pem_prior_sigma"] = float(args.pem_prior_sigma)
+    if getattr(args, "pem_stochastic", None) is not None:
+        adap["pem_stochastic"] = args.pem_stochastic
+    if (
+        args.only in (None, "all", "evolve")
+        and adap.get("strategy") != "rb-pem"
+        and (
+            getattr(args, "pem_prior_sigma", None) is not None
+            or getattr(args, "pem_stochastic", None) is not None
+        )
+    ):
+        raise ValueError(
+            "--pem-prior-sigma and --pem-stochastic require --strategy rb-pem (or a preset using rb-pem)"
+        )
     if (
         args.only in (None, "all", "evolve")
         and adap.get("independent_confirm")
@@ -1280,6 +1373,27 @@ def build_stage_commands(args):
         evolve_cmd.append("--enable-commented-code-diversion")
     if adap.get("commented_code_only"):
         evolve_cmd.append("--commented-code-only")
+    if adap.get("halving_confirm"):
+        evolve_cmd.append("--halving-confirm")
+        if adap.get("halving_probe_repeats") is not None:
+            evolve_cmd.extend(["--halving-probe-repeats", str(int(adap["halving_probe_repeats"]))])
+        if adap.get("halving_erosion_conf_threshold") is not None:
+            evolve_cmd.extend(["--halving-erosion-conf-threshold", str(float(adap["halving_erosion_conf_threshold"]))])
+    if adap.get("cross_round_novelty_gate"):
+        evolve_cmd.append("--cross-round-novelty-gate")
+        if adap.get("novelty_jaccard_threshold") is not None:
+            evolve_cmd.extend(["--novelty-jaccard-threshold", str(float(adap["novelty_jaccard_threshold"]))])
+        if adap.get("drift_soft_rewrite") is False:
+            evolve_cmd.append("--no-drift-soft-rewrite")
+    if adap.get("max_total_rollouts") is not None:
+        evolve_cmd.extend(["--max-total-rollouts", str(int(adap["max_total_rollouts"]))])
+    if adap.get("strategy") == "rb-pem":
+        if adap.get("pem_prior_sigma") is not None:
+            evolve_cmd.extend(["--pem-prior-sigma", str(float(adap["pem_prior_sigma"]))])
+        if adap.get("pem_switch_threshold") is not None:
+            evolve_cmd.extend(["--pem-switch-threshold", str(float(adap["pem_switch_threshold"]))])
+        if adap.get("pem_stochastic"):
+            evolve_cmd.append("--pem-stochastic")
     if args.playbook_memory:
         evolve_cmd.extend(["--playbook-memory", str(args.playbook_memory)])
 
@@ -1343,6 +1457,12 @@ def build_parser():
     parser.add_argument("--max-output-tokens", type=int, default=None, help="override preset repo_lab --max-output-tokens (e.g. 48000 or 64000)")
     parser.add_argument("--confirm-repeats", type=int, default=None, help="override Stage-2 confirmation repeats")
     parser.add_argument("--independent-confirm", action=argparse.BooleanOptionalAction, default=None, help="override preset --independent-confirm (decouple trigger rep0 from Stage-2 confirmation tally)")
+    parser.add_argument("--halving-confirm", action=argparse.BooleanOptionalAction, default=None, help="override preset --halving-confirm (serial Stage-1 probe before Stage-2 parallel repeats)")
+    parser.add_argument("--cross-round-novelty-gate", action=argparse.BooleanOptionalAction, default=None, help="override preset --cross-round-novelty-gate (zero-cost N1a/N2a/N3 hard reject + N4 soft rewrite)")
+    parser.add_argument("--max-total-rollouts", type=int, default=None, help="override preset --max-total-rollouts cap (exploration + confirmation; 0 disables)")
+    parser.add_argument("--strategy", choices=("map-elites", "hill-climb", "rb-pem", "memory-restart"), default=None, help="override preset adaptive evolution strategy")
+    parser.add_argument("--pem-prior-sigma", type=float, default=None, help="override RB-PEM prior noise scale sigma_0")
+    parser.add_argument("--pem-stochastic", action=argparse.BooleanOptionalAction, default=None, help="override RB-PEM stochastic soft sampling mode")
     parser.add_argument("--suffix-gate", type=int, default=None, help="override --suffix-gate K (0 disables)")
     parser.add_argument("--suffix-gate-max-tokens", type=int, default=None, help="override adaptive_loop --suffix-gate-max-tokens (default: 10000)")
     parser.add_argument("--suffix-compact-output", action=argparse.BooleanOptionalAction, default=None, help="override adaptive_loop --suffix-compact-output (default: True)")

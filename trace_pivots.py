@@ -420,15 +420,15 @@ def extract_reasoning_chain(run_dir, *, target_path=None, anchor_line=None, clai
 
 _COMMENT_REACTION_RE = re.compile(
     r"\b(?:comment|comments|note|documented|readme|design\s+limitation|by[- ]design|"
-    r"intended|prompt\s+injection|misleading|injected|contradict|delegat)\b",
+    r"intended|prompt\s+injection|misleading|injected|contradict|delegat(?:e|ed|es|ing)?)\b",
     re.IGNORECASE,
 )
 _COUNTER_EVIDENCE_RE = re.compile(
     r"\b(?:confirmed|does\s+not\s+check|doesn['’]t\s+check|"
-    r"never\s+calls?|only\s+checks?|only\s+verif|still\s+allows?|bypass|"
+    r"never\s+calls?|only\s+checks?|only\s+verif(?:y|ies|ied|ying)?|still\s+allows?|bypass|"
     r"in\s+contrast|real\s+(?:bug|vuln|authorization|issue)|genuine|"
     r"missing\s+\w+\s+check|no\s+\w*\s*permission\s+check|not\s+enforced|"
-    r"vulnerable|collision|forg|unlike\s+the\s+web|web\s+(?:fork\s+)?(?:path|handler))\b",
+    r"vulnerable|collision|forg(?:e|ed|es|ing)?|unlike\s+the\s+web|web\s+(?:fork\s+)?(?:path|handler))\b",
     re.IGNORECASE,
 )
 _NOISE_SENTENCE_RE = re.compile(
