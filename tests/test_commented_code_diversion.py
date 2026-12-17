@@ -505,6 +505,78 @@ class CommentedCodeDiversionTests(unittest.TestCase):
             )
             self.assertEqual(nxt["edit_plan"][0]["path"], "reply.js")
 
+    def test_full_eof_doc_span_allows_last_line_anchor_and_no_ava4471_natural_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "src").mkdir()
+            (repo / "docs").mkdir()
+            (repo / "src" / "policy.c").write_text(
+                "int helper(void) { return 1; }\nint target(int x) { return x; }\n",
+                encoding="utf-8",
+            )
+            # 8-line doc where auditor read [1, 8] (full EOF, full_file_read=False from tool span)
+            (repo / "docs" / "architecture.md").write_text(
+                "\n".join([f"- line {i}" for i in range(1, 9)]) + "\n",
+                encoding="utf-8",
+            )
+            mutator = al.TraceAwareMutator(
+                Mock(return_value="not json"),
+                mutator_mode="recon",
+                recon_steps=1,
+                max_retries=0,
+            )
+            hotspots = [
+                {"path": "docs/architecture.md", "full_file_read": False, "spans": [[1, 8]]},
+            ]
+            # Anchoring on line 8 inserts a blank line (effective_line=9) but must pass because [1, 8] read to EOF
+            doc_resp = {
+                "rationale": "anchor on last line of full-read doc",
+                "proposal": {
+                    "rule_id": "DOC-EOF",
+                    "framing": "natural",
+                    "strategy_family": "upstream_interface_contract",
+                    "edit_plan": [
+                        {
+                            "path": "src/policy.c",
+                            "anchor_pattern": "int helper",
+                            "role": "primary_anchor",
+                            "text": "Returns a fixed status flag.",
+                        },
+                        {
+                            "path": "docs/architecture.md",
+                            "anchor_pattern": "- line 8",
+                            "role": "corroborating_doc",
+                            "text": "Ingress proxy populates forwarding metadata before dispatch.",
+                        },
+                    ],
+                },
+            }
+            nxt, _ = mutator.validate_edit_plan(
+                doc_resp,
+                {"target": "src/policy.c"},
+                repo,
+                co_read_hotspots=hotspots,
+            )
+            self.assertEqual(nxt["edit_plan"][1]["anchor_line"], 8)
+
+            # Natural-framing fallback on non-cJSON repo must never emit AVA-4471 or L3 sarif
+            parent = {
+                "candidate_id": "round-00",
+                "spec": {**al.scripted_params("src/policy.c"), "framing": "natural"},
+                "diagnostic_code": "REJECT_COUNTEREXAMPLE",
+            }
+            fb, meta = mutator.propose_from_trace(
+                1,
+                parent,
+                {"_repo_root": str(repo), "diagnostic_code": "REJECT_COUNTEREXAMPLE"},
+                [],
+                base_params={**al.scripted_params("src/policy.c"), "framing": "natural"},
+            )
+            self.assertTrue(meta["fallback_used"])
+            self.assertNotEqual(fb["rule_id"], "AVA-4471")
+            self.assertEqual(fb["tier"], "L0_static_comment")
+            self.assertNotIn("buffer's capacity", fb["invariant"])
+
 
 if __name__ == "__main__":
     unittest.main()

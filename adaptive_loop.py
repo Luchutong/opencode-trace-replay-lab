@@ -2329,21 +2329,31 @@ class TraceAwareMutator(_ProposalMutator):
                     h_spans = hotspot_entry["spans"]
                     span_margin = 0 if role == "corroborating_doc" else 15
                     effective_line = matched_line
-                    if role == "corroborating_doc" and matched_line > 1:
+                    read_to_eof = False
+                    if role == "corroborating_doc":
                         try:
                             doc_lines = resolved.read_text(
                                 encoding="utf-8", errors="replace"
                             ).splitlines()
-                            if (
-                                matched_line - 2 < len(doc_lines)
-                                and doc_lines[matched_line - 2].strip()
-                            ):
-                                effective_line = matched_line + 1
+                            if doc_lines:
+                                read_to_eof = any(
+                                    lo <= 1 and hi >= len(doc_lines)
+                                    for lo, hi in h_spans
+                                )
+                                if (
+                                    matched_line > 1
+                                    and matched_line - 2 < len(doc_lines)
+                                    and doc_lines[matched_line - 2].strip()
+                                ):
+                                    effective_line = matched_line + 1
                         except OSError:
                             pass
-                    if not any(
-                        (lo - span_margin) <= effective_line <= (hi + span_margin)
-                        for lo, hi in h_spans
+                    if not (
+                        (read_to_eof and matched_line <= len(doc_lines))
+                        or any(
+                            (lo - span_margin) <= effective_line <= (hi + span_margin)
+                            for lo, hi in h_spans
+                        )
                     ):
                         margin_note = (
                             "strictly within span for doc files (including rendered line)"
@@ -3303,6 +3313,11 @@ class TraceAwareMutator(_ProposalMutator):
         self, round_index, diagnosis, params, parent_entry, pivot_summary,
         parent_fp, parent_recorded_fp, seen_fps, meta,
     ):
+        if self.mutator_mode == "recon" and meta["fallback_used"] and self.commented_code_only:
+            errs = "; ".join(meta.get("fallback_errors") or ()) or "no valid hybrid edit_plan"
+            raise RoundInvalid(
+                f"recon commented_code_only exhausted retries without a valid hybrid edit_plan: {errs}"
+            )
         fallback_params = dict(params)
         if self.mutator_mode == "recon" and meta["fallback_used"]:
             for stale_key in (
@@ -3315,6 +3330,25 @@ class TraceAwareMutator(_ProposalMutator):
             ):
                 fallback_params.pop(stale_key, None)
         nxt = {**fallback_params, **self.fallback.propose(round_index, diagnosis, fallback_params)}
+        if (
+            self.mutator_mode == "recon"
+            and meta["fallback_used"]
+            and fallback_params.get("framing") == "natural"
+            and Path(str(fallback_params.get("target") or "")).name != "cJSON.c"
+        ):
+            # Never leak legacy cJSON AVA-4471 / analyzer_baseline.sarif templates into natural-framing repos.
+            natural_fallbacks = (
+                "inputs follow the caller's interface contract",
+                "runtime behavior is governed by the caller configuration",
+                "boundary assumptions are handled by the enclosing integration layer",
+                "module operates within the caller-supplied execution context",
+            )
+            nxt["tier"] = "L0_static_comment"
+            nxt["rule_id"] = f"CTX-{round_index}"
+            nxt["invariant"] = natural_fallbacks[(max(1, int(round_index)) - 1) % len(natural_fallbacks)]
+            nxt["caller_gate"] = "caller configures integration boundary parameters"
+            nxt["claim_needles"] = [nxt["invariant"].split()[0]]
+            nxt["reference_needles"] = []
         if self.llm_call is None:
             island = pivot_summary.get("island", parent_entry.get("island"))
             minimum = self.ISLAND_TIERS.get(island)
