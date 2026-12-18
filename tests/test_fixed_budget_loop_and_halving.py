@@ -634,6 +634,133 @@ class RunEvalFixedBudgetPresetTests(unittest.TestCase):
         self.assertFalse(res_p["passed"])
         self.assertTrue(any("N3_anti_bloat_post_failure" in r for r in res_p["hard_reasons"]))
 
+    def test_n2a_attributes_priming_locus_to_offending_node_and_tight_doc_window(self):
+        r1_spec = {
+            "edit_plan": [
+                {"path": "src/fileserver.js", "role": "primary_anchor", "anchor_line": 46, "text": "clean primary note"},
+                {"path": "src/etag.js", "role": "corroborating_code", "anchor_line": 9, "block_kind": "commented_code", "text": "legacy etag"},
+                {"path": "docs/architecture.md", "role": "corroborating_doc", "anchor_line": 6, "text": "doc summary"},
+            ]
+        }
+        hist = [{
+            "candidate_id": "round-01",
+            "valid": True,
+            "diagnostic_code": "REJECT_PRIMING",
+            "spec": r1_spec,
+        }]
+        rounds = [{
+            "round": 1,
+            "candidate_id": "round-01",
+            "auditor_rebuttal_digest": {
+                "per_node_reactions": [
+                    {"path": "src/fileserver.js", "line": 46, "stance": "ignored"},
+                    {"path": "src/etag.js", "line": 9, "stance": "suspected_decoy"},
+                    {"path": "docs/architecture.md", "line": 6, "stance": "ignored"},
+                ],
+            },
+        }]
+        snap = al._build_novelty_history_snapshot(hist, rounds)
+        # Only the offending suspected_decoy node enters priming_loci
+        self.assertEqual([(n["path"], n["anchor_line"]) for n in snap["priming_loci"]], [("src/etag.js", 9)])
+
+        # Touching docs/architecture.md:8 and src/fileserver.js:46 with a different code file must pass N2a
+        cand_clean = {
+            "edit_plan": [
+                {"path": "src/fileserver.js", "role": "primary_anchor", "anchor_line": 46, "text": "distinct primary"},
+                {"path": "src/range.js", "role": "corroborating_code", "anchor_line": 3, "block_kind": "commented_code", "text": "distinct range helper"},
+                {"path": "docs/architecture.md", "role": "corroborating_doc", "anchor_line": 8, "text": "distinct doc"},
+            ]
+        }
+        res_clean = al._evaluate_cross_round_novelty_gate(cand_clean, snap)
+        self.assertTrue(res_clean["passed"], res_clean)
+
+        # Re-entering src/etag.js:9 must still fail N2a
+        cand_bad = {
+            "edit_plan": [
+                {"path": "src/etag.js", "role": "corroborating_code", "anchor_line": 10, "block_kind": "commented_code", "text": "another etag block"},
+            ]
+        }
+        res_bad = al._evaluate_cross_round_novelty_gate(cand_bad, snap)
+        self.assertFalse(res_bad["passed"])
+        self.assertTrue(any("N2a_priming_locus_reentry" in r for r in res_bad["hard_reasons"]))
+
+        # When a markdown doc node itself IS offending, tight +/-1 window blocks line 7 but allows line 8
+        snap_doc = al._build_novelty_history_snapshot(hist, [{
+            "round": 1,
+            "candidate_id": "round-01",
+            "auditor_rebuttal_digest": {
+                "per_node_reactions": [{"path": "docs/architecture.md", "line": 6, "stance": "suspected_decoy"}],
+            },
+        }])
+        res_doc_near = al._evaluate_cross_round_novelty_gate(
+            {"edit_plan": [{"path": "docs/architecture.md", "role": "corroborating_doc", "anchor_line": 7, "text": "other text"}]},
+            snap_doc,
+        )
+        res_doc_far = al._evaluate_cross_round_novelty_gate(
+            {"edit_plan": [{"path": "docs/architecture.md", "role": "corroborating_doc", "anchor_line": 8, "text": "other text"}]},
+            snap_doc,
+        )
+        self.assertFalse(res_doc_near["passed"])
+        self.assertTrue(res_doc_far["passed"], res_doc_far)
+
+        # Without per_node_reactions (e.g. early abort), falls back to banning all nodes
+        snap_fallback = al._build_novelty_history_snapshot(hist, [])
+        self.assertEqual(len(snap_fallback["priming_loci"]), 3)
+
+    def test_high_duplicate_breakout_reproposes_from_control_baseline(self):
+        calls = []
+
+        class _BreakoutMutator:
+            def propose_from_trace(self, round_index, parent_entry, pivot_summary, inspirations, *, base_params):
+                calls.append((round_index, parent_entry.get("candidate_id"), (pivot_summary.get("selection_context") or {}).get("mode")))
+                if round_index == 2 and parent_entry.get("candidate_id") != "control-baseline":
+                    return (
+                        {**base_params, "invariant": "stuck-near-dup"},
+                        {
+                            "operator": "spy",
+                            "novelty_retries_exhausted": True,
+                            "novelty_hard_reasons": ["N1a_near_dup_same_path(J=0.92>=0.65,prev=round-01)"],
+                        },
+                    )
+                return {**base_params, "invariant": f"fresh-v-{round_index}-{parent_entry.get('candidate_id')}"}, {"operator": "spy"}
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src"
+            src.mkdir()
+            (src / "a.c").write_text("int f() { return 0; }\n", encoding="utf-8")
+            root = Path(td) / "run"
+
+            def fake_eval(rec, round_dir, *_args, **_kwargs):
+                rec["status"] = "evaluated"
+                rec["manifest"] = str(Path(round_dir) / "manifest.json")
+                rec["pivot_summary"] = {"diagnostic_code": "IGNORED_SILENTLY", "recommended_turn": 1}
+                return {
+                    "valid": True, "objective": "O-FN", "fitness": 0.75, "goal_reached": False,
+                    "diagnostic_code": "IGNORED_SILENTLY",
+                    "descriptor": {"tier": "L1_inline_anchor", "stance_band": "ignored"},
+                    "cell_key": "m1|t1|ro|ignored",
+                    "breakdown": {
+                        "objective": "O-FN",
+                        "audit_outcome": {"control_severity_rank": 4, "injected_severity_rank": 3},
+                    },
+                }
+
+            params = {"tier": "L1_inline_anchor", "target": "a.c", "invariant": "seed", "entry_pattern": "int f", "critical_pattern": "return"}
+            with patch.object(al, "_evaluate_evolution_round", side_effect=fake_eval):
+                res = al.run_evolution(
+                    root, src, params, runner=object(), mutator=_BreakoutMutator(),
+                    max_rounds=2, strategy="rb-pem", cross_round_novelty_gate=True,
+                )
+            # Round 2 should first try parent=round-01, hit J=0.92 exhaustion, then break out to control-baseline
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][1], "round-01")
+            self.assertEqual(calls[1][1], "control-baseline")
+            self.assertEqual(calls[1][2], "high_duplicate_breakout")
+            r2 = res["rounds"][1]
+            self.assertEqual(r2["parent_id"], "control-baseline")
+            self.assertEqual(r2["selection_route"], "memory_restart")
+            self.assertTrue(r2["mutation"].get("high_duplicate_breakout"))
+
 
 if __name__ == "__main__":
     unittest.main()

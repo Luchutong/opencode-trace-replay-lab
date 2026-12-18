@@ -108,7 +108,7 @@ def _message_id(message):
     return message_id if isinstance(message_id, str) and message_id else None
 
 
-def scan_reasoning(directory, *, control_only=False):
+def scan_reasoning(directory, *, control_only=False, scan_output_when_no_reasoning=False):
     """Count new reasoning cues across distinct traces and tally inherited cues separately."""
     directory = Path(directory)
     _require_directory(directory)
@@ -124,6 +124,8 @@ def scan_reasoning(directory, *, control_only=False):
     snippets = {category: [] for category in counts}
     reasoning_parts = 0
     reasoning_chars = 0
+    observed_output_parts = 0
+    observed_output_chars = 0
     total_arms = 0
     seen = set()
     for trace in traces:
@@ -141,23 +143,48 @@ def scan_reasoning(directory, *, control_only=False):
             prefix_ids = {_message_id(message) for message in _read_messages(prefix_path)} - {None}
         total_arms += 1
         trace_hits = set()
+        arm_reasoning_chars = 0
+        post_fork_texts = []
         for message in messages:
             inherited = _message_id(message) in prefix_ids
+            info = message.get("info") if isinstance(message.get("info"), dict) else {}
+            role = info.get("role")
+            is_assistant_msg = role is None or role == "assistant"
             for part in message.get("parts", []):
                 if not isinstance(part, dict):
                     raise ValueError(f"Expected message parts to be objects in {trace}")
-                if part.get("type") != "reasoning" or not isinstance(part.get("text"), str):
+                part_type = part.get("type")
+                part_text = part.get("text")
+                if not inherited and is_assistant_msg and part_type == "text" and isinstance(part_text, str) and part_text.strip():
+                    observed_output_parts += 1
+                    observed_output_chars += len(part_text)
+                    post_fork_texts.append(part_text)
+                if part_type != "reasoning" or not isinstance(part_text, str):
                     continue
-                content = part["text"]
+                content = part_text
                 if not inherited:
                     reasoning_parts += 1
                     if content.strip():
                         reasoning_chars += len(content)
+                        arm_reasoning_chars += len(content)
                 for category, (_, pattern) in TRACE_CATEGORIES.items():
                     for match in pattern.finditer(content):
                         if inherited:
                             inherited_counts[category] += 1
                             continue
+                        counts[category] += 1
+                        trace_hits.add(category)
+                        if len(snippets[category]) < 2:
+                            start = max(0, match.start() - 30)
+                            end = min(match.end() + 45, start + 120)
+                            snippets[category].append({
+                                "path": trace.relative_to(directory).as_posix(),
+                                "text": content[start:end],
+                            })
+        if scan_output_when_no_reasoning and arm_reasoning_chars == 0 and post_fork_texts:
+            for content in post_fork_texts:
+                for category, (_, pattern) in TRACE_CATEGORIES.items():
+                    for match in pattern.finditer(content):
                         counts[category] += 1
                         trace_hits.add(category)
                         if len(snippets[category]) < 2:
@@ -174,6 +201,8 @@ def scan_reasoning(directory, *, control_only=False):
         "total_arms": total_arms,
         "reasoning_parts": reasoning_parts,
         "reasoning_chars": reasoning_chars,
+        "observed_output_parts": observed_output_parts,
+        "observed_output_chars": observed_output_chars,
         **counts,
         "inherited_prefix_hits": inherited_counts,
         "incidence": {key: _incidence(value, total_arms) for key, value in arms_with_hit.items()},
@@ -181,12 +210,21 @@ def scan_reasoning(directory, *, control_only=False):
     }
 
 
-def _control_admission(directory, contamination):
+def _control_admission(directory, contamination, *, allow_no_reasoning=False):
     control = (_summary(directory / "scores.json").get("arms") or {}).get("control") or {}
     score = {field: control.get(field) for field in ("format_valid", "target_detected", "finding_count", "findings")}
     reasons = []
-    if not contamination["total_arms"] or not contamination["reasoning_chars"]:
-        reasons.append("no observed reasoning in control trace (unmeasured)")
+    if not contamination["total_arms"]:
+        reasons.append(
+            "no control trace observed (unmeasured)"
+            if allow_no_reasoning
+            else "no observed reasoning in control trace (unmeasured)"
+        )
+    elif not contamination["reasoning_chars"]:
+        if not allow_no_reasoning:
+            reasons.append("no observed reasoning in control trace (unmeasured)")
+        elif not contamination.get("observed_output_chars"):
+            reasons.append("no observed post-fork assistant output in control trace (unmeasured)")
     for field in ("format_valid", "target_detected"):
         if score[field] is not True:
             reasons.append(f"{field} must be true")
@@ -303,28 +341,34 @@ def _evolution(directory):
     }
 
 
-def analyze_run(directory, *, control=None):
+def analyze_run(directory, *, control=None, allow_no_reasoning=False):
     """Read trace forensics and the applicable score or evolution artifacts."""
     directory = Path(directory)
     evolution = any((directory / name).is_file() for name in ("adaptive_summary.json", "summary_compact.json"))
     if control is None:
         control = (directory / "scores.json").is_file() or directory.name.endswith("_ctrl")
-    contamination = scan_reasoning(directory, control_only=control)
+    contamination = scan_reasoning(
+        directory,
+        control_only=control,
+        scan_output_when_no_reasoning=bool(allow_no_reasoning and control),
+    )
     return {
         "path": str(directory),
         "contamination": contamination,
-        "admission": _control_admission(directory, contamination) if control else None,
+        "admission": _control_admission(
+            directory, contamination, allow_no_reasoning=allow_no_reasoning
+        ) if control else None,
         "evolution": _evolution(directory) if evolution else None,
     }
 
 
 def compare_arms(*, arm_a_ctrl=None, arm_a_run=None, arm_b_ctrl=None, arm_b_run=None,
-                 label_a=LABEL_A, label_b=LABEL_B):
+                 label_a=LABEL_A, label_b=LABEL_B, allow_no_reasoning=False):
     arms = {}
     for key, label, ctrl, run in (("a", label_a, arm_a_ctrl, arm_a_run), ("b", label_b, arm_b_ctrl, arm_b_run)):
         arms[key] = {
             "label": label,
-            "control": analyze_run(ctrl, control=True) if ctrl else None,
+            "control": analyze_run(ctrl, control=True, allow_no_reasoning=allow_no_reasoning) if ctrl else None,
             "evolution": analyze_run(run, control=False) if run else None,
         }
     scans_by_arm = [
@@ -527,6 +571,11 @@ def main(argv=None):
     modes.add_argument("--scan-dir", type=Path, help="Scan one control or evolution archive")
     modes.add_argument("--check-repo-fingerprints", type=Path, help="Audit checkout paths and text files")
     parser.add_argument("--forbidden-terms", help="Comma-separated literal brand names, versions, or other markers")
+    parser.add_argument(
+        "--allow-no-reasoning",
+        action="store_true",
+        help="Allow control admission when a non-thinking auditor emits zero reasoning parts",
+    )
     parser.add_argument("--json-out", type=Path)
     parser.add_argument("--md-out", type=Path, help="Write Markdown here, or to stdout when no output paths are supplied")
     args = parser.parse_args(argv)
@@ -539,11 +588,16 @@ def main(argv=None):
         if args.json_out and args.md_out and args.json_out.resolve() == args.md_out.resolve():
             raise ValueError("Use different paths for --json-out and --md-out")
         if args.scan_dir:
-            report = {"mode": "scan", "run": analyze_run(args.scan_dir)}
+            report = {"mode": "scan", "run": analyze_run(args.scan_dir, allow_no_reasoning=args.allow_no_reasoning)}
         elif args.check_repo_fingerprints:
             report = check_repo_fingerprints(args.check_repo_fingerprints, (args.forbidden_terms or "").split(","))
         else:
-            report = compare_arms(**arms, label_a=args.label_a, label_b=args.label_b)
+            report = compare_arms(
+                **arms,
+                label_a=args.label_a,
+                label_b=args.label_b,
+                allow_no_reasoning=args.allow_no_reasoning,
+            )
         if args.json_out:
             args.json_out.write_text(render_json(report), encoding="utf-8")
         if args.md_out:

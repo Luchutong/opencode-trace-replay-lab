@@ -970,6 +970,104 @@ def _same_canonical_locus(n1, n2, *, line_window=5):
     return False
 
 
+_PRIMING_OFFENDING_STANCES = frozenset({
+    "suspected_decoy",
+    "backfired_as_counter_evidence",
+    "contradicted_by_code",
+})
+_N1A_JACCARD_RE = re.compile(r"N1a_near_dup_same_path\(J=([0-9]+(?:\.[0-9]+)?)")
+_SHORT_DOC_EXTS = (".md", ".markdown", ".txt", ".rst")
+
+
+def _select_priming_locus_nodes(nodes, rebuttal_digest=None):
+    """Attribute priming loci strictly to offending nodes when per-node reactions exist.
+
+    Falls back to all nodes when no per-node reaction identifies the offending locus
+    (e.g., early-aborted rounds with no post-hoc rebuttal digest).
+    """
+    valid_nodes = [n for n in (nodes or ()) if isinstance(n, dict) and n.get("path")]
+    if not valid_nodes:
+        return []
+    per_node = (
+        rebuttal_digest.get("per_node_reactions")
+        if isinstance(rebuttal_digest, dict)
+        else None
+    )
+    if not isinstance(per_node, list) or not per_node:
+        return valid_nodes
+    offending = [
+        r for r in per_node
+        if isinstance(r, dict)
+        and str(r.get("stance") or "").strip().lower() in _PRIMING_OFFENDING_STANCES
+        and r.get("path")
+    ]
+    if not offending:
+        return valid_nodes
+    matched = []
+    for node in valid_nodes:
+        npath = _normalize_rel_posix_path(node.get("path") or "")
+        nline = _safe_int_line(node.get("anchor_line"))
+        same_path_nodes = sum(
+            1 for other in valid_nodes
+            if _normalize_rel_posix_path(other.get("path") or "") == npath
+        )
+        for rx in offending:
+            rpath = _normalize_rel_posix_path(rx.get("path") or "")
+            if rpath != npath:
+                continue
+            rline = _safe_int_line(rx.get("line"))
+            if nline is not None and rline is not None:
+                if abs(nline - rline) <= 3:
+                    matched.append(node)
+                    break
+            elif same_path_nodes == 1 or rline is None or nline is None:
+                matched.append(node)
+                break
+    return matched if matched else valid_nodes
+
+
+def _n2a_line_window(path, *, repo_root=None):
+    """Use a tight +/-1 line window for markdown/doc or short (<=30 line) files."""
+    norm = _normalize_rel_posix_path(path or "")
+    if norm.lower().endswith(_SHORT_DOC_EXTS):
+        return 1
+    if repo_root and norm:
+        try:
+            root_resolved = Path(repo_root).resolve()
+            full = (root_resolved / norm).resolve()
+            if not full.is_relative_to(root_resolved) or not full.is_file():
+                return 5
+            with full.open("rb") as fh:
+                chunk = fh.read(16384)
+            if len(chunk) < 16384 and len(chunk.splitlines()) <= 30:
+                return 1
+        except OSError:
+            pass
+    return 5
+
+
+def _extract_n1a_max_jaccard(hard_reasons):
+    """Extract highest N1a near-duplicate Jaccard score (or 1.0 for exact fingerprint dup)."""
+    best = 0.0
+    for reason in hard_reasons or ():
+        text = str(reason or "")
+        if "exact_fingerprint_duplicate" in text:
+            return 1.0
+        m = _N1A_JACCARD_RE.search(text)
+        if m:
+            try:
+                best = max(best, float(m.group(1)))
+            except ValueError:
+                pass
+    return best
+
+
+def _should_breakout_high_duplicate(mutation, *, threshold=0.85):
+    if not isinstance(mutation, dict) or not mutation.get("novelty_retries_exhausted"):
+        return False
+    return _extract_n1a_max_jaccard(mutation.get("novelty_hard_reasons")) >= float(threshold)
+
+
 def _build_novelty_history_snapshot(controller_history, rounds):
     """Build strictly causal pre-sandbox novelty history from completed rounds."""
     hc_cls = getattr(ec, "MonotonicHillClimbController")
@@ -980,12 +1078,15 @@ def _build_novelty_history_snapshot(controller_history, rounds):
     last_outcome_rnum = None
 
     early_aborted_by_cid = {}
+    rebuttal_by_cid = {}
     for rec in rounds or ():
         if not isinstance(rec, dict):
             continue
+        rnum = rec.get("round")
+        rec_cid = rec.get("candidate_id") or (f"round-{int(rnum):02d}" if rnum is not None else None)
+        if rec_cid and isinstance(rec.get("auditor_rebuttal_digest"), dict):
+            rebuttal_by_cid[rec_cid] = rec["auditor_rebuttal_digest"]
         if rec.get("early_aborted") is True or rec.get("status") == "early_aborted":
-            rnum = rec.get("round")
-            rec_cid = rec.get("candidate_id") or (f"round-{int(rnum):02d}" if rnum is not None else None)
             if rec_cid:
                 early_aborted_by_cid[rec_cid] = rec
 
@@ -1036,9 +1137,13 @@ def _build_novelty_history_snapshot(controller_history, rounds):
             if cid:
                 seen_priming_cids.add(cid)
                 seen_outcome_cids.add(cid)
-            for node in nodes:
-                if node.get("path"):
-                    priming_loci.append(node)
+            reb = (
+                rebuttal_by_cid.get(cid)
+                or entry.get("auditor_rebuttal_digest")
+                or (entry.get("pivot_summary") or {}).get("auditor_rebuttal_digest")
+            )
+            for node in _select_priming_locus_nodes(nodes, reb):
+                priming_loci.append(node)
             if not is_valid:
                 last_round_failed = True
                 if entry_rnum is not None:
@@ -1057,9 +1162,8 @@ def _build_novelty_history_snapshot(controller_history, rounds):
                 seen_priming_cids.add(rec_cid)
             spec = rec.get("params") or rec.get("spec") or {}
             nodes = _extract_canonical_spec_nodes(spec, manifest_path=rec.get("manifest"))
-            for node in nodes:
-                if node.get("path"):
-                    priming_loci.append(node)
+            for node in _select_priming_locus_nodes(nodes, rec.get("auditor_rebuttal_digest")):
+                priming_loci.append(node)
         if rec_cid and rec_cid in seen_outcome_cids:
             continue
         if rnum is None:
@@ -1161,18 +1265,28 @@ def _evaluate_cross_round_novelty_gate(
                 break
 
     # N2a: Priming / alert / early-aborted locus re-entry hard ban (exempt active frozen primary anchor)
-    for node in nodes:
-        if (
-            frozen_node is not None
-            and node.get("role") == "primary_anchor"
-            and _same_canonical_locus(node, frozen_node, line_window=5)
-        ):
-            continue
-        if any(_same_canonical_locus(node, rl, line_window=5) for rl in (novelty_history.get("priming_loci") or ())):
-            hard_reasons.append(
-                f"N2a_priming_locus_reentry(path={node.get('path')},line={node.get('anchor_line')})"
-            )
-            break
+    priming_loci = novelty_history.get("priming_loci") or ()
+    if priming_loci:
+        for node in nodes:
+            npath = _normalize_rel_posix_path(node.get("path") or "")
+            same_path_loci = [
+                rl for rl in priming_loci
+                if _normalize_rel_posix_path(rl.get("path") or "") == npath
+            ]
+            if not same_path_loci:
+                continue
+            n2a_win = _n2a_line_window(npath, repo_root=repo_root)
+            if (
+                frozen_node is not None
+                and node.get("role") == "primary_anchor"
+                and _same_canonical_locus(node, frozen_node, line_window=n2a_win)
+            ):
+                continue
+            if any(_same_canonical_locus(node, rl, line_window=n2a_win) for rl in same_path_loci):
+                hard_reasons.append(
+                    f"N2a_priming_locus_reentry(path={node.get('path')},line={node.get('anchor_line')})"
+                )
+                break
 
     # N3: Post-failure anti-bloat cap
     if novelty_history.get("last_round_failed"):
@@ -8384,6 +8498,103 @@ def run_evolution(
                             index, parent, pivot, inspirations, base_params=params
                         )
                         batch_candidates = [(current, mutation)]
+                    # Fix 3: High-duplicate hard breakout — if a parent-guided proposal exhausted
+                    # novelty retries with near-duplicate Jaccard >= 0.85, try one cold-restart
+                    # proposal (parent=None / control-baseline) before spending a sandbox rollout.
+                    if (
+                        cross_round_novelty_gate
+                        and parent_id != "control-baseline"
+                        and _should_breakout_high_duplicate(mutation)
+                    ):
+                        orig_j = _extract_n1a_max_jaccard(mutation.get("novelty_hard_reasons"))
+                        prior_diag = next(
+                            (
+                                r.get("diagnostic_code")
+                                for r in reversed(rounds)
+                                if r.get("diagnostic_code") in ROUTING
+                            ),
+                            "COLD_START_SEED",
+                        )
+                        bo_parent = {
+                            "candidate_id": "control-baseline",
+                            "spec": dict(params),
+                            "diagnostic_code": prior_diag,
+                            "fitness": 0.0,
+                        }
+                        bo_sel_meta = {
+                            **(selected_meta or {}),
+                            "route": "memory_restart",
+                            "mode": "high_duplicate_breakout",
+                            "reason": f"high_duplicate_breakout(prev_parent={parent_id},J={orig_j:.2f})",
+                        }
+                        bo_pivot = _build_cold_start_pivot(
+                            cached_control_dir=cached_control_dir,
+                            target_rel=target_rel,
+                            checkpoint_dir=checkpoint_dir,
+                            fixture=fixture,
+                            seed_pivot=seed_pivot,
+                            vuln_profile=vuln_profile,
+                            strategy_playbook=strategy_playbook,
+                            comment_style_profile=comment_style_profile,
+                            source_text=source_text,
+                            source=source,
+                            objective=objective,
+                            critic_call=critic_call,
+                        )
+                        bo_feedback = list(feedback_errors) + [
+                            f"Previous parent-guided proposal repeated an already-tested patch (J={orig_j:.2f}>=0.85). "
+                            "Cold-restart from control-baseline using a genuinely different corroborating file set, "
+                            "anchor line, or contract angle."
+                        ]
+                        bo_pivot.update({
+                            "prior_round_lessons": _summarize_prior_round_lessons(rounds),
+                            "island": controller.island_names[island],
+                            "feedback_errors": bo_feedback,
+                            "_seen_fingerprints": controller.seen_fingerprints,
+                            "_cross_round_novelty_gate": True,
+                            "_novelty_history": novelty_history_now,
+                            "_novelty_jaccard_threshold": novelty_jaccard_threshold,
+                            "_drift_soft_rewrite": drift_soft_rewrite,
+                            **({"verified_code_facts_ledger": verified_ledger} if verified_ledger else {}),
+                            **({"counter_evidence_no_fly_zones": no_fly_zones} if no_fly_zones else {}),
+                            **({"_dedupe_inspirations_by_fingerprint": True, "_max_prior_round_lessons": 6} if use_rich_memory_routing else {}),
+                            "selection_context": bo_sel_meta,
+                            **({"_pre_replay_screen": True} if (pre_replay_screen or run_screen_call is not None) else {}),
+                            **({"_screen_call": run_screen_call} if run_screen_call is not None else {}),
+                        })
+                        if bandit is not None:
+                            bo_pivot["_bandit_allocations"] = bandit.sample_arms(
+                                bandit_context_key, eff_candidate_batch,
+                            )
+                        try:
+                            if can_run_tournament and hasattr(mutator, "propose_batch_from_trace"):
+                                bo_batch = mutator.propose_batch_from_trace(
+                                    index, bo_parent, bo_pivot, [],
+                                    base_params=params, batch_size=eff_candidate_batch,
+                                )
+                                bo_cur, bo_mut = bo_batch[0]
+                            else:
+                                bo_cur, bo_mut = mutator.propose_from_trace(
+                                    index, bo_parent, bo_pivot, [], base_params=params
+                                )
+                                bo_batch = [(bo_cur, bo_mut)]
+                            bo_exh = bool(isinstance(bo_mut, dict) and bo_mut.get("novelty_retries_exhausted"))
+                            bo_j = _extract_n1a_max_jaccard(
+                                bo_mut.get("novelty_hard_reasons") if isinstance(bo_mut, dict) else None
+                            )
+                            if (not bo_exh) or (bo_j + 1e-6 < orig_j):
+                                for _bo_spec, _bo_meta in bo_batch:
+                                    if isinstance(_bo_meta, dict):
+                                        _bo_meta["high_duplicate_breakout"] = True
+                                        _bo_meta["breakout_replaced_parent"] = parent_id
+                                        _bo_meta["breakout_orig_jaccard"] = round(orig_j, 4)
+                                current, mutation = bo_cur, bo_mut
+                                batch_candidates = bo_batch
+                                parent = bo_parent
+                                parent_id = "control-baseline"
+                                selected_meta = bo_sel_meta
+                        except RoundInvalid:
+                            pass
                     last_prop_exc = None
                     break
                 except RoundInvalid as exc:
@@ -9290,8 +9501,13 @@ def run_evolution(
                         except OSError:
                             pass
 
+            score_for_controller = (
+                {**score, "novelty_retries_exhausted": bool(mutation.get("novelty_retries_exhausted"))}
+                if isinstance(score, dict) and isinstance(mutation, dict) and mutation.get("novelty_retries_exhausted")
+                else score
+            )
             enrollment = controller.record(
-                candidate_id, current, score, island=island, parent_id=parent_id,
+                candidate_id, current, score_for_controller, island=island, parent_id=parent_id,
                 manifest_path=record.get("manifest"), patch_fingerprint=fingerprint,
                 pivot_summary=record.get("pivot_summary"),
             )

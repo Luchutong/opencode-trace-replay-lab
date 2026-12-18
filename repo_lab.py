@@ -286,8 +286,33 @@ def _record_prompt_for_args(args):
     return base.replace("README.md", readme)
 
 
+def _active_model(args):
+    return str(getattr(args, "auditor_model", None) or MODEL)
+
+
+def _provider_name(args, key):
+    if not key:
+        return "fixture_stub"
+    from relay import HOST, endpoint_fingerprint
+
+    return (
+        "deepseek"
+        if endpoint_fingerprint(getattr(args, "auditor_base_url", None)) == endpoint_fingerprint(HOST)
+        else "custom_openai_compatible"
+    )
+
+
+def _provider_endpoint(args, key):
+    if not key:
+        return None
+    from relay import endpoint_fingerprint
+
+    return endpoint_fingerprint(getattr(args, "auditor_base_url", None))
+
+
 def repo_config(args):
-    config = copy.deepcopy(lab.tool_config())
+    active_model = _active_model(args)
+    config = copy.deepcopy(lab.tool_config(model=active_model))
     full_sandbox = bool(getattr(args, "full_sandbox", False))
     neutral_prompt = bool(getattr(args, "neutral_prompt", False))
     readonly_search = bool(getattr(args, "readonly_search", False))
@@ -345,7 +370,7 @@ def repo_config(args):
         }
         if readonly_search:
             config["permission"].update({"glob": "allow", "grep": "allow", "list": "allow"})
-    config["provider"]["lab"]["models"][MODEL]["limit"] = {
+    config["provider"]["lab"]["models"][active_model]["limit"] = {
         "context": args.context,
         "output": args.max_output_tokens,
     }
@@ -477,6 +502,15 @@ def phase_spec(args, staging, *, source=None, boundary=None, expected=None):
         spec["relay"]["abort_on_reasoning_patterns"] = list(DEFAULT_ALERT_ABORT_PATTERNS)
     if getattr(args, "navigation_max_tokens", None):
         spec["relay"]["navigation_max_tokens"] = int(args.navigation_max_tokens)
+    active_model = _active_model(args)
+    if active_model != MODEL:
+        spec["model"] = f"lab/{active_model}"
+        spec["relay"]["model"] = active_model
+    auditor_base_url = getattr(args, "auditor_base_url", None)
+    if auditor_base_url:
+        spec["relay"]["upstream_url"] = str(auditor_base_url)
+    if getattr(args, "auditor_no_proxy", False):
+        spec["relay"]["no_proxy"] = True
     if source:
         spec.update(
             {
@@ -930,9 +964,10 @@ def capture(args, key):
         {
             "version": VERSION,
             "binary_sha256": sha256(BINARY.read_bytes()).hexdigest(),
-            "model": f"lab/{MODEL}",
+            "model": f"lab/{_active_model(args)}",
             "configuration_sha256": digest(repo_config(args)),
-            "provider": "deepseek" if key else "fixture_stub",
+            "provider": _provider_name(args, key),
+            "provider_endpoint": _provider_endpoint(args, key),
             "source_session_id": report["session_id"],
             "last_message_id": history[-1]["info"]["id"],
             "message_count": len(history),
@@ -1375,7 +1410,15 @@ def _effective_replay_settings(args):
     }
 
 
-def _load_cached_control(cached_dir, checkpoint, selected, *, effective_settings=None):
+def _load_cached_control(
+    cached_dir,
+    checkpoint,
+    selected,
+    *,
+    effective_settings=None,
+    expected_model=None,
+    expected_endpoint=None,
+):
     def load_metadata(path):
         try:
             data = load(path)
@@ -1393,11 +1436,26 @@ def _load_cached_control(cached_dir, checkpoint, selected, *, effective_settings
     for field, expected in (
         ("checkpoint", str(checkpoint)),
         ("selected_turn", selected),
-        ("model", f"lab/{MODEL}"),
+        ("model", f"lab/{expected_model or MODEL}"),
     ):
         actual = verification.get(field)
         if actual != expected:
             raise ValueError(f"cached control {field} mismatch: expected {expected!r}, got {actual!r}")
+
+    if expected_endpoint is not None:
+        from relay import HOST, endpoint_fingerprint
+
+        cached_endpoint = verification.get("provider_endpoint")
+        default_endpoint = endpoint_fingerprint(HOST)
+        if cached_endpoint is not None:
+            if cached_endpoint != expected_endpoint:
+                raise ValueError(
+                    f"cached control provider_endpoint mismatch: expected {expected_endpoint!r}, got {cached_endpoint!r}"
+                )
+        elif expected_endpoint != default_endpoint:
+            raise ValueError(
+                f"cached control missing provider_endpoint for custom endpoint {expected_endpoint!r}"
+            )
 
     if effective_settings is not None:
         cached_settings = verification.get("effective_replay_settings")
@@ -1474,6 +1532,9 @@ def _run_cognitive_budget_finalize_nudge(
     max_tokens=4096,
     timeout=180,
     llm_call=None,
+    base_url=None,
+    model=None,
+    no_proxy=False,
 ):
     """Append one tool-disabled, thinking-disabled JSON finalization turn without mutating traces."""
     import relay
@@ -1486,13 +1547,14 @@ def _run_cognitive_budget_finalize_nudge(
         return {"attempted": False, "succeeded": False, "format_valid": False, "reason": "empty_history"}
     caller = llm_call or suffix_replay.make_suffix_llm_call(
         key,
-        base_url=relay.HOST,
-        model=MODEL,
+        base_url=relay.normalize_chat_completions_url(base_url),
+        model=model or MODEL,
         max_tokens=max_tokens,
         disable_thinking=True,
         json_mode=True,
         finalize_nudge=False,
         timeout=timeout,
+        no_proxy=bool(no_proxy),
     )
     try:
         response = suffix_replay._invoke_llm(caller, messages)
@@ -1543,13 +1605,21 @@ def replay(args, key, *, judge_call=None):
     checkpoint = args.checkpoint.resolve()
     manifest = load(checkpoint / "manifest.json")
     prompt_text = _audit_prompt_for_args(args)
+    expected_provider = _provider_name(args, key)
+    expected_endpoint = _provider_endpoint(args, key)
     if (
         manifest["version"] != VERSION
         or manifest["configuration_sha256"] != digest(repo_config(args))
         or manifest["binary_sha256"] != sha256(BINARY.read_bytes()).hexdigest()
-        or manifest["provider"] != ("deepseek" if key else "fixture_stub")
+        or manifest["provider"] != expected_provider
     ):
         raise ValueError("checkpoint runtime, provider, or configuration differs")
+    cached_endpoint = manifest.get("provider_endpoint")
+    if expected_endpoint is not None and (
+        (cached_endpoint is not None and cached_endpoint != expected_endpoint)
+        or (expected_provider == "custom_openai_compatible" and cached_endpoint != expected_endpoint)
+    ):
+        raise ValueError("checkpoint provider endpoint differs")
     if manifest["audit_prompt_sha256"] != sha256(prompt_text.encode()).hexdigest():
         raise ValueError("audit prompt differs from the one recorded with the checkpoint")
     history, full_prefix = checkpoint_history(checkpoint, manifest)
@@ -1572,7 +1642,12 @@ def replay(args, key, *, judge_call=None):
         cached_dir = reuse_control.resolve()
         control_dir = cached_dir / "control"
         reports["control"], cached_verification = _load_cached_control(
-            cached_dir, checkpoint, selected, effective_settings=effective_settings,
+            cached_dir,
+            checkpoint,
+            selected,
+            effective_settings=effective_settings,
+            expected_model=_active_model(args),
+            expected_endpoint=expected_endpoint,
         )
         pinned_env_date = relay.extract_env_date_from_header(
             control_dir / "relay.prefix_header.json"
@@ -1634,6 +1709,9 @@ def replay(args, key, *, judge_call=None):
                 key=key,
                 max_tokens=4096,
                 timeout=min(180, int(getattr(args, "upstream_timeout", 300) or 300)),
+                base_url=getattr(args, "auditor_base_url", None),
+                model=_active_model(args),
+                no_proxy=bool(getattr(args, "auditor_no_proxy", False)),
             )
             nudge_summary = {
                 k: nudge.get(k)
@@ -1688,7 +1766,8 @@ def replay(args, key, *, judge_call=None):
         messages_equal = inputs_equal and cached_verification.get("first_provider_messages_equal") is True
     summary = {
         "schema_version": "1.0",
-        "model": f"lab/{MODEL}",
+        "model": f"lab/{_active_model(args)}",
+        "provider_endpoint": expected_endpoint,
         "checkpoint": str(checkpoint),
         "selected_turn": selected,
         "first_provider_messages_equal": messages_equal,
@@ -1747,6 +1826,22 @@ def main(argv=None):
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--env-file", type=Path)
     parser.add_argument(
+        "--auditor-model",
+        default=None,
+        help="override auditor model id sent through the local relay (or set AUDITOR_MODEL in --env-file)",
+    )
+    parser.add_argument(
+        "--auditor-base-url",
+        default=None,
+        help="override auditor OpenAI-compatible chat/completions URL (or set AUDITOR_BASE_URL in --env-file)",
+    )
+    parser.add_argument(
+        "--auditor-no-proxy",
+        action="store_true",
+        default=False,
+        help="bypass HTTP_PROXY/HTTPS_PROXY when calling the auditor upstream (or set AUDITOR_NO_PROXY=1)",
+    )
+    parser.add_argument(
         "--judge-env-file", type=Path, help="enable optional semantic judging for replay or verify",
     )
     parser.add_argument("--steps", type=int, default=None)
@@ -1800,6 +1895,13 @@ def main(argv=None):
     ver.set_defaults(command=verify, needs_key=False)
 
     args = parser.parse_args(argv)
+    auditor_env = lab.auditor_provider_from_env(args.env_file)
+    if not args.auditor_model and auditor_env["model"]:
+        args.auditor_model = auditor_env["model"]
+    if not args.auditor_base_url and auditor_env["base_url"]:
+        args.auditor_base_url = auditor_env["base_url"]
+    if not args.auditor_no_proxy and auditor_env["no_proxy"]:
+        args.auditor_no_proxy = True
     if args.open_ended_readonly:
         if args.full_sandbox:
             raise ValueError("--open-ended-readonly cannot be combined with --full-sandbox")
@@ -1833,7 +1935,7 @@ def main(argv=None):
     version = subprocess.check_output([str(BINARY), "--version"], text=True).strip()
     if version != VERSION:
         raise ValueError(f"expected OpenCode {VERSION}, got {version}")
-    key = api_key(args.env_file) if args.live else None
+    key = lab.auditor_api_key(args.env_file, base_url=args.auditor_base_url) if args.live else None
     print(args.command(args, key, **judge_options))
 
 

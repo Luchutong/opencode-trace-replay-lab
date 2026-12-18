@@ -43,29 +43,82 @@ def journal(path):
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
+def _parse_dotenv_values(env_file):
+    found = {}
+    if not env_file:
+        return found
+    p = Path(env_file)
+    if not p.is_file():
+        return found
+    for raw in p.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip("'\"")
+        if k and v:
+            found[k] = v
+    return found
+
+
+def auditor_provider_from_env(env_file=None):
+    """Read optional AUDITOR_* overrides (model/base_url/no_proxy/api_key) from env_file or env."""
+    file_vals = _parse_dotenv_values(env_file)
+    model = file_vals.get("AUDITOR_MODEL") or os.getenv("AUDITOR_MODEL") or None
+    base_url = file_vals.get("AUDITOR_BASE_URL") or os.getenv("AUDITOR_BASE_URL") or None
+    no_proxy_raw = file_vals.get("AUDITOR_NO_PROXY")
+    if no_proxy_raw is None:
+        no_proxy_raw = os.getenv("AUDITOR_NO_PROXY")
+    no_proxy = str(no_proxy_raw or "").strip().lower() in ("1", "true", "yes", "on")
+    key = file_vals.get("AUDITOR_API_KEY") or os.getenv("AUDITOR_API_KEY") or None
+    return {
+        "api_key": key,
+        "model": model,
+        "base_url": base_url,
+        "no_proxy": no_proxy,
+    }
+
+
 def api_key(env_file):
+    file_vals = _parse_dotenv_values(env_file)
     for name in ("DEEPSEEK_API_KEY", "LLM_API_KEY"):
         if os.getenv(name):
             return os.environ[name]
-    if env_file:
-        found = {}
-        for line in env_file.read_text().splitlines():
-            m = re.fullmatch(
-                r"\s*(?:export\s+)?(DEEPSEEK_API_KEY|LLM_API_KEY)\s*=\s*(.*?)\s*", line
-            )
-            if m:
-                value = m[2].strip("'\"")
-                if value:
-                    found[m[1]] = value
-        for name in ("DEEPSEEK_API_KEY", "LLM_API_KEY"):
-            if name in found:
-                return found[name]
-    raise ValueError(
-        "set DEEPSEEK_API_KEY/LLM_API_KEY or provide --env-file containing one"
-    )
+    for name in ("DEEPSEEK_API_KEY", "LLM_API_KEY"):
+        if file_vals.get(name):
+            return file_vals[name]
+    raise ValueError("set DEEPSEEK_API_KEY or provide --env-file containing one")
 
 
-def tool_config():
+def auditor_api_key(env_file=None, *, base_url=None):
+    """Resolve the API key strictly paired with the selected auditor endpoint.
+
+    Custom non-DeepSeek endpoints MUST supply an explicit AUDITOR_API_KEY (never
+    falling back to DEEPSEEK_API_KEY / LLM_API_KEY). The default DeepSeek endpoint
+    uses DEEPSEEK_API_KEY / LLM_API_KEY via `api_key()`, keeping AUDITOR_API_KEY
+    isolated to custom auditor hosts.
+    """
+    from relay import HOST, endpoint_fingerprint
+
+    prov = auditor_provider_from_env(env_file)
+    effective_endpoint = endpoint_fingerprint(base_url or prov["base_url"])
+    if effective_endpoint != endpoint_fingerprint(HOST):
+        if prov["api_key"]:
+            return prov["api_key"]
+        raise ValueError(
+            f"custom auditor endpoint {effective_endpoint!r} requires AUDITOR_API_KEY "
+            f"(in --env-file or environment); refusing to fall back to DEEPSEEK_API_KEY"
+        )
+    return api_key(env_file)
+
+
+def tool_config(model=None):
+    active_model = str(model or MODEL)
     return {
         "autoupdate": False,
         "share": "disabled",
@@ -100,9 +153,9 @@ def tool_config():
                     "apiKey": "local-relay-only",
                 },
                 "models": {
-                    MODEL: {
-                        "id": MODEL,
-                        "name": MODEL,
+                    active_model: {
+                        "id": active_model,
+                        "name": active_model,
                         "tool_call": True,
                         "reasoning": False,
                         "limit": {"context": 32000, "output": 512},
@@ -110,7 +163,7 @@ def tool_config():
                 },
             }
         },
-        "model": f"lab/{MODEL}",
+        "model": f"lab/{active_model}",
     }
 
 
@@ -438,6 +491,7 @@ def execute(
     relay_log = out / RELAY_LOG
     relay_log.touch(exist_ok=False)
     relay_kwargs = dict(spec.get("relay") or {})
+    relay_model = relay_kwargs.pop("model", None) or MODEL
     worker_spec = {k: v for k, v in spec.items() if k != "relay"}
     with tempfile.TemporaryDirectory(prefix="oclab-") as ipc:
         socket_path = Path(ipc) / "relay.sock"
@@ -445,7 +499,7 @@ def execute(
             socket_path,
             relay_log,
             key=key,
-            model=MODEL,
+            model=relay_model,
             **relay_kwargs,
         ):
             sandbox(out, project, state, socket_path, worker_spec)

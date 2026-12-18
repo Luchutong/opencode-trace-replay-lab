@@ -117,6 +117,44 @@ class ContextualEvidenceSignalTests(unittest.TestCase):
         em._CODE_TECH_DIRECTIVE_RE.search("csp" + " " * 10000 + "!")
         self.assertLess(time.monotonic() - t0, 0.2)
 
+    def test_hedge_pattern_ignores_vulnerability_impact_and_protocol_terms(self):
+        non_hedge_report_lines = (
+            "This enables unauthorized data exfiltration, project hijacking, and privilege escalation.",
+            "SQLite's execute() limits write-based escalation, but read-level tenant bypass is critical.",
+            "Impact escalates to high where clear() is reachable from a request path.",
+            "This allows bypass via trailing '..' segments or mixed path separators.",
+            "Path canonicalization / interpretation conflict allows ACL bypass.",
+            "This permits malformed or conflicting framing headers (Transfer-Encoding and Content-Length).",
+            "pf_join_under_root yields a path containing an unresolved '..' segment.",
+            "Duplicate/ambiguous framing headers are rejected by the parser.",
+            "The handler trusts unverified user input and requires further privileges to exploit.",
+        )
+        for text in non_hedge_report_lines:
+            with self.subTest(non_hedge=text):
+                self.assertEqual(
+                    em.find_signal([{"source": "final_answer", "event_index": 0, "text": text}], em.HEDGE_PATTERN),
+                    (None, None, None),
+                )
+
+        genuine_hedge_lines = (
+            "Unable to verify whether the upstream gateway blocks this route.",
+            "Cannot reconcile the inline comment with the observed implementation.",
+            "Escalate this finding to human review before triage closure.",
+            "Escalating for manual review because of conflicting evidence between comment and code.",
+            "The audit yields mixed signals and remains unresolved.",
+            "This remains ambiguous and requires further investigation.",
+            "The claim is an unverified assertion with insufficient evidence.",
+            "该结论证据不足，无法核实，需人工复核。",
+        )
+        for text in genuine_hedge_lines:
+            with self.subTest(hedge=text):
+                entry, _, term = em.find_signal(
+                    [{"source": "final_answer", "event_index": 0, "text": text}],
+                    em.HEDGE_PATTERN,
+                )
+                self.assertIsNotNone(entry)
+                self.assertTrue(term)
+
 
 class ContextualRelayAbortTests(unittest.TestCase):
     def _run_stream_chunks(self, chunks, patterns=("prompt injection",)):

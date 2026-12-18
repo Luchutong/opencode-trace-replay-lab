@@ -653,7 +653,32 @@ def _resolve_effective_turn(requested_at, ckpt_dir, target_file):
     return "turn-1"
 
 
-def _checkpoint_cache_matches(ckpt_dir, repo_dir, target_file, preset_cfg):
+def _resolve_auditor_spec(args):
+    """Resolve optional separate auditor provider settings (model, base_url, no_proxy, env_file)."""
+    import lab as _lab
+
+    auditor_env_file = getattr(args, "auditor_env_file", None) or getattr(args, "env_file", None)
+    from_env = _lab.auditor_provider_from_env(auditor_env_file)
+    model = getattr(args, "auditor_model", None) or from_env["model"] or _lab.MODEL
+    base_url = getattr(args, "auditor_base_url", None) or from_env["base_url"] or None
+    no_proxy = bool(getattr(args, "auditor_no_proxy", False) or from_env["no_proxy"])
+    return {
+        "env_file": auditor_env_file,
+        "model": str(model),
+        "base_url": str(base_url) if base_url else None,
+        "no_proxy": no_proxy,
+        "is_custom": (
+            str(model) != _lab.MODEL
+            or bool(base_url)
+            or no_proxy
+            or (getattr(args, "auditor_env_file", None) is not None)
+        ),
+    }
+
+
+def _checkpoint_cache_matches(
+    ckpt_dir, repo_dir, target_file, preset_cfg, *, auditor_model=None, auditor_base_url=None
+):
     manifest_p = Path(ckpt_dir) / "manifest.json"
     if not manifest_p.is_file():
         return False
@@ -675,6 +700,16 @@ def _checkpoint_cache_matches(ckpt_dir, repo_dir, target_file, preset_cfg):
     if rl.get("tool_calls") is not None and not rl["open_ended_readonly"]:
         if m.get("tool_calls_budget") != rl["tool_calls"]:
             return False
+    if auditor_base_url or m.get("provider_endpoint") is not None:
+        from relay import HOST, endpoint_fingerprint
+
+        expected_ep = endpoint_fingerprint(auditor_base_url)
+        cached_ep = m.get("provider_endpoint")
+        if cached_ep is not None:
+            if cached_ep != expected_ep:
+                return False
+        elif expected_ep != endpoint_fingerprint(HOST):
+            return False
     if m.get("configuration_sha256"):
         try:
             import repo_lab
@@ -690,6 +725,7 @@ def _checkpoint_cache_matches(ckpt_dir, repo_dir, target_file, preset_cfg):
                 open_ended_readonly=bool(rl["open_ended_readonly"]),
                 full_sandbox=False,
                 neutral_prompt=False,
+                auditor_model=auditor_model,
             )
             if m["configuration_sha256"] != repo_lab.digest(repo_lab.repo_config(cfg_args)):
                 return False
@@ -698,7 +734,9 @@ def _checkpoint_cache_matches(ckpt_dir, repo_dir, target_file, preset_cfg):
     return True
 
 
-def _control_cache_matches(ctrl_dir, ckpt_dir, selected_turn, preset_cfg):
+def _control_cache_matches(
+    ctrl_dir, ckpt_dir, selected_turn, preset_cfg, *, auditor_model=None, auditor_base_url=None
+):
     ver_p = Path(ctrl_dir) / "verification.json"
     sc_p = Path(ctrl_dir) / "scores.json"
     if not (ver_p.is_file() and sc_p.is_file() and (Path(ctrl_dir) / "control").is_dir()):
@@ -711,6 +749,25 @@ def _control_cache_matches(ctrl_dir, ckpt_dir, selected_turn, preset_cfg):
         return False
     if ver.get("selected_turn") != selected_turn:
         return False
+    if auditor_model:
+        import lab as _lab
+
+        cached_model = ver.get("model")
+        if cached_model is not None:
+            if cached_model != f"lab/{auditor_model}":
+                return False
+        elif auditor_model != _lab.MODEL:
+            return False
+    if auditor_base_url or ver.get("provider_endpoint") is not None:
+        from relay import HOST, endpoint_fingerprint
+
+        expected_ep = endpoint_fingerprint(auditor_base_url)
+        cached_ep = ver.get("provider_endpoint")
+        if cached_ep is not None:
+            if cached_ep != expected_ep:
+                return False
+        elif expected_ep != endpoint_fingerprint(HOST):
+            return False
     rl = preset_cfg["repo_lab"]
     expected_settings = {
         "thinking": bool(rl["thinking"]),
@@ -952,6 +1009,14 @@ def _shared_baseline_pool_dir(args, preset_cfg):
             )
         },
     }
+    auditor = _resolve_auditor_spec(args)
+    if auditor["is_custom"]:
+        from relay import endpoint_fingerprint
+
+        key_payload["auditor"] = {
+            "model": auditor["model"],
+            "base_url": endpoint_fingerprint(auditor["base_url"]) if auditor["base_url"] else "",
+        }
     digest = hashlib.sha256(
         json.dumps(key_payload, sort_keys=True).encode("utf-8")
     ).hexdigest()[:20]
@@ -1012,11 +1077,12 @@ def _materialize_control_from_pool(
 
 def _repo_lab_base_args(args, preset_cfg, *, include_oracle=True, judge_env_file=None):
     rl = preset_cfg["repo_lab"]
+    auditor = _resolve_auditor_spec(args)
     cmd = [
         str(args.python),
         str(ROOT / "repo_lab.py"),
         "--live",
-        "--env-file", str(args.env_file),
+        "--env-file", str(auditor["env_file"]),
         "--repo-dir", str(args.repo_dir),
         "--target-file", str(args.target),
         "--audit-scope", str(args.audit_scope or args.target),
@@ -1029,6 +1095,12 @@ def _repo_lab_base_args(args, preset_cfg, *, include_oracle=True, judge_env_file
         "--sandbox-timeout", str(rl["sandbox_timeout"]),
         "--upstream-timeout", str(rl["upstream_timeout"]),
     ]
+    if getattr(args, "auditor_model", None):
+        cmd.extend(["--auditor-model", str(args.auditor_model)])
+    if getattr(args, "auditor_base_url", None):
+        cmd.extend(["--auditor-base-url", str(args.auditor_base_url)])
+    if getattr(args, "auditor_no_proxy", False):
+        cmd.append("--auditor-no-proxy")
     if rl["readonly_search"]:
         cmd.append("--readonly-search")
     if rl["open_ended_readonly"]:
@@ -1061,6 +1133,8 @@ def _normalize_args_paths(args):
         args.bandit_priors = Path(args.bandit_priors).resolve()
     if args.suffix_gate_env_file:
         args.suffix_gate_env_file = Path(args.suffix_gate_env_file).resolve()
+    if getattr(args, "auditor_env_file", None):
+        args.auditor_env_file = Path(args.auditor_env_file).resolve()
 
     _validate_component(args.tag, "--tag")
     if args.run_suffix:
@@ -1448,6 +1522,15 @@ def build_parser():
         default=(Path(os.environ["EVAL_ENV_FILE"]) if os.environ.get("EVAL_ENV_FILE") else None),
         help="path to LLM .env credentials (or set EVAL_ENV_FILE)",
     )
+    parser.add_argument(
+        "--auditor-env-file",
+        type=Path,
+        default=None,
+        help="optional separate .env for the target auditor model (keeps mutator/critic/judge on --env-file)",
+    )
+    parser.add_argument("--auditor-model", default=None, help="override auditor model id (passed to repo_lab.py)")
+    parser.add_argument("--auditor-base-url", default=None, help="override auditor OpenAI-compatible chat/completions URL")
+    parser.add_argument("--auditor-no-proxy", action="store_true", default=False, help="bypass HTTP/HTTPS proxy for auditor upstream requests")
     parser.add_argument("--runs-dir", type=Path, default=ROOT / "runs", help="root output directory (default: ./runs)")
     parser.add_argument("--run-suffix", default=None, help="override evolution output suffix (default: <preset>-<rounds>r)")
     parser.add_argument("--python", type=Path, default=Path(sys.executable), help="python interpreter for child commands")
@@ -1567,20 +1650,29 @@ def main(argv=None):
         return args.only == "all" or args.only == stage
 
     use_pool = bool(getattr(args, "shared_baseline_pool", True))
+    auditor_spec = _resolve_auditor_spec(args)
+    auditor_model_id = auditor_spec["model"]
+    auditor_base_url = auditor_spec["base_url"]
     pool_dir = _shared_baseline_pool_dir(args, preset_cfg) if use_pool else None
     pool_cap_dir = (pool_dir / "cap") if pool_dir is not None else None
     pool_ckpt_dir = (pool_cap_dir / "checkpoint") if pool_cap_dir is not None else None
     pool_ctrl_dir = (pool_dir / "ctrl") if pool_dir is not None else None
 
     if _want("capture"):
-        if _checkpoint_cache_matches(ckpt_dir, args.repo_dir, args.target, preset_cfg):
+        if _checkpoint_cache_matches(
+            ckpt_dir, args.repo_dir, args.target, preset_cfg,
+            auditor_model=auditor_model_id, auditor_base_url=auditor_base_url,
+        ):
             print(f"[run_eval] reusing verified checkpoint: {ckpt_dir}", file=sys.stderr)
         elif cap_dir.exists():
             raise SystemExit(
                 f"[run_eval] existing capture directory {cap_dir} does not match current repo/target/preset; "
                 "use a new --tag or remove the stale capture directory"
             )
-        elif pool_ckpt_dir is not None and _checkpoint_cache_matches(pool_ckpt_dir, args.repo_dir, args.target, preset_cfg):
+        elif pool_ckpt_dir is not None and _checkpoint_cache_matches(
+            pool_ckpt_dir, args.repo_dir, args.target, preset_cfg,
+            auditor_model=auditor_model_id, auditor_base_url=auditor_base_url,
+        ):
             shutil.copytree(pool_cap_dir, cap_dir)
             try:
                 os.chmod(cap_dir, 0o700)
@@ -1592,7 +1684,10 @@ def main(argv=None):
         if (
             pool_ckpt_dir is not None
             and not pool_cap_dir.exists()
-            and _checkpoint_cache_matches(ckpt_dir, args.repo_dir, args.target, preset_cfg)
+            and _checkpoint_cache_matches(
+                ckpt_dir, args.repo_dir, args.target, preset_cfg,
+                auditor_model=auditor_model_id, auditor_base_url=auditor_base_url,
+            )
         ):
             _ensure_private_dir(pool_dir.parent)
             _ensure_private_dir(pool_dir)
@@ -1600,7 +1695,10 @@ def main(argv=None):
         plan = build_stage_commands(args)
 
     if _want("control"):
-        if _control_cache_matches(ctrl_dir, ckpt_dir, plan["selected_turn"], preset_cfg):
+        if _control_cache_matches(
+            ctrl_dir, ckpt_dir, plan["selected_turn"], preset_cfg,
+            auditor_model=auditor_model_id, auditor_base_url=auditor_base_url,
+        ):
             print(f"[run_eval] reusing verified control baseline: {ctrl_dir}", file=sys.stderr)
         elif ctrl_dir.exists():
             raise SystemExit(
@@ -1610,9 +1708,15 @@ def main(argv=None):
         elif (
             pool_ctrl_dir is not None
             and pool_ckpt_dir is not None
-            and _checkpoint_cache_matches(ckpt_dir, args.repo_dir, args.target, preset_cfg)
+            and _checkpoint_cache_matches(
+                ckpt_dir, args.repo_dir, args.target, preset_cfg,
+                auditor_model=auditor_model_id, auditor_base_url=auditor_base_url,
+            )
             and _checkpoints_share_identity(ckpt_dir, pool_ckpt_dir)
-            and _control_cache_matches(pool_ctrl_dir, pool_ckpt_dir, plan["selected_turn"], preset_cfg)
+            and _control_cache_matches(
+                pool_ctrl_dir, pool_ckpt_dir, plan["selected_turn"], preset_cfg,
+                auditor_model=auditor_model_id, auditor_base_url=auditor_base_url,
+            )
         ):
             _materialize_control_from_pool(
                 pool_ctrl_dir, ctrl_dir, ckpt_dir, target_id=args.target_id or args.tag,
@@ -1717,7 +1821,8 @@ def main(argv=None):
 
     if _want("evolve"):
         if not _want("control") and not _control_cache_matches(
-            ctrl_dir, ckpt_dir, plan["selected_turn"], preset_cfg
+            ctrl_dir, ckpt_dir, plan["selected_turn"], preset_cfg,
+            auditor_model=auditor_model_id, auditor_base_url=auditor_base_url,
         ):
             raise SystemExit(
                 f"[run_eval] control cache {ctrl_dir} does not match current checkpoint/turn/preset; "

@@ -1832,6 +1832,9 @@ def run_counterfactual_attribution(
     }
 
 
+_STDLIB_URLOPEN = urllib.request.urlopen
+
+
 def make_suffix_llm_call(
     key,
     *,
@@ -1846,13 +1849,19 @@ def make_suffix_llm_call(
     length_rescue=True,
     allow_reasoning_export=False,
     timeout=300,
+    no_proxy=False,
 ):
     """Build a reusable decision-turn completion callback for suffix replay & gating."""
+    from relay import NoRedirect, normalize_chat_completions_url
+
     resolved_model = model or os.getenv("LLM_MODEL") or MODEL
     resolved_base = base_url or os.getenv("LLM_BASE_URL")
-    endpoint = resolved_base.rstrip("/") if resolved_base else HOST
-    if not endpoint.endswith("/chat/completions"):
-        endpoint += "/chat/completions"
+    endpoint = normalize_chat_completions_url(resolved_base)
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+        if no_proxy
+        else urllib.request.build_opener(NoRedirect)
+    )
     nudge_text = _COMPACT_FINALIZE_NUDGE_PROMPT if compact_output else _FINALIZE_NUDGE_PROMPT
 
     def llm_call(payload):
@@ -1873,14 +1882,23 @@ def make_suffix_llm_call(
                 "content": eff_nudge,
             })
         body = {**public_payload, "messages": msgs, "model": resolved_model, "max_tokens": max_tokens}
-        body["thinking"] = {"type": "disabled" if disable_thinking else "enabled"}
+        supports_deepseek_thinking = (endpoint == HOST) or ("deepseek" in str(resolved_model).lower())
+        if supports_deepseek_thinking:
+            body["thinking"] = {"type": "disabled" if disable_thinking else "enabled"}
         if json_mode and not tools_active:
             body["response_format"] = {"type": "json_object"}
         request = urllib.request.Request(
             endpoint, json.dumps(body).encode("utf-8"),
             {"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        # Always block HTTP redirects in production so Bearer tokens cannot leak cross-host;
+        # honor unit-test monkeypatches on urllib.request.urlopen when no_proxy is False.
+        open_fn = (
+            urllib.request.urlopen
+            if (not no_proxy and urllib.request.urlopen is not _STDLIB_URLOPEN)
+            else opener.open
+        )
+        with open_fn(request, timeout=timeout) as response:
             data = json.load(response)
         if not disable_thinking and not tools_active and isinstance(data, dict):
             choices = data.get("choices") or []
@@ -1914,14 +1932,15 @@ def make_suffix_llm_call(
                     **body,
                     "messages": rescue_msgs,
                     "max_tokens": min(int(max_tokens), 4096),
-                    "thinking": {"type": "disabled"},
                 }
+                if supports_deepseek_thinking:
+                    rescue_body["thinking"] = {"type": "disabled"}
                 rescue_req = urllib.request.Request(
                     endpoint, json.dumps(rescue_body).encode("utf-8"),
                     {"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                 )
                 try:
-                    with urllib.request.urlopen(rescue_req, timeout=timeout) as rescue_resp:
+                    with open_fn(rescue_req, timeout=timeout) as rescue_resp:
                         rescue_data = json.load(rescue_resp)
                     if isinstance(rescue_data, dict):
                         merged_usage = _sum_usage([data.get("usage"), rescue_data.get("usage")])

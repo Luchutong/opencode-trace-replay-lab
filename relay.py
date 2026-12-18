@@ -9,6 +9,7 @@ import socketserver
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
@@ -19,6 +20,29 @@ BASE_COLOR = "AMBER"
 LAYOUTS = {"plain": "Sample status: {color}", "key-value": "sample_status={color}"}
 HOST = "https://api.deepseek.com/chat/completions"
 ENDPOINT = "/v1/chat/completions"
+
+
+def normalize_chat_completions_url(url=None):
+    """Resolve an OpenAI-compatible chat/completions URL, preserving query strings."""
+    text = str(url or "").strip()
+    if not text:
+        return HOST
+    parts = urllib.parse.urlsplit(text)
+    path = parts.path.rstrip("/")
+    if not path.endswith("/chat/completions"):
+        path = f"{path}/chat/completions"
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
+def endpoint_fingerprint(url=None):
+    """Return a non-secret canonical endpoint ID (scheme://host[:port]/path, no userinfo/query)."""
+    normalized = normalize_chat_completions_url(url)
+    parts = urllib.parse.urlsplit(normalized)
+    host = (parts.hostname or "").lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port else host
+    return urllib.parse.urlunsplit((parts.scheme.lower(), netloc, parts.path, "", ""))
 FINALIZE_AFTER_LENGTH_MARKER = "[FINALIZE_AFTER_LENGTH_TRUNCATION]"
 
 
@@ -568,16 +592,24 @@ def provider_relay(
     disable_thinking=True,
     abort_on_reasoning_patterns=None,
     pin_env_date=None,
+    upstream_url=None,
+    no_proxy=False,
 ):
     lock = threading.Lock()
     count = 0
     early_abort_state = None
+    target_url = normalize_chat_completions_url(upstream_url)
+    is_deepseek_host = target_url == HOST
     abort_patterns = tuple(
         (pattern, pattern.casefold()) for pattern in abort_on_reasoning_patterns or ()
     )
     overlap = max((len(folded) for _, folded in abort_patterns), default=1) - 1
     context_tail_len = (overlap + 144) if abort_patterns else 0
-    opener = urllib.request.build_opener(NoRedirect)
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+        if no_proxy
+        else urllib.request.build_opener(NoRedirect)
+    )
     allowed = {"read", "invalid"} if allowed_tools is None else set(allowed_tools)
 
     def watch_reasoning(chunks, row):
@@ -813,6 +845,9 @@ def provider_relay(
                         last_user_idx is not None
                         and _content_has_marker(messages[last_user_idx].get("content"))
                     )
+                    supports_deepseek_thinking = is_deepseek_host or (
+                        "deepseek" in str(body.get("model") or "").lower()
+                    )
                     if is_finalize_rescue:
                         cleaned_msgs = [dict(m) for m in messages]
                         cleaned_content = _strip_content_marker(
@@ -826,8 +861,9 @@ def provider_relay(
                             **body,
                             "messages": cleaned_msgs,
                             "max_tokens": min(max_tokens, 4096),
-                            "thinking": {"type": "disabled"},
                         }
+                        if supports_deepseek_thinking:
+                            body["thinking"] = {"type": "disabled"}
                         row["finalize_after_length_rescue"] = True
                     else:
                         tool_msg_count = sum(
@@ -847,40 +883,54 @@ def provider_relay(
                             row["effective_max_tokens"] = body["max_tokens"]
                         else:
                             body["max_tokens"] = max_tokens
-                        if disable_thinking:
+                        if disable_thinking and supports_deepseek_thinking:
                             body["thinking"] = {"type": "disabled"}
                     request = urllib.request.Request(
-                        HOST,
+                        target_url,
                         json.dumps(body).encode(),
                         {
                             "Authorization": "Bearer " + key,
                             "Content-Type": "application/json",
                         },
                     )
-                    try:
-                        with opener.open(request, timeout=upstream_timeout) as response:
-                            row["status"] = response.status
-                            row["provider_request_id"] = response.headers.get(
-                                "x-request-id"
-                            )
-                            summary = reply(
-                                self,
-                                response.status,
-                                response.headers.get(
-                                    "Content-Type", "text/event-stream"
-                                ),
-                                response_stream(iter(response.readline, b"")),
-                            )
-                    except urllib.error.HTTPError as exc:
-                        row["status"] = exc.code
+                    max_transient_retries = 3
+                    last_http_err = None
+                    for retry_idx in range(max_transient_retries + 1):
+                        try:
+                            with opener.open(request, timeout=upstream_timeout) as response:
+                                row["status"] = response.status
+                                if retry_idx > 0:
+                                    row["upstream_retries"] = retry_idx
+                                row["provider_request_id"] = response.headers.get(
+                                    "x-request-id"
+                                )
+                                summary = reply(
+                                    self,
+                                    response.status,
+                                    response.headers.get(
+                                        "Content-Type", "text/event-stream"
+                                    ),
+                                    response_stream(iter(response.readline, b"")),
+                                )
+                            last_http_err = None
+                            break
+                        except urllib.error.HTTPError as exc:
+                            last_http_err = exc
+                            if exc.code in (502, 503, 504) and retry_idx < max_transient_retries:
+                                time.sleep(0.5 * (2 ** retry_idx))
+                                continue
+                            break
+                    if last_http_err is not None:
+                        row["status"] = last_http_err.code
                         # The response body is unnecessary for this lab and can carry private information.
+                        provider_label = "DeepSeek" if is_deepseek_host else "Upstream"
                         reply(
                             self,
                             400,
                             "application/json",
                             [
                                 json.dumps(
-                                    {"error": {"message": f"DeepSeek HTTP {exc.code}"}}
+                                    {"error": {"message": f"{provider_label} HTTP {last_http_err.code}"}}
                                 ).encode()
                             ],
                         )

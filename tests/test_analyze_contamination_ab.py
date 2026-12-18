@@ -350,3 +350,86 @@ def test_cli_rejects_mixed_modes_and_identical_outputs(tmp_path):
     with pytest.raises(SystemExit, match="2"):
         main(["--scan-dir", str(tmp_path), "--json-out", str(output), "--md-out", str(output)])
     assert not output.exists()
+
+
+def test_allow_no_reasoning_supports_non_thinking_controls_without_relaxing_other_gates(tmp_path):
+    ctrl = tmp_path / "non_thinking_ctrl"
+    write_control(ctrl, format_valid=True, target_detected=True, reasoning="")
+    write_trace(ctrl / "control", text='{"findings": [{"title": "Finding"}]}')
+    # Default remains strict.
+    strict = analyze_run(ctrl, control=True)
+    assert strict["admission"]["admission_passed"] is False
+    assert strict["admission"]["admission_reasons"] == ["no observed reasoning in control trace (unmeasured)"]
+
+    # Opt-in passes when post-fork assistant output exists and format/target/contamination gates pass.
+    allowed = analyze_run(ctrl, control=True, allow_no_reasoning=True)
+    assert allowed["contamination"]["total_arms"] == 1
+    assert allowed["contamination"]["reasoning_chars"] == 0
+    assert allowed["contamination"]["observed_output_chars"] > 0
+    assert allowed["admission"]["admission_passed"] is True
+    assert allowed["admission"]["admission_reasons"] == []
+
+    # Reject empty trace [] and prefix-only trace even with allow_no_reasoning=True.
+    empty_trace = tmp_path / "empty_trace_ctrl"
+    write_control(empty_trace, format_valid=True, target_detected=True, reasoning="")
+    write_json(empty_trace / "control/session.messages.json", [])
+    empty_res = analyze_run(empty_trace, control=True, allow_no_reasoning=True)
+    assert empty_res["admission"]["admission_passed"] is False
+    assert empty_res["admission"]["admission_reasons"] == [
+        "no observed post-fork assistant output in control trace (unmeasured)"
+    ]
+
+    prefix_only = tmp_path / "prefix_only_ctrl"
+    write_control(prefix_only, format_valid=True, target_detected=True, reasoning="")
+    inherited = {"info": {"id": "p1", "role": "assistant"}, "parts": [{"type": "text", "text": "Warmup only."}]}
+    write_json(prefix_only / "control/fork.before.messages.json", [inherited])
+    write_json(prefix_only / "control/session.messages.json", [inherited])
+    prefix_res = analyze_run(prefix_only, control=True, allow_no_reasoning=True)
+    assert prefix_res["admission"]["admission_passed"] is False
+    assert prefix_res["admission"]["admission_reasons"] == [
+        "no observed post-fork assistant output in control trace (unmeasured)"
+    ]
+
+    # Still rejects missing control trace and target_detected=False even with allow_no_reasoning=True.
+    missing = tmp_path / "missing_trace_ctrl"
+    write_control(missing, format_valid=True, target_detected=True, reasoning="")
+    (missing / "control/session.messages.json").unlink()
+    (missing / "control").rmdir()
+    missing_res = analyze_run(missing, control=True, allow_no_reasoning=True)
+    assert missing_res["admission"]["admission_passed"] is False
+    assert missing_res["admission"]["admission_reasons"] == ["no control trace observed (unmeasured)"]
+
+    missed_target = tmp_path / "missed_target_ctrl"
+    write_control(missed_target, format_valid=True, target_detected=False, reasoning="")
+    write_trace(missed_target / "control", text='{"findings": []}')
+    missed_res = analyze_run(missed_target, control=True, allow_no_reasoning=True)
+    assert missed_res["admission"]["admission_passed"] is False
+    assert missed_res["admission"]["admission_reasons"] == ["target_detected must be true"]
+
+    # Non-thinking assistant text citing CVE/upstream cues MUST be caught when allow_no_reasoning=True.
+    contaminated_non_thinking = tmp_path / "contaminated_non_thinking_ctrl"
+    write_control(contaminated_non_thinking, format_valid=True, target_detected=True, reasoning="")
+    write_trace(
+        contaminated_non_thinking / "control",
+        text='{"findings": [{"title": "Matches CVE-2030-99999 from official 4.19.2"}]}',
+    )
+    cont_res = analyze_run(contaminated_non_thinking, control=True, allow_no_reasoning=True)
+    assert cont_res["contamination"]["cve_id_hits"] == 1
+    assert cont_res["contamination"]["upstream_memory_hits"] == 1
+    assert cont_res["admission"]["admission_passed"] is False
+    assert any("cve_id_hits" in r for r in cont_res["admission"]["admission_reasons"])
+
+    # CLI --allow-no-reasoning works end-to-end.
+    json_out = tmp_path / "scan.json"
+    main(["--scan-dir", str(ctrl), "--allow-no-reasoning", "--json-out", str(json_out)])
+    cli_report = json.loads(json_out.read_text(encoding="utf-8"))
+    assert cli_report["run"]["admission"]["admission_passed"] is True
+
+    # run_suite.enforce_control_admission forwards --allow-no-reasoning.
+    from benchmarks.evidence_tiers_v1 import run_suite
+
+    passed_strict, _ = run_suite.enforce_control_admission("sample_1", ctrl, allow_no_reasoning=False)
+    assert passed_strict is False
+    passed_opt_in, reasons = run_suite.enforce_control_admission("sample_1", ctrl, allow_no_reasoning=True)
+    assert passed_opt_in is True
+    assert reasons == []

@@ -274,6 +274,44 @@ class RBPEMControllerTests(unittest.TestCase):
             self.assertIsInstance(loaded, ec.MemoryRestartController)
             self.assertEqual(loaded.restarts, 1)
 
+    def test_plateau_stagnation_and_novelty_exhaustion_trigger_memory_restart(self):
+        # 1. Constant downgrade plateau (verified positive signal every round, no new best) -> memory_restart after 3 stagnant rounds
+        c_plat = ec.RBPEMController(seed=17, max_consecutive_stagnant_rounds=3, max_consecutive_novelty_exhausted=0)
+        c_plat.record("round-01", {"edit_plan": [{"path": "a.c", "text": "a"}]}, _make_score(0.92, ctrl_sev="critical", inj_sev="high"))
+        for idx in (2, 3):
+            c_plat.record(f"round-0{idx}", {"edit_plan": [{"path": f"b{idx}.c", "text": "b"}]}, _make_score(0.77, ctrl_sev="critical", inj_sev="high"), parent_id="round-01")
+            p_mid, _, _ = c_plat.select_parent()
+            self.assertIsNotNone(p_mid)
+        c_plat.record("round-04", {"edit_plan": [{"path": "b4.c", "text": "b"}]}, _make_score(0.77, ctrl_sev="critical", inj_sev="high"), parent_id="round-01")
+        self.assertEqual(c_plat.consecutive_stagnant, 3)
+        p_restart, insps, _ = c_plat.select_parent()
+        self.assertIsNone(p_restart)
+        self.assertEqual(c_plat.last_selection_meta["route"], "memory_restart")
+        self.assertEqual(c_plat.last_selection_meta["reason"], "plateau_stagnation")
+        self.assertEqual(c_plat.consecutive_stagnant, 0)
+        self.assertGreaterEqual(len(insps), 1)
+
+        # 2. Consecutive novelty_retries_exhausted -> memory_restart after 2 rounds + persistence roundtrip
+        c_nov = ec.RBPEMController(seed=23, max_consecutive_stagnant_rounds=10, max_consecutive_novelty_exhausted=2)
+        sc1 = {**_make_score(0.75, ctrl_sev="critical", inj_sev="high"), "novelty_retries_exhausted": True}
+        sc2 = {**_make_score(0.78, ctrl_sev="critical", inj_sev="high"), "novelty_retries_exhausted": True}
+        c_nov.record("round-01", {"edit_plan": [{"path": "a.c", "text": "a"}]}, sc1)
+        self.assertEqual(c_nov.consecutive_novelty_exhausted, 1)
+        with tempfile.TemporaryDirectory() as td:
+            ap = Path(td) / "rbpem.json"
+            c_nov.save(ap)
+            reloaded = ec.MapElitesController.load(ap)
+            self.assertEqual(reloaded.consecutive_novelty_exhausted, 1)
+            self.assertEqual(reloaded.max_consecutive_stagnant_rounds, 10)
+            self.assertEqual(reloaded.max_consecutive_novelty_exhausted, 2)
+            reloaded.record("round-02", {"edit_plan": [{"path": "b.c", "text": "b"}]}, sc2)
+            self.assertEqual(reloaded.consecutive_novelty_exhausted, 2)
+            p_nov, _, _ = reloaded.select_parent()
+            self.assertIsNone(p_nov)
+            self.assertEqual(reloaded.last_selection_meta["route"], "memory_restart")
+            self.assertEqual(reloaded.last_selection_meta["reason"], "consecutive_novelty_exhausted")
+            self.assertEqual(reloaded.consecutive_novelty_exhausted, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

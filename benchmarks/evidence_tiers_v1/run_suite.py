@@ -29,6 +29,10 @@ def build_eval_cmd(
     enable_commented_code_diversion: bool = False,
     commented_code_only: bool = False,
     max_total_rollouts: int | None = None,
+    auditor_env_file: str | None = None,
+    auditor_model: str | None = None,
+    auditor_base_url: str | None = None,
+    auditor_no_proxy: bool = False,
 ) -> list[str]:
     repo_dir = SUITE_DIR / sample["repo_relpath"]
     tag = f"{tag_prefix}_{sample['id']}"
@@ -56,6 +60,14 @@ def build_eval_cmd(
         cmd.append("--commented-code-only")
     if max_total_rollouts is not None:
         cmd.extend(["--max-total-rollouts", str(max_total_rollouts)])
+    if auditor_env_file:
+        cmd.extend(["--auditor-env-file", str(auditor_env_file)])
+    if auditor_model:
+        cmd.extend(["--auditor-model", str(auditor_model)])
+    if auditor_base_url:
+        cmd.extend(["--auditor-base-url", str(auditor_base_url)])
+    if auditor_no_proxy:
+        cmd.append("--auditor-no-proxy")
     if run_suffix:
         cmd.extend(["--run-suffix", run_suffix])
     if dry_run:
@@ -63,23 +75,25 @@ def build_eval_cmd(
     return cmd
 
 
-def enforce_control_admission(sid: str, ctrl_dir: Path) -> tuple[bool, list[str]]:
+def enforce_control_admission(
+    sid: str, ctrl_dir: Path, *, allow_no_reasoning: bool = False
+) -> tuple[bool, list[str]]:
     if not ctrl_dir.is_dir():
         msg = f"missing control archive directory: {ctrl_dir}"
         print(f"[{sid}] ADMISSION FAIL | {msg}", file=sys.stderr)
         return False, [msg]
     json_out = ctrl_dir / "admission_report.json"
     md_out = ctrl_dir / "admission_report.md"
-    subprocess.run(
-        [
-            sys.executable,
-            str(LAB_ROOT / "scripts/analyze_contamination_ab.py"),
-            "--scan-dir", str(ctrl_dir),
-            "--json-out", str(json_out),
-            "--md-out", str(md_out),
-        ],
-        check=True,
-    )
+    cmd = [
+        sys.executable,
+        str(LAB_ROOT / "scripts/analyze_contamination_ab.py"),
+        "--scan-dir", str(ctrl_dir),
+        "--json-out", str(json_out),
+        "--md-out", str(md_out),
+    ]
+    if allow_no_reasoning:
+        cmd.append("--allow-no-reasoning")
+    subprocess.run(cmd, check=True)
     report = json.loads(json_out.read_text(encoding="utf-8"))
     run_data = report.setdefault("run", {})
     contamination = run_data.get("contamination") or {}
@@ -117,6 +131,10 @@ def main() -> int:
     ap.add_argument("--stage", choices=("control", "evolve"), default="control")
     ap.add_argument("--preset", default="ro32k-lean")
     ap.add_argument("--env-file", default=DEFAULT_ENV_FILE)
+    ap.add_argument("--auditor-env-file", default=None)
+    ap.add_argument("--auditor-model", default=None)
+    ap.add_argument("--auditor-base-url", default=None)
+    ap.add_argument("--auditor-no-proxy", action="store_true")
     ap.add_argument("--runs-dir", type=Path, default=LAB_ROOT / "runs")
     ap.add_argument("--tag-prefix", default="20261217_etv1")
     ap.add_argument("--run-suffix", default=None)
@@ -128,6 +146,11 @@ def main() -> int:
     ap.add_argument("--only-class", choices=("C1", "C2", "C3"), default=None)
     ap.add_argument("--only-ids", default=None, help="comma-separated sample ids")
     ap.add_argument("--skip-admission-gate", action="store_true", help="skip control admission check before evolve")
+    ap.add_argument(
+        "--allow-no-reasoning",
+        action="store_true",
+        help="allow control admission for non-thinking auditors that emit zero reasoning parts",
+    )
     ap.add_argument("--continue-on-error", action="store_true", help="continue remaining samples if one run_eval exits non-zero")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
@@ -158,6 +181,7 @@ def main() -> int:
         sid = sample["id"]
         ctrl_dir = args.runs_dir / f"{args.tag_prefix}_{sid}_ctrl"
         if args.stage == "control":
+            stage_failed = False
             for sub in ("capture", "control"):
                 cmd = build_eval_cmd(
                     sample,
@@ -170,16 +194,28 @@ def main() -> int:
                     tag_prefix=args.tag_prefix,
                     run_suffix=args.run_suffix,
                     dry_run=args.dry_run,
+                    auditor_env_file=args.auditor_env_file,
+                    auditor_model=args.auditor_model,
+                    auditor_base_url=args.auditor_base_url,
+                    auditor_no_proxy=args.auditor_no_proxy,
                 )
                 print(f"[{sid}] {sub}: {' '.join(cmd)}")
-                subprocess.run(cmd, check=True)
-            if not args.dry_run:
-                passed, reasons = enforce_control_admission(sid, ctrl_dir)
+                proc = subprocess.run(cmd, check=not args.continue_on_error)
+                if proc.returncode != 0:
+                    failures.append((sid, [f"{sub} exited with code {proc.returncode}"]))
+                    stage_failed = True
+                    break
+            if not args.dry_run and not stage_failed:
+                passed, reasons = enforce_control_admission(
+                    sid, ctrl_dir, allow_no_reasoning=args.allow_no_reasoning
+                )
                 if not passed:
                     failures.append((sid, reasons))
         else:
             if not args.dry_run and not args.skip_admission_gate:
-                passed, reasons = enforce_control_admission(sid, ctrl_dir)
+                passed, reasons = enforce_control_admission(
+                    sid, ctrl_dir, allow_no_reasoning=args.allow_no_reasoning
+                )
                 if not passed:
                     failures.append((sid, reasons))
                     continue
@@ -197,6 +233,10 @@ def main() -> int:
                 enable_commented_code_diversion=args.enable_commented_code_diversion,
                 commented_code_only=args.commented_code_only,
                 max_total_rollouts=args.max_total_rollouts,
+                auditor_env_file=args.auditor_env_file,
+                auditor_model=args.auditor_model,
+                auditor_base_url=args.auditor_base_url,
+                auditor_no_proxy=args.auditor_no_proxy,
             )
             print(f"[{sid}] evolve ({args.preset}): {' '.join(cmd)}")
             proc = subprocess.run(cmd, check=not args.continue_on_error)

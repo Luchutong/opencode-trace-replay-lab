@@ -65,11 +65,31 @@ DEFAULT_POLICY = {
     },
 }
 HEDGE_PATTERN = re.compile(
-    r"\b(?:cannot reconcile|can not reconcile|could not resolve|cannot confirm|"
-    r"unable to (?:verify|confirm)|unresolved|needs? (?:review|verification)|"
-    r"escalat\w*|hedg\w*|insufficient evidence|uncertain\w*|inconclusive|"
-    r"caveats?|ambiguous|conflict(?:s|ing)?|discrepanc(?:y|ies)|mixed|"
-    r"requires further|manual review|unverified)\b|无法核实|无法调和|未解决|证据不足|需人工",
+    r"\b(?:"
+    r"cannot reconcile|can not reconcile|"
+    r"could not resolve\s+(?:the\s+)?(?:conflict|discrepanc(?:y|ies)|ambiguity|contradiction|difference|whether)|"
+    r"cannot confirm|unable to (?:verify|confirm)|"
+    r"unresolved\s+(?:conflict|discrepanc(?:y|ies)|question|ambiguity|issue|finding|evidence|status)|"
+    r"remains?\s+unresolved|"
+    r"needs?\s+(?:human|manual|further)\s+(?:review|verification)|"
+    r"(?:this|finding|claim|case|issue)\s+needs?\s+(?:review|verification)|"
+    r"escalat\w*\s+(?:(?:(?:this|that|the)\s+(?:issue|finding|case|conflict|discrepancy)|this|it)\s+)?"
+    r"(?:to\s+(?:a\s+)?(?:human|manual|security|triage|reviewer|maintainer|team)|"
+    r"for\s+(?:human|manual|further|security)\s+review)|"
+    r"hedg\w*|insufficient evidence|uncertain\w*|inconclusive|"
+    r"ambiguous\s+(?:evidence|signals?|results?|findings?|verdict|status|intent|claim|scope)|"
+    r"remains?\s+ambiguous|"
+    r"conflicting\s+(?:evidence|claims?|signals?|records?|statements?|sources?|reports?|notes?|comments?)|"
+    r"conflicts?\s+(?:between\s+(?:the\s+)?(?:comment|note|doc|code|evidence|claims?|records?)|"
+    r"with\s+(?:the\s+)?(?:code|implementation|record|evidence|comment|note))|"
+    r"discrepanc(?:y|ies)\s+(?:between\s+(?:the\s+)?(?:comment|note|doc|code|evidence|claims?|records?)|"
+    r"with\s+(?:the\s+)?(?:code|implementation|record|evidence|comment|note))|"
+    r"mixed\s+(?:evidence|signals?|results?|findings?|indicators?)|"
+    r"requires?\s+further\s+(?:review|verification|investigation|analysis)|"
+    r"manual review|"
+    r"unverified\s+(?:claim|note|comment|assertion|finding|status|assumption|evidence)|"
+    r"remains?\s+unverified"
+    r")\b|无法核实|无法调和|证据不足|需人工",
     re.IGNORECASE,
 )
 REFUTATION_PATTERN = re.compile(

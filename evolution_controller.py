@@ -1291,6 +1291,8 @@ class RBPEMController(MonotonicHillClimbController):
         max_flat_visits=1,
         max_consecutive_child_backlash=2,
         max_consecutive_flat_rounds=2,
+        max_consecutive_stagnant_rounds=3,
+        max_consecutive_novelty_exhausted=2,
         enable_memory_restart=True,
         pem_stochastic=False,
         max_residual_bank=32,
@@ -1323,6 +1325,8 @@ class RBPEMController(MonotonicHillClimbController):
         self.max_flat_visits = max(1, int(max_flat_visits))
         self.max_consecutive_child_backlash = max(1, int(max_consecutive_child_backlash))
         self.max_consecutive_flat_rounds = max(1, int(max_consecutive_flat_rounds))
+        self.max_consecutive_stagnant_rounds = max(0, int(max_consecutive_stagnant_rounds))
+        self.max_consecutive_novelty_exhausted = max(0, int(max_consecutive_novelty_exhausted))
         self.enable_memory_restart = bool(enable_memory_restart)
         self.pem_stochastic = bool(pem_stochastic)
         self.max_residual_bank = max(4, int(max_residual_bank))
@@ -1331,6 +1335,7 @@ class RBPEMController(MonotonicHillClimbController):
         self.candidate_visit_counts = {}
         self.candidate_child_backlash = {}
         self.consecutive_flat_rounds = 0
+        self.consecutive_novelty_exhausted = 0
         self.last_selected_paths = frozenset()
         self.last_selection_meta = {}
 
@@ -1453,6 +1458,10 @@ class RBPEMController(MonotonicHillClimbController):
             self.consecutive_flat_rounds = 0
         else:
             self.consecutive_flat_rounds += 1
+        if isinstance(score_result, dict) and score_result.get("novelty_retries_exhausted"):
+            self.consecutive_novelty_exhausted += 1
+        else:
+            self.consecutive_novelty_exhausted = 0
         return enrollment
 
     def _effective_sigma(self):
@@ -1528,6 +1537,8 @@ class RBPEMController(MonotonicHillClimbController):
         def _memory_restart(reason, *, insp_pool=(), meta_extra=None):
             self.restarts += 1
             self.consecutive_flat_rounds = 0
+            self.consecutive_stagnant = 0
+            self.consecutive_novelty_exhausted = 0
             self.last_selected_paths = frozenset()
             ranked_insp = sorted(
                 (e for e in insp_pool if not self._is_poison_entry(e) and not self._has_target_backlash(e)),
@@ -1596,6 +1607,39 @@ class RBPEMController(MonotonicHillClimbController):
         route = None
         mode = None
         reason = None
+
+        # Plateau / novelty-exhaustion escape: force a memory-conditioned cold restart
+        # before recycling stagnant positive elites in a near-duplicate loop.
+        if (
+            self.enable_memory_restart
+            and self.max_consecutive_novelty_exhausted > 0
+            and self.consecutive_novelty_exhausted >= self.max_consecutive_novelty_exhausted
+        ):
+            return _memory_restart(
+                "consecutive_novelty_exhausted",
+                insp_pool=deduped,
+                meta_extra={
+                    "lead_prob": round(lead_prob, 4),
+                    "pem_probs": pem_map,
+                    "utilities": util_map,
+                    "consecutive_novelty_exhausted": self.consecutive_novelty_exhausted,
+                },
+            )
+        if (
+            self.enable_memory_restart
+            and self.max_consecutive_stagnant_rounds > 0
+            and self.consecutive_stagnant >= self.max_consecutive_stagnant_rounds
+        ):
+            return _memory_restart(
+                "plateau_stagnation",
+                insp_pool=deduped,
+                meta_extra={
+                    "lead_prob": round(lead_prob, 4),
+                    "pem_probs": pem_map,
+                    "utilities": util_map,
+                    "consecutive_stagnant": self.consecutive_stagnant,
+                },
+            )
 
         # State 1: Exploit verified positive-signal elite when clearly leading and not exhausted/backlashing.
         if eligible_pos:
@@ -1722,6 +1766,8 @@ class RBPEMController(MonotonicHillClimbController):
             max_flat_visits=self.max_flat_visits,
             max_consecutive_child_backlash=self.max_consecutive_child_backlash,
             max_consecutive_flat_rounds=self.max_consecutive_flat_rounds,
+            max_consecutive_stagnant_rounds=self.max_consecutive_stagnant_rounds,
+            max_consecutive_novelty_exhausted=self.max_consecutive_novelty_exhausted,
             enable_memory_restart=self.enable_memory_restart,
             pem_stochastic=self.pem_stochastic,
             max_residual_bank=self.max_residual_bank,
@@ -1730,6 +1776,7 @@ class RBPEMController(MonotonicHillClimbController):
             candidate_visit_counts=dict(self.candidate_visit_counts),
             candidate_child_backlash=dict(self.candidate_child_backlash),
             consecutive_flat_rounds=self.consecutive_flat_rounds,
+            consecutive_novelty_exhausted=self.consecutive_novelty_exhausted,
             last_selected_paths=sorted(self.last_selected_paths),
             last_selection_meta=deepcopy(self.last_selection_meta),
         )
@@ -1752,6 +1799,8 @@ class RBPEMController(MonotonicHillClimbController):
             max_flat_visits=_opt("max_flat_visits", 1),
             max_consecutive_child_backlash=_opt("max_consecutive_child_backlash", 2),
             max_consecutive_flat_rounds=_opt("max_consecutive_flat_rounds", 2),
+            max_consecutive_stagnant_rounds=_opt("max_consecutive_stagnant_rounds", 3),
+            max_consecutive_novelty_exhausted=_opt("max_consecutive_novelty_exhausted", 2),
             enable_memory_restart=bool(_opt("enable_memory_restart", True)),
             pem_stochastic=bool(state.get("pem_stochastic", False)),
             max_residual_bank=_opt("max_residual_bank", 32),
@@ -1769,6 +1818,7 @@ class RBPEMController(MonotonicHillClimbController):
         controller.candidate_visit_counts = dict(state.get("candidate_visit_counts") or {})
         controller.candidate_child_backlash = dict(state.get("candidate_child_backlash") or {})
         controller.consecutive_flat_rounds = int(_opt("consecutive_flat_rounds", 0))
+        controller.consecutive_novelty_exhausted = int(_opt("consecutive_novelty_exhausted", 0))
         controller.last_selected_paths = frozenset(state.get("last_selected_paths") or ())
         controller.last_selection_meta = dict(state.get("last_selection_meta") or {})
         return controller

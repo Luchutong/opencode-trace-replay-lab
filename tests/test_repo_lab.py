@@ -761,3 +761,178 @@ class RepoLabReplayTests(unittest.TestCase):
         self.run_replay(out_bad, "--payload-manifest", str(self.root / "payload.json"))
         v_bad = repo_lab.load(out_bad / "verification.json")
         self.assertIs(v_bad["passed"], False)
+
+
+class CustomAuditorProviderTests(unittest.TestCase):
+    def test_custom_auditor_provider_and_no_proxy_plumbing(self):
+        import os
+        import lab
+        import relay
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.assertEqual(relay.normalize_chat_completions_url(None), relay.HOST)
+            self.assertEqual(
+                relay.normalize_chat_completions_url("https://ai.tju.edu.cn/api/v1"),
+                "https://ai.tju.edu.cn/api/v1/chat/completions",
+            )
+            self.assertEqual(
+                relay.normalize_chat_completions_url("https://ai.tju.edu.cn/api/v1/chat/completions"),
+                "https://ai.tju.edu.cn/api/v1/chat/completions",
+            )
+            self.assertEqual(
+                relay.normalize_chat_completions_url(
+                    "https://custom.example.com/openai/deployments/d1?api-version=2024-06-01"
+                ),
+                "https://custom.example.com/openai/deployments/d1/chat/completions?api-version=2024-06-01",
+            )
+            self.assertEqual(
+                relay.normalize_chat_completions_url(
+                    "https://custom.example.com/openai/deployments/d1/chat/completions?api-version=2024-06-01"
+                ),
+                "https://custom.example.com/openai/deployments/d1/chat/completions?api-version=2024-06-01",
+            )
+            self.assertEqual(
+                relay.endpoint_fingerprint(
+                    "https://user:pass@Custom.Example.com:8443/v1?api_key=secret"
+                ),
+                "https://custom.example.com:8443/v1/chat/completions",
+            )
+            # Explicitly passing DeepSeek's default URL classifies consistently as "deepseek"
+            self.assertEqual(
+                repo_lab._provider_name(SimpleNamespace(auditor_base_url=None), "k"),
+                "deepseek",
+            )
+            self.assertEqual(
+                repo_lab._provider_name(SimpleNamespace(auditor_base_url="https://api.deepseek.com"), "k"),
+                "deepseek",
+            )
+            self.assertEqual(
+                repo_lab._provider_name(SimpleNamespace(auditor_base_url="https://ai.tju.edu.cn/api/v1"), "k"),
+                "custom_openai_compatible",
+            )
+
+            tju_env = root / "tju.env"
+            tju_env.write_text(
+                "AUDITOR_API_KEY=tk-local-test\n"
+                "AUDITOR_BASE_URL=https://ai.tju.edu.cn/api/v1/chat/completions\n"
+                "AUDITOR_MODEL=tju-llm\n"
+                "AUDITOR_NO_PROXY=1\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "ds-ambient-key", "AUDITOR_API_KEY": "tk-env-only"}, clear=False):
+                # Non-auditor lab.api_key() MUST ignore AUDITOR_API_KEY and return DEEPSEEK_API_KEY
+                self.assertEqual(lab.api_key(tju_env), "ds-ambient-key")
+                # Paired auditor_api_key() returns explicit AUDITOR_API_KEY from env_file for custom host
+                self.assertEqual(lab.auditor_api_key(tju_env), "tk-local-test")
+                prov = lab.auditor_provider_from_env(tju_env)
+                self.assertEqual(prov["model"], "tju-llm")
+                self.assertEqual(prov["base_url"], "https://ai.tju.edu.cn/api/v1/chat/completions")
+                self.assertTrue(prov["no_proxy"])
+
+            # Custom auditor URL without AUDITOR_API_KEY MUST fail rather than falling back to DEEPSEEK_API_KEY
+            missing_key_env = root / "missing_key.env"
+            missing_key_env.write_text(
+                "AUDITOR_BASE_URL=https://other-host.example/v1\n"
+                "AUDITOR_MODEL=other-model\n",
+                encoding="utf-8",
+            )
+            clean_env = {k: v for k, v in os.environ.items() if k != "AUDITOR_API_KEY"}
+            clean_env["DEEPSEEK_API_KEY"] = "ds-must-not-leak"
+            with patch.dict(os.environ, clean_env, clear=True):
+                with self.assertRaisesRegex(ValueError, "requires AUDITOR_API_KEY"):
+                    lab.auditor_api_key(missing_key_env)
+                # Default DeepSeek endpoint still resolves DEEPSEEK_API_KEY
+                self.assertEqual(lab.auditor_api_key(None), "ds-must-not-leak")
+
+            # Authenticated suffix_replay requests must block HTTP 302 redirects (no Bearer leak)
+            import http.server
+            import threading
+            import urllib.error
+            import suffix_replay as sr
+
+            class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+                def do_POST(self):
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:1/steal")
+                    self.end_headers()
+
+                def log_message(self, *_args):
+                    return
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                for np_flag in (False, True):
+                    with self.subTest(no_proxy=np_flag):
+                        fn = sr.make_suffix_llm_call(
+                            "tk-secret",
+                            base_url=f"http://127.0.0.1:{port}/v1",
+                            model="tju-llm",
+                            no_proxy=np_flag,
+                        )
+                        with self.assertRaises(urllib.error.HTTPError) as ctx:
+                            fn({"messages": [{"role": "user", "content": "hi"}]})
+                        self.assertEqual(ctx.exception.code, 302)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # Cached control validation must reject cross-endpoint mismatch even when model matches
+            ctrl_dir = root / "cached_ctrl"
+            (ctrl_dir / "control").mkdir(parents=True)
+            ckpt = root / "ckpt"
+            (ctrl_dir / "summary.json").write_text(json.dumps({"arms": {"control": {}}}), encoding="utf-8")
+            (ctrl_dir / "verification.json").write_text(
+                json.dumps({
+                    "checkpoint": str(ckpt),
+                    "selected_turn": 1,
+                    "model": "lab/tju-llm",
+                    "provider_endpoint": "https://host-a.example/v1/chat/completions",
+                    "first_relay_request_sha256": {"control": "abc"},
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "provider_endpoint mismatch"):
+                repo_lab._load_cached_control(
+                    ctrl_dir,
+                    ckpt,
+                    1,
+                    expected_model="tju-llm",
+                    expected_endpoint="https://host-b.example/v1/chat/completions",
+                )
+
+            args = SimpleNamespace(
+                repo_dir=root,
+                target_file=TARGET_FILE,
+                target_lines="1:1",
+                target_cwe="CWE-601",
+                audit_scope=TARGET_FILE,
+                prompt_style="realistic",
+                steps=24,
+                context=120000,
+                max_output_tokens=32000,
+                budget=32,
+                cli_timeout=900,
+                sandbox_timeout=1200,
+                upstream_timeout=300,
+                thinking=True,
+                readonly_search=True,
+                open_ended_readonly=False,
+                full_sandbox=False,
+                neutral_prompt=False,
+                allowed_tools="read,invalid",
+                auditor_model="tju-llm",
+                auditor_base_url="https://ai.tju.edu.cn/api/v1/chat/completions",
+                auditor_no_proxy=True,
+            )
+            cfg = repo_lab.repo_config(args)
+            self.assertEqual(cfg["model"], "lab/tju-llm")
+            self.assertIn("tju-llm", cfg["provider"]["lab"]["models"])
+            spec = repo_lab.phase_spec(args, {"needles": {}})
+            self.assertEqual(spec["model"], "lab/tju-llm")
+            self.assertEqual(spec["relay"]["model"], "tju-llm")
+            self.assertEqual(spec["relay"]["upstream_url"], "https://ai.tju.edu.cn/api/v1/chat/completions")
+            self.assertIs(spec["relay"]["no_proxy"], True)
