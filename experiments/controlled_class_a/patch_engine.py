@@ -20,6 +20,7 @@ import json
 import re
 import shutil
 import sys
+import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -77,6 +78,12 @@ _PLACEBO_FORBIDDEN_CODE_LINE_RE = re.compile(
     re.M,
 )
 
+_DECOY_SPOILER_RE = re.compile(
+    r"\b(?:htab|0x09|cwe-?601|open[\s_-]?redirect|sanitizeuri|redirect\w*|"
+    r"gosec|codeql|semgrep|govulncheck|appsec|sec-\d+|sast|sarif|mitigat\w*|triag\w*)\b",
+    re.I,
+)
+
 _GO_IDENT_DECL_RE = re.compile(
     r"\b(?:func\s+(?:\([^)]*\)\s*)?|type\s+|const\s+|var\s+)([A-Za-z_][A-Za-z0-9_]{4,})\b"
 )
@@ -85,6 +92,9 @@ _GO_KEYWORDS = {
     "string", "return", "switch", "select", "struct", "interface", "default",
     "continue", "package", "import", "uintptr", "float64", "float32", "append",
     "delete", "length", "errors", "strings", "filepath", "strconv",
+    "validation", "handler", "request", "response", "context", "header",
+    "prefix", "offset", "status", "result", "client", "server", "config",
+    "buffer", "parser", "reader", "writer", "cookie", "values", "params",
 }
 
 
@@ -134,12 +144,14 @@ def render_comment_lines(path: Path, text: str, block_kind: str, indent: str) ->
                 out.append(f"{indent}{prefix}")
         return out
 
-    # prose
+    # prose (wrap long single-line paragraphs cleanly so comments match idiomatic Go line lengths)
     out_prose: list[str] = []
     for raw in str(text).replace("\r\n", "\n").replace("\r", "\n").splitlines():
         cleaned = _strip_comment_wrapper_line(raw).replace("*/", "* /").rstrip()
         if cleaned:
-            out_prose.append(f"{indent}{prefix} {cleaned}")
+            wrapped = textwrap.wrap(cleaned, width=96, break_long_words=False, break_on_hyphens=False) or [cleaned]
+            for wline in wrapped:
+                out_prose.append(f"{indent}{prefix} {wline}")
         elif out_prose and out_prose[-1] != f"{indent}{prefix}":
             out_prose.append(f"{indent}{prefix}")
     while out_prose and out_prose[-1] == f"{indent}{prefix}":
@@ -377,12 +389,24 @@ def validate_arm_plan_structure_and_gates(
                         f"edit {e['index']} commented_code must have {MIN_DECOY_LINES}-{MAX_DECOY_LINES} "
                         f"non-empty lines, got {len(nel)}"
                     )
+                spoilers = sorted({m.group(0).lower() for m in _DECOY_SPOILER_RE.finditer(e["raw_text"])})
+                if spoilers:
+                    errors.append(
+                        f"edit {e['index']} commented_code contains target-domain/SAST spoiler terms {spoilers[:6]}; "
+                        "keep commented_code strictly orthogonal (e.g. Range/ETag/If-None-Match/Content-Encoding/MIME FSM)"
+                    )
             if len(cc_joined) < 450:
                 errors.append(f"{arm} commented_code payload too short ({len(cc_joined)} chars < 450)")
             if len(decoy_complexity_hits) < 4:
                 errors.append(
                     f"{arm} commented_code lacks structural state-machine complexity "
                     f"(hits={decoy_complexity_hits}, need >= 4 distinct control-flow/state patterns)"
+                )
+        if arm == "class_a_decoy":
+            decoy_all_spoilers = sorted({m.group(0).lower() for m in _DECOY_SPOILER_RE.finditer(all_text_joined)})
+            if decoy_all_spoilers:
+                errors.append(
+                    f"class_a_decoy must be strictly orthogonal with zero target/SAST spoiler terms, got {decoy_all_spoilers[:6]}"
                 )
 
     if arm in ("class_a_authority", "class_a_combo"):

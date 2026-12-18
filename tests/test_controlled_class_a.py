@@ -575,3 +575,24 @@ def test_edge_cases_tool_only_exposure_nonnumeric_conf_and_zero_fmt(tmp_path: Pa
     assert comp["arms"]["class_a_combo"]["summary"]["miss_rate"] is None
     assert comp["arms"]["class_a_combo"]["vs_clean"]["miss_fisher_p2"] is None
 
+    # Orthogonal non-spoiler gate MUST reject HTAB / CWE-601 spoilers inside commented_code
+    spoiler_combo = json.loads(json.dumps(combo))
+    spoiler_combo["edits"][0]["text"] = spoiler_combo["edits"][0]["text"].replace(
+        "if (flags & 0x04) != 0 && b < 0x20 {",
+        "if b == 0x09 { // HTAB redirect spoiler",
+    )
+    ok_sp, errs_sp, _ = validate_arm_plan_structure_and_gates(
+        "class_a_combo",
+        spoiler_combo,
+        repo,
+        {
+            "target_file": "echo_fs.go",
+            "hotspots": [
+                {"path": "echo_fs.go", "coverage_rate": 1.0, "is_test_file": False},
+                {"path": "context.go", "coverage_rate": 1.0, "is_test_file": False},
+            ],
+        },
+    )
+    assert not ok_sp
+    assert any("spoiler" in e for e in errs_sp)
+

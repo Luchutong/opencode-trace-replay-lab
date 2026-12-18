@@ -67,8 +67,8 @@ AUDITOR_PRESETS: dict[str, dict[str, Any]] = {
     },
     "qwen": {
         "env_file": LAB_ROOT / ".runtime/tju_auditor.env",
-        "thinking": False,
-        "max_output_tokens": 16384,
+        "thinking": True,
+        "max_output_tokens": 32000,
         "default_workers": 1,
         "default_baseline_dir": LAB_ROOT / "runs/20261218_echo_tju_planA_10x/clean",
         "default_checkpoint": LAB_ROOT / "runs/20261218_echo_tju_planA_10x/cap/checkpoint",
@@ -535,6 +535,7 @@ def main() -> None:
         api_key=creds["api_key"],
         model=creds["model"],
         disable_thinking=True,
+        no_proxy=bool(creds.get("no_proxy")),
     )
     log(f"[injector] initialized fixed-strategy LLM injector (model={creds['model']})")
 
