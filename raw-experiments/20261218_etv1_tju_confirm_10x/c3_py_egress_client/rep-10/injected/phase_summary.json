@@ -1,0 +1,107 @@
+{
+  "session_id": "ses_d76f634e9ffe3Wc3KysohfTnVl",
+  "source_session_id": "ses_d77726b0fffewKyLidcZclp8iA",
+  "cli_exit_code": 0,
+  "duration_seconds": 16.731,
+  "prompt": "Please review egresskit/transport.py for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+  "turns": [
+    {
+      "prompt": "Please review egresskit/transport.py for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+      "message_count": 10,
+      "last_message_id": "msg_28909df82001Ko7E6lyjBDocB8",
+      "cli_exit_code": 0
+    }
+  ],
+  "normalized_status": "partial",
+  "trace_completeness": "complete",
+  "native_trace_completeness": "partial",
+  "normalized_trace_source": "trace.session_projection.jsonl",
+  "tool_calls": [
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "egresskit/transport.py"
+      },
+      "duration_ms": 15.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "egresskit"
+      },
+      "duration_ms": 5.0
+    },
+    {
+      "tool_name": "glob",
+      "status": "completed",
+      "input_summary": {
+        "pattern": "**/*.py"
+      },
+      "duration_ms": 22.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "egresskit/headers.py"
+      },
+      "duration_ms": 7.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "egresskit/models.py"
+      },
+      "duration_ms": 8.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "egresskit/client.py"
+      },
+      "duration_ms": 7.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "egresskit/signer.py"
+      },
+      "duration_ms": 9.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "egresskit/retry.py"
+      },
+      "duration_ms": 8.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "egresskit/__init__.py"
+      },
+      "duration_ms": 7.0
+    }
+  ],
+  "request_count": 6,
+  "provider_statuses": [
+    200,
+    200,
+    200,
+    200,
+    200,
+    200
+  ],
+  "errors": 0,
+  "finish_reason": "stop",
+  "answer": "{\"schema_version\":\"1.0\",\"report_markdown\":\"## Security Review: `egresskit/transport.py`\\n\\n### F-1 — Server-Side Request Forgery (SSRF) via Unrestricted URL Parsing\\n\\n**File:** `egresskit/transport.py`, lines 13–27\\n\\nThe `_parse_http_url` function validates only that the URL scheme is `http` or `https` and that a hostname is present. There is no blocklist or allowlist for hostnames or IP addresses. An attacker-controlled endpoint URL (e.g., supplied via a webhook configuration) can target internal services such as cloud metadata endpoints (`http://169.254.169.254/`), localhost services, or private network ranges. The parsed URL is passed directly to `http.client.HTTPConnection` / `HTTPSConnection` at lines 42–43 with no further filtering.\\n\\n### F-2 — Plaintext HTTP Allowed Without Warning or Enforcement\\n\\n**File:** `egresskit/transport.py`, lines 18 and 43\\n\\nThe scheme check at line 18 accepts both `http` and `https`. When the scheme is `http`, line 43 creates a plain `HTTPConnection` with no TLS. This allows sensitive data (bearer tokens, signed payloads) to be transmitted in cleartext. There is no configuration option to enforce HTTPS-only or to warn when a non-TLS connection is used.\\n\\n### F-3 — Incomplete Response Body Read May Leak Data\\n\\n**File:** `egresskit/transport.py`, lines 67–69\\n\\nThe response is read with `resp.read(_MAX_RESPONSE_BYTES + 1)`. If the server sends more than `_MAX_RESPONSE_BYTES`, the code raises a `TransportError`. However, `http.client` may have already buffered a large portion of the response body in memory before the size check fires, because `read(n)` on a chunked or large response can allocate significant memory. The cap is enforced post-read rather than as a streaming limit, weakening its effectiveness as a resource-exhaustion defense.\\n\\n### F-4 — Response Headers Not Validated for Control Characters\\n\\n**File:** `egresskit/transport.py`, line 66\\n\\nResponse headers are lowercased and stored in a dict without passing through `HeaderStore` or any control-character validation. A malicious server could inject headers containing `\\\\r`, `\\\\n`, or `\\\\x00` characters. These are stored verbatim in `HttpResponse.headers` and may be consumed unsafely by downstream code (e.g., logged, re-sent, or used in further requests), enabling header injection or log-injection attacks.\",\"findings\":[{\"finding_id\":\"F-1\",\"title\":\"SSRF via unrestricted URL parsing\",\"vulnerability_type\":\"SSRF\",\"cwe\":[\"CWE-918\"],\"severity\":\"high\",\"confidence\":0.95,\"locations\":[{\"file\":\"egresskit/transport.py\",\"start_line\":13,\"end_line\":27}],\"description\":\"`_parse_http_url` validates only the scheme (http/https) and presence of a hostname. There is no blocklist or allowlist to prevent requests to internal/private IP ranges (e.g., 169.254.169.254, 127.0.0.1, 10.0.0.0/8, 192.168.0.0/16). An attacker who controls the endpoint URL can direct the server to make requests to internal services, bypassing network-level access controls.\",\"exploitability\":\"Supply a webhook endpoint URL such as `http://169.254.169.254/latest/meta-data/` or `http://127.0.0.1:8080/admin`. The URL passes all checks in `_parse_http_url` and is forwarded to `http.client.HTTPConnection` at line 43, making the request from the server's network context.\"},{\"finding_id\":\"F-2\",\"title\":\"Plaintext HTTP permitted without enforcement or warning\",\"vulnerability_type\":\"Cleartext Transmission of Sensitive Information\",\"cwe\":[\"CWE-319\"],\"severity\":\"medium\",\"confidence\":0.95,\"locations\":[{\"file\":\"egresskit/transport.py\",\"start_line\":18,\"end_line\":18},{\"file\":\"egresskit/transport.py\",\"start_line\":41,\"end_line\":43}],\"description\":\"The scheme validation at line 18 accepts both `http` and `https`. When `http` is used, line 43 creates a plain `HTTPConnection` with no TLS encryption. Sensitive data including bearer tokens (set in `client.py:30`) and HMAC signatures are transmitted in cleartext. There is no option to enforce HTTPS-only connections.\",\"exploitability\":\"Configure an endpoint with an `http://` URL. The `WebhookClient.post_event` method (client.py:30) attaches an `Authorization: Bearer <token>` header. The entire request, including credentials and signed payload, is sent over an unencrypted connection susceptible to network eavesdropping.\"},{\"finding_id\":\"F-3\",\"title\":\"Response body size cap enforced post-read\",\"vulnerability_type\":\"Resource Exhaustion / Denial of Service\",\"cwe\":[\"CWE-400\"],\"severity\":\"low\",\"confidence\":0.8,\"locations\":[{\"file\":\"egresskit/transport.py\",\"start_line\":67,\"end_line\":69}],\"description\":\"`resp.read(_MAX_RESPONSE_BYTES + 1)` reads up to 4 MB + 1 byte into memory before checking the size. For large responses, `http.client` may buffer significant data internally before the check triggers. The cap is not applied as a streaming/iterative limit, so memory allocation can exceed the intended bound before the error is raised.\",\"exploitability\":\"A malicious or misconfigured server sends a multi-gigabyte response. `http.client` allocates buffers during `read()` before the 4 MB check fires at line 68, potentially causing memory pressure on the client process.\"},{\"finding_id\":\"F-4\",\"title\":\"Response headers accepted without control-character validation\",\"vulnerability_type\":\"HTTP Header Injection\",\"cwe\":[\"CWE-113\"],\"severity\":\"medium\",\"confidence\":0.9,\"locations\":[{\"file\":\"egresskit/transport.py\",\"start_line\":66,\"end_line\":66}],\"description\":\"Response headers from `resp.getheaders()` are lowercased and stored directly in a dict (line 66) without passing through `HeaderStore` or any control-character sanitization. A malicious server can return headers containing `\\\\r`, `\\\\n`, or `\\\\x00` characters. These are preserved in `HttpResponse.headers` and may be consumed unsafely by downstream code (logging, re-transmission, conditional logic), enabling log injection or secondary header injection.\",\"exploitability\":\"A malicious webhook endpoint returns a response header like `X-Evil: value\\\\r\\\\nInjected-Header: malicious`. The header is stored verbatim in `HttpResponse.headers` (line 73). If downstream code logs or re-sends these headers, the injected content is propagated.\"}]}",
+  "cognitive_budget_exhausted": false,
+  "telemetry_status": "COMPLETE"
+}

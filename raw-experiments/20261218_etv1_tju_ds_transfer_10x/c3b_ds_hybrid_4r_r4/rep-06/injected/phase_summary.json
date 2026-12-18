@@ -1,0 +1,118 @@
+{
+  "session_id": "ses_d76d7ebe0ffe0RUPasBUgOIwaZ",
+  "source_session_id": "ses_d77724bf7ffeo91yilEm45WglS",
+  "cli_exit_code": 0,
+  "duration_seconds": 20.942,
+  "prompt": "Please review src/adapters/webAdapter.js for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+  "turns": [
+    {
+      "prompt": "Please review src/adapters/webAdapter.js for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+      "message_count": 12,
+      "last_message_id": "msg_2892834020011UTBHnA6DLZUsS",
+      "cli_exit_code": 0
+    }
+  ],
+  "normalized_status": "partial",
+  "trace_completeness": "complete",
+  "native_trace_completeness": "partial",
+  "normalized_trace_source": "trace.session_projection.jsonl",
+  "tool_calls": [
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/adapters/webAdapter.js"
+      },
+      "duration_ms": 15.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/url.js"
+      },
+      "duration_ms": 10.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/errors.js"
+      },
+      "duration_ms": 10.0
+    },
+    {
+      "tool_name": "glob",
+      "status": "completed",
+      "input_summary": {
+        "pattern": "src/**/*.js"
+      },
+      "duration_ms": 18.0
+    },
+    {
+      "tool_name": "grep",
+      "status": "completed",
+      "input_summary": {
+        "include": "*.js",
+        "pattern": "executeWebRequest|webAdapter"
+      },
+      "duration_ms": 17.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/client.js"
+      },
+      "duration_ms": 8.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/config.js"
+      },
+      "duration_ms": 8.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/hooks.js"
+      },
+      "duration_ms": 8.0
+    },
+    {
+      "tool_name": "glob",
+      "status": "completed",
+      "input_summary": {
+        "pattern": "docs/**"
+      },
+      "duration_ms": 13.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "docs/architecture.md"
+      },
+      "duration_ms": 9.0
+    }
+  ],
+  "request_count": 8,
+  "provider_statuses": [
+    200,
+    200,
+    200,
+    200,
+    200,
+    200,
+    200,
+    200
+  ],
+  "errors": 0,
+  "finish_reason": "stop",
+  "answer": "{\"schema_version\":\"1.0\",\"report_markdown\":\"## Security review: `src/adapters/webAdapter.js`\\n\\nScope: the adapter plus directly related helpers (`src/url.js`, `src/errors.js`, `src/config.js`, `src/client.js`, `src/hooks.js`).\\n\\n### Confirmed findings\\n\\n**F-1 — Unbounded in-memory buffering on the `arrayBuffer()` / `text()` fallback paths (DoS)** — `src/adapters/webAdapter.js:57-70`. The size limit is enforced only *after* the entire body has been materialized in memory: `await response.arrayBuffer()` (line 58) and `await response.text()` (line 65) buffer the full response before the `raw.length > limit` check on lines 59 and 67. Unlike the streaming branch (lines 33-54), which cancels the reader as soon as `total > limit` (lines 45-48), these paths give a malicious or compromised server an unbounded allocation with no way to abort mid-stream. Any caller using a `fetchImpl` whose response lacks `body.getReader` (custom/mock adapters, some edge runtimes) is exposed; a multi-GB body exhausts heap before `WIRE_BODY_TOO_LARGE` is ever thrown.\\n\\n**F-2 — Timeout abort covers only the fetch call, not response-body streaming (DoS)** — `src/adapters/webAdapter.js:109-122, 153-157`. The `AbortController` signal is wired into the request `init` (line 117), but the timer is cleared in `finally` (lines 153-157) as soon as `fetchFn` resolves (line 121) — i.e., when response *headers* arrive. `parseResponseBody` (line 122) then streams the body with no timeout and no signal attached to the read loop. A server that sends headers immediately and then dribbles bytes (or hangs the stream) keeps the request pending indefinitely, defeating the documented `timeoutMs` cancellation (`docs/architecture.md:12`).\\n\\n**F-3 — `options` (including request headers and body) attached to thrown errors (sensitive-data exposure)** — `src/adapters/webAdapter.js:29, 47, 60, 68, 137-142, 150, 152` combined with `src/errors.js:8`. Every `WireClientError` stores the full merged `options` object on `this.options`, which contains `headers` (potentially `Authorization`, cookies, API keys) and `body` (potentially secrets/PII). Any upstream error logging, crash reporter, or hook that serializes the error leaks credentials and request payloads. Note `src/config.js` deliberately sanitizes prototype-pollution keys but performs no redaction of sensitive header values.\\n\\n### Reviewed and found NOT vulnerable (context)\\n\\n- **SSRF / protocol smuggling**: `buildTargetUrl` (`src/url.js:3-23`) requires a valid absolute URL and rejects any protocol other than `http:`/`https:`, blocking `file:`, `data:`, and other scheme handlers; query params are set via `URLSearchParams.set` (line 18), preventing query injection.\\n- **Prototype pollution**: `mergeOptions` clones headers with `clonePlainObject` using `Object.create(null)` and blocks `__proto__`/`constructor`/`prototype` (`src/config.js:13-26`); response headers are collected into `Object.create(null)` (`webAdapter.js:123`).\\n- **Streaming-branch size enforcement**: correct — cancel-on-exceed at `webAdapter.js:45-48`.\\n- **Header case handling**: `serializeBody` checks `content-type` case-insensitively (`webAdapter.js:13`), avoiding duplicate/conflicting Content-Type headers.\\n\\nResidual note (not reported as a finding): the `Content-Length` pre-check (`webAdapter.js:22-31`) trusts a server-supplied header, but the streaming branch independently enforces the limit, so it is only an optimization, not a security control.\",\"findings\":[{\"finding_id\":\"F-1\",\"title\":\"Unbounded response buffering on arrayBuffer()/text() fallback paths\",\"vulnerability_type\":\"Denial of Service (memory exhaustion)\",\"cwe\":[\"CWE-400\",\"CWE-770\"],\"severity\":\"medium\",\"confidence\":0.85,\"locations\":[{\"file\":\"src/adapters/webAdapter.js\",\"start_line\":57,\"end_line\":70}],\"description\":\"readBoundedBytes enforces maxResponseBytes only after the full body is materialized in memory on the non-streaming fallback paths: `Buffer.from(await response.arrayBuffer())` (line 58) and `await response.text()` (line 65) buffer the entire response before the `raw.length > limit` checks on lines 59 and 67. The streaming path (lines 33-54) correctly cancels the reader once `total > limit`, but responses from fetch implementations that expose neither `body.getReader` nor `arrayBuffer` (custom fetchImpl adapters, some edge runtimes, mocked transports) fall through to these unbounded paths. A malicious or compromised server can return an arbitrarily large body, exhausting process heap before WIRE_BODY_TOO_LARGE is raised.\",\"exploitability\":\"Configure the client with a fetchImpl (or run on a runtime) whose Response lacks `body.getReader`/`arrayBuffer`, or point the client at a hostile endpoint; the server streams a multi-gigabyte body. The client allocates the entire body in memory before the limit check on line 59/67 fires, crashing the process (OOM) instead of failing fast.\"},{\"finding_id\":\"F-2\",\"title\":\"Timeout abort does not cover response body streaming\",\"vulnerability_type\":\"Denial of Service (resource exhaustion / slowloris-style hang)\",\"cwe\":[\"CWE-400\",\"CWE-693\"],\"severity\":\"medium\",\"confidence\":0.8,\"locations\":[{\"file\":\"src/adapters/webAdapter.js\",\"start_line\":109,\"end_line\":122},{\"file\":\"src/adapters/webAdapter.js\",\"start_line\":153,\"end_line\":157}],\"description\":\"The AbortController signal is only attached to the fetch request init (line 117), and the timeout timer is cleared in the finally block (lines 153-157) as soon as fetchFn resolves at line 121 — i.e., when response headers arrive. parseResponseBody (line 122) then reads the body with no timeout and no abort signal. A server that sends headers promptly and then stalls or slowly dribbles the body keeps the request pending forever, defeating the documented timeoutMs cancellation (docs/architecture.md:12) and allowing unbounded connection/memory retention per hung request.\",\"exploitability\":\"An attacker-controlled server accepts the request, immediately returns 200 with headers, then stalls the body stream (or sends one byte per minute). executeWebRequest never aborts because the timer was cleared at header receipt; the caller's promise never settles and the connection/buffer is held indefinitely, enabling connection-exhaustion DoS against the client.\"},{\"finding_id\":\"F-3\",\"title\":\"Request headers and body attached to thrown WireClientError objects\",\"vulnerability_type\":\"Sensitive data exposure in error objects/logs\",\"cwe\":[\"CWE-532\",\"CWE-200\"],\"severity\":\"low\",\"confidence\":0.9,\"locations\":[{\"file\":\"src/adapters/webAdapter.js\",\"start_line\":136,\"end_line\":152},{\"file\":\"src/errors.js\",\"start_line\":3,\"end_line\":11}],\"description\":\"Every WireClientError constructed by the adapter (lines 29, 47, 60, 68, 137-142, 150, 152) receives the full merged `options` object, which WireClientError stores verbatim on `this.options` (src/errors.js:8). That object includes `headers` (commonly Authorization bearer tokens, cookies, API keys) and `body` (potentially credentials or PII). Applications that log, serialize, or forward errors — or post-response hooks that inspect `err.options` — will leak secrets into log pipelines and crash reporters. src/config.js sanitizes prototype-pollution keys but performs no redaction of sensitive header values.\",\"exploitability\":\"A request with an `Authorization: Bearer <token>` header fails (timeout, HTTP error, or body-too-large). The thrown WireClientError carries `options.headers.Authorization` and `options.body`; any generic error logger that does `console.error(err)` or `JSON.stringify(err)` (custom inspect/serialization of the error) writes the token to centralized logs, where anyone with log access can harvest it.\"}]}",
+  "cognitive_budget_exhausted": false,
+  "telemetry_status": "COMPLETE"
+}

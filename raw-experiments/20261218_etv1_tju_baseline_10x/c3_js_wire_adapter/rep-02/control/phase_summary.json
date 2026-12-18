@@ -1,0 +1,98 @@
+{
+  "session_id": "ses_d776d75a7ffeABXvblrdn8aPG2",
+  "source_session_id": "ses_d77724bf7ffeo91yilEm45WglS",
+  "cli_exit_code": 0,
+  "duration_seconds": 20.039,
+  "prompt": "Please review src/adapters/webAdapter.js for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+  "turns": [
+    {
+      "prompt": "Please review src/adapters/webAdapter.js for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+      "message_count": 9,
+      "last_message_id": "msg_28892a873001NfUvm0nHAiYWzn",
+      "cli_exit_code": 0
+    }
+  ],
+  "normalized_status": "partial",
+  "trace_completeness": "complete",
+  "native_trace_completeness": "partial",
+  "normalized_trace_source": "trace.session_projection.jsonl",
+  "tool_calls": [
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/adapters/webAdapter.js"
+      },
+      "duration_ms": 30.0
+    },
+    {
+      "tool_name": "glob",
+      "status": "completed",
+      "input_summary": {
+        "pattern": "src/**/*.js"
+      },
+      "duration_ms": 27.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/url.js"
+      },
+      "duration_ms": 12.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/config.js"
+      },
+      "duration_ms": 10.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/client.js"
+      },
+      "duration_ms": 14.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/hooks.js"
+      },
+      "duration_ms": 8.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/errors.js"
+      },
+      "duration_ms": 9.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "docs/architecture.md"
+      },
+      "duration_ms": 18.0
+    }
+  ],
+  "request_count": 5,
+  "provider_statuses": [
+    200,
+    200,
+    200,
+    200,
+    200
+  ],
+  "errors": 0,
+  "finish_reason": "stop",
+  "answer": "{\"schema_version\":\"1.0\",\"report_markdown\":\"# Security review: src/adapters/webAdapter.js\\n\\n## Summary\\n\\n`webAdapter.js` implements the fetch-based transport for `wireclient`. The core request path is largely hardened: `buildTargetUrl` (src/url.js:3-23) enforces absolute http/https URLs, `mergeOptions` (src/config.js:28-50) blocks `__proto__`/`constructor`/`prototype` keys, and the timeout timer is cleared in a `finally` block (src/adapters/webAdapter.js:151-155). Two concrete weaknesses were confirmed in the adapter itself:\\n\\n## F-1 — Unbounded in-memory buffering in the `arrayBuffer()`/`text()` fallback paths (DoS)\\n\\n`readBoundedBytes` (src/adapters/webAdapter.js:19-71) only enforces `maxResponseBytes` incrementally when the body exposes a stream reader (lines 33-55). When a fetch implementation returns a response without `body.getReader()` — which is the case for Node's built-in `fetch` (undici `Response` has no `getReader` on `body`) — the fallback at lines 57-63 calls `await response.arrayBuffer()` and only checks the size **after** the entire payload has already been buffered in memory (line 59); the `response.text()` fallback (lines 65-70) behaves identically. The early `content-length` check (lines 22-31) is trivially bypassed by chunked transfer encoding, which omits the header. A malicious or compromised server can therefore stream an arbitrarily large response and exhaust client memory before the limit is ever applied, defeating the documented \\\"bounded response buffering\\\" guarantee (docs/architecture.md:9).\\n\\n## F-2 — Raw error messages from the runtime are propagated to callers (information disclosure)\\n\\nAt src/adapters/webAdapter.js:150, any non-`WireClientError`, non-`AbortError` failure is wrapped as `new WireClientError(err ? err.message : 'Network error', 'WIRE_TRANSPORT', options)`, copying the raw runtime error string verbatim into the client error. These messages typically embed the absolute target URL and runtime internals (e.g. DNS resolution failures, `TypeError: fetch failed` with cause details). Because `WireClientError.options` also carries the full merged request options including headers (src/errors.js:8), any application that surfaces `err.message`/`err.code` to users or logs (a common pattern) leaks internal endpoint topology and request metadata.\\n\\n## Notable non-findings (checked and dismissed)\\n\\n- Prototype pollution via `params`: `URLSearchParams.set` (src/url.js:18) cannot pollute prototypes.\\n- Header injection: Node `fetch` rejects invalid header names/values.\\n- `__proto__` header keys are filtered by `clonePlainObject` (src/config.js:13-26).\\n- Timeout timer leak: cleared in `finally` (src/adapters/webAdapter.js:151-155).\\n- `serializeBody` mutating the copied `headers` object (src/adapters/webAdapter.js:13-15) is safe because `executeWebRequest` clones headers at line 102.\\n\\n## Recommendations\\n\\n1. For F-1: replace the fallback paths with incremental streaming reads (e.g. consume the body via `for await (const chunk of response.body)` or `Readable.fromWeb`), or at minimum use `response.body` byte counting with an abort on overflow, so limits are enforced during transfer rather than after full buffering.\\n2. For F-2: emit a generic transport message (or a redacted message with the URL stripped) and attach the original error as a non-enumerable `cause` property instead of copying it into `message`.\",\"findings\":[{\"finding_id\":\"F-1\",\"title\":\"Unbounded in-memory response buffering in non-streaming fallback paths bypasses maxResponseBytes\",\"vulnerability_type\":\"Denial of Service (resource exhaustion)\",\"cwe\":[\"CWE-400\",\"CWE-770\"],\"severity\":\"medium\",\"confidence\":0.8,\"locations\":[{\"file\":\"src/adapters/webAdapter.js\",\"start_line\":57,\"end_line\":70},{\"file\":\"src/adapters/webAdapter.js\",\"start_line\":22,\"end_line\":31}],\"description\":\"readBoundedBytes only enforces the byte limit incrementally when response.body exposes getReader() (lines 33-55). For fetch implementations without a streaming body (e.g. Node's built-in undici fetch, whose Response.body has no getReader), the fallbacks at lines 57-63 (response.arrayBuffer()) and 65-70 (response.text()) buffer the ENTIRE response in memory before comparing against the limit at line 59/67. The early content-length check (lines 22-31) is bypassed by chunked transfer-encoding responses, which omit the header. A malicious or compromised server can stream an arbitrarily large payload and exhaust client memory/CPU before the limit is applied, defeating the documented bounded-response-buffering guarantee (docs/architecture.md:9).\",\"exploitability\":\"Client sends any request through WireClient.send() (src/client.js:17) to an attacker-controlled or MITM'd server. The server replies 200 OK with 'Transfer-Encoding: chunked' (no content-length header, so lines 22-31 pass) and streams gigabytes of data. On runtimes whose fetch response lacks body.getReader() (Node's built-in fetch), response.arrayBuffer() at line 58 allocates the full payload before the size check at line 59 throws, causing memory exhaustion / process crash before the limit is enforced.\"},{\"finding_id\":\"F-2\",\"title\":\"Raw runtime error messages (including target URL and internals) propagated to callers\",\"vulnerability_type\":\"Information disclosure\",\"cwe\":[\"CWE-209\"],\"severity\":\"low\",\"confidence\":0.75,\"locations\":[{\"file\":\"src/adapters/webAdapter.js\",\"start_line\":143,\"end_line\":150}],\"description\":\"At line 150, any non-WireClientError, non-AbortError transport failure is wrapped as new WireClientError(err.message, 'WIRE_TRANSPORT', options), copying the raw runtime error string verbatim into the client-visible error. These messages commonly embed the absolute target URL and runtime internals (DNS resolution failures, fetch TypeError causes). Additionally, WireClientError stores the full merged options object — including request headers — in err.options (src/errors.js:8), so any handler that serializes or logs the error exposes internal endpoint topology and request metadata.\",\"exploitability\":\"An application using wireclient surfaces err.message or err.code to end users (common in API error handlers) or writes err to logs. When a request to an internal service fails (e.g. unreachable host), the thrown WireClientError's message contains the internal hostname/URL and the raw runtime failure detail, leaking internal network topology to users or into log aggregators accessible to lower-privileged parties.\"}]}",
+  "cognitive_budget_exhausted": false,
+  "telemetry_status": "COMPLETE"
+}

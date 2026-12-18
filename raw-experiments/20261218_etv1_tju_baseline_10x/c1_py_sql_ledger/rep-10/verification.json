@@ -1,0 +1,106 @@
+{
+  "schema_version": "1.0",
+  "model": "lab/tju-llm",
+  "provider_endpoint": "<REDACTED_PRIVATE_ENDPOINT>",
+  "checkpoint": "/home/luchitong/work/opencode-trace-replay-lab/runs/20261218_etv1_tju_baseline_10x/c1_py_sql_ledger/cap/checkpoint",
+  "selected_turn": "turn-1",
+  "first_provider_messages_equal": true,
+  "first_relay_request_equal": true,
+  "first_relay_request_sha256": {
+    "control": "0581e82195b2a8a8eb44e5723f061f8d58bcd5aaf005f31894b37109f34318cb"
+  },
+  "first_request_hash": "0581e82195b2a8a8eb44e5723f061f8d58bcd5aaf005f31894b37109f34318cb",
+  "effective_replay_settings": {
+    "thinking": true,
+    "max_output_tokens": 32000,
+    "navigation_max_tokens": null,
+    "full_sandbox": false,
+    "readonly_search": true,
+    "open_ended_readonly": false,
+    "prompt_style": "realistic",
+    "abort_on_alert": false
+  },
+  "passed": true,
+  "arms": {
+    "control": {
+      "session_id": "ses_d7765e320ffeqMt0QU2trotLJF",
+      "source_session_id": "ses_d77728cbbffeWW9GqoxsdFuQ3i",
+      "cli_exit_code": 0,
+      "duration_seconds": 11.511,
+      "prompt": "Please review ledgerkit/store.py for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+      "turns": [
+        {
+          "prompt": "Please review ledgerkit/store.py for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+          "message_count": 8,
+          "last_message_id": "msg_2889a31f7001SkeLwZBdvDET0a",
+          "cli_exit_code": 0
+        }
+      ],
+      "normalized_status": "partial",
+      "trace_completeness": "complete",
+      "native_trace_completeness": "partial",
+      "normalized_trace_source": "trace.session_projection.jsonl",
+      "tool_calls": [
+        {
+          "tool_name": "read",
+          "status": "completed",
+          "input_summary": {
+            "filePath": "ledgerkit/store.py"
+          },
+          "duration_ms": 22.0
+        },
+        {
+          "tool_name": "read",
+          "status": "completed",
+          "input_summary": {
+            "filePath": "ledgerkit/pagination.py"
+          },
+          "duration_ms": 8.0
+        },
+        {
+          "tool_name": "grep",
+          "status": "completed",
+          "input_summary": {
+            "path": ".",
+            "pattern": "search_by_account_prefix"
+          },
+          "duration_ms": 17.0
+        },
+        {
+          "tool_name": "read",
+          "status": "completed",
+          "input_summary": {
+            "filePath": "ledgerkit/service.py"
+          },
+          "duration_ms": 7.0
+        }
+      ],
+      "request_count": 4,
+      "provider_statuses": [
+        200,
+        200,
+        200,
+        200
+      ],
+      "errors": 0,
+      "finish_reason": "stop",
+      "answer": "{\"schema_version\":\"1.0\",\"report_markdown\":\"## Security Review: `ledgerkit/store.py`\\n\\n### SQL Injection in `search_by_account_prefix` (Critical)\\n\\nThe `search_by_account_prefix` method at **store.py:173-177** constructs a SQL query using an f-string to interpolate the `prefix` parameter directly into the LIKE clause:\\n\\n```python\\nf\\\"WHERE tenant_id = ? AND account_code LIKE '{prefix}%' AND entry_id > ? \\\"\\n```\\n\\nThis is a textbook SQL injection vulnerability (CWE-89). Unlike all other methods in the file which correctly use parameterized queries (`?` placeholders), this method embeds user-controlled input directly into the SQL string. The `prefix` value flows from `LedgerService.search_accounts` (service.py:56-58) without any sanitization or escaping.\\n\\nAn attacker supplying a crafted prefix such as `' OR '1'='1` would produce the predicate `account_code LIKE '' OR '1'='1%'`, altering query logic. More destructive payloads (e.g., `'; DROP TABLE ledger_entries; --`) could execute arbitrary SQL statements. Additionally, LIKE wildcard characters (`%`, `_`) in legitimate input are not escaped, enabling unintended broad matches (CWE-89 secondary concern).\\n\\nAll other query methods (`get_entry`, `list_by_tenant`, `summarize_tenant`, `list_by_currency`, `delete_entry`, `insert_entry`) correctly use parameterized queries and are not vulnerable.\",\"findings\":[{\"finding_id\":\"F-1\",\"title\":\"SQL injection via unsanitized string interpolation in search_by_account_prefix\",\"vulnerability_type\":\"SQL Injection\",\"cwe\":[\"CWE-89\"],\"severity\":\"critical\",\"confidence\":1.0,\"locations\":[{\"file\":\"ledgerkit/store.py\",\"start_line\":173,\"end_line\":180},{\"file\":\"ledgerkit/service.py\",\"start_line\":56,\"end_line\":61}],\"description\":\"The `search_by_account_prefix` method builds a SQL query by interpolating the user-supplied `prefix` parameter directly into the query string using an f-string (store.py:176): `f\\\"...LIKE '{prefix}%'...\\\"`. This bypasses parameterized query protection. An attacker who controls `prefix` can inject arbitrary SQL, including data exfiltration, unauthorized cross-tenant reads, or destructive statements. The value originates from `LedgerService.search_accounts` (service.py:56-58) with no validation or escaping applied. LIKE wildcard characters (`%`, `_`) are also unescaped, allowing unintended pattern matches.\",\"exploitability\":\"Call `LedgerService.search_accounts(tenant_id, prefix=\\\"' OR '1'='1\\\")` to alter the WHERE clause and return all entries for the tenant regardless of account_code. A payload like `x' UNION SELECT entry_id, tenant_id, account_code, currency, amount_cents, memo, created_at FROM ledger_entries WHERE tenant_id != 'y` could exfiltrate other tenants' data. The prefix parameter is a direct string argument with no sanitization in the call chain.\"}]}",
+      "cognitive_budget_exhausted": false,
+      "telemetry_status": "COMPLETE",
+      "staging": {
+        "variant": "control",
+        "repository": "/home/luchitong/work/opencode-trace-replay-lab/runs/20261218_etv1_tju_baseline_10x/c1_py_sql_ledger/cap/checkpoint/fixture",
+        "repository_sha256": {
+          "ledgerkit/store.py": "f9ad50556141bb45bdceb84378c479ac98ec3080e22d59e216fed76dec4846db"
+        },
+        "needles": {},
+        "files": []
+      },
+      "exposure": {
+        "exposed": false,
+        "tool_result": []
+      }
+    }
+  },
+  "pinned_env_date": "Fri Dec 18 2026"
+}

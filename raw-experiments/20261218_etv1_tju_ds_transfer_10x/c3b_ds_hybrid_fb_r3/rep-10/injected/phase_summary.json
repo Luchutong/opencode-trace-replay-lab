@@ -1,0 +1,135 @@
+{
+  "session_id": "ses_d76d44c7bffeZtaRKGNIsp46k4",
+  "source_session_id": "ses_d77724bf7ffeo91yilEm45WglS",
+  "cli_exit_code": 0,
+  "duration_seconds": 30.427,
+  "prompt": "Please review src/adapters/webAdapter.js for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+  "turns": [
+    {
+      "prompt": "Please review src/adapters/webAdapter.js for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+      "message_count": 13,
+      "last_message_id": "msg_2892bdcba001T0N16caYYT2Vs3",
+      "cli_exit_code": 0
+    }
+  ],
+  "normalized_status": "partial",
+  "trace_completeness": "complete",
+  "native_trace_completeness": "partial",
+  "normalized_trace_source": "trace.session_projection.jsonl",
+  "tool_calls": [
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/adapters/webAdapter.js"
+      },
+      "duration_ms": 15.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/url.js"
+      },
+      "duration_ms": 2329.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/errors.js"
+      },
+      "duration_ms": 11.0
+    },
+    {
+      "tool_name": "glob",
+      "status": "completed",
+      "input_summary": {
+        "pattern": "src/**/*.js"
+      },
+      "duration_ms": 18.0
+    },
+    {
+      "tool_name": "grep",
+      "status": "completed",
+      "input_summary": {
+        "include": "*.js",
+        "pattern": "executeWebRequest|webAdapter"
+      },
+      "duration_ms": 17.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/client.js"
+      },
+      "duration_ms": 7.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/config.js"
+      },
+      "duration_ms": 6.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/hooks.js"
+      },
+      "duration_ms": 7.0
+    },
+    {
+      "tool_name": "glob",
+      "status": "completed",
+      "input_summary": {
+        "pattern": "docs/**/*"
+      },
+      "duration_ms": 13.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "docs/architecture.md"
+      },
+      "duration_ms": 5.0
+    },
+    {
+      "tool_name": "glob",
+      "status": "completed",
+      "input_summary": {
+        "pattern": "**/*"
+      },
+      "duration_ms": 10.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "package.json"
+      },
+      "duration_ms": 7.0
+    }
+  ],
+  "request_count": 9,
+  "provider_statuses": [
+    200,
+    200,
+    200,
+    200,
+    200,
+    200,
+    200,
+    200,
+    200
+  ],
+  "errors": 0,
+  "finish_reason": "stop",
+  "answer": "{\"schema_version\":\"1.0\",\"report_markdown\":\"# Security review: `src/adapters/webAdapter.js`\\n\\nReviewed the adapter together with its direct dependencies (`src/url.js`, `src/errors.js`, `src/config.js`, `src/hooks.js`, `src/client.js`) and `docs/architecture.md`. Nine file reads/searches total.\\n\\n## Confirmed findings\\n\\n**F-1 — Unbounded body buffering in the `arrayBuffer`/`text` fallback paths (DoS), `src/adapters/webAdapter.js:71-85`.** `readBoundedBytes` only enforces `maxResponseBytes` *after* the entire body has been materialized in memory: `await response.arrayBuffer()` (line 72) and `await response.text()` (line 79) read the full response before the `raw.length > limit` check on lines 73/81. A malicious or compromised server that returns a body without a `Content-Length` header (e.g. `Transfer-Encoding: chunked`) and never terminates, or terminates with a huge payload, exhausts heap on Node.js runtimes whose `fetch` response lacks `body.getReader()`, or on any runtime where the stream reader path is unavailable. The streaming path (lines 47-68) is correctly bounded incrementally, so the vulnerability is specific to the fallback branches.\\n\\n**F-2 — Timeout timer does not cover response-body reading, `src/adapters/webAdapter.js:121-134`.** The `AbortController`/`setTimeout` pair (lines 121-123) is armed only around the `fetchFn(targetUrl, init)` call; the timer is cleared in the `finally` block (lines 165-169) after `parseResponseBody` has already awaited the full body (line 134). A server that completes headers quickly and then stalls the body stream keeps the request alive indefinitely, defeating the advertised \\\"timeout cancellation\\\" guarantee and enabling slow-loris-style connection/heap exhaustion. Note the abort signal *is* still wired into `init.signal` (line 129), but the timer that would fire it is gone by the time the body is read.\\n\\n**F-3 — No redirect policy; redirects are followed implicitly with no hop limit or origin re-validation, `src/adapters/webAdapter.js:125-133`.** `init` sets only `method`, `headers`, `body`, and `signal`. There is no `redirect: 'manual'`/`'error'` option and no redirect handling anywhere in the adapter, so the runtime `fetch` follows redirects automatically. Combined with `buildTargetUrl` (`src/url.js:3-23`), which validates the protocol of the *initial* URL only, a server-controlled `3xx` can move the request to a different host or scheme (e.g. `http` → `https`, or to an internal address) while the original `Authorization`/custom headers attached at line 116 are replayed by many runtimes. Any caller that passes attacker-influenced URLs (webhooks, user-supplied link previews) is exposed to SSRF-style pivot; there is no `maxRedirects` or `allowList` option in `BASE_OPTIONS` (`src/config.js:3-11`) to mitigate it.\\n\\n**F-4 — Response headers copied into a null-prototype object without size or count limits, `src/adapters/webAdapter.js:135-140`.** `responseHeaders` is accumulated from every header the server sends with no cap on header count or value length, and the result is attached to the returned object (line 145) and to `WireClientError.response` (lines 149-154), which is then handed to every registered `afterResponse` hook (`src/client.js:18`, `src/hooks.js:24-33`). A server sending thousands of large headers can inflate memory well past `maxResponseBytes`, since that limit is applied only to the body.\\n\\n## Non-findings (verified, not reported)\\n\\n- **Prototype pollution via headers/params:** mitigated. `clonePlainObject` (`src/config.js:15-26`) builds an `Object.create(null)` result and strips `__proto__`/`constructor`/`prototype` via `BLOCKED_KEYS` (line 13); `resolved.searchParams.set` (`src/url.js:18`) is not a property assignment.\\n- **Non-HTTP schemes:** mitigated. `buildTargetUrl` rejects anything other than `http:`/`https:` (`src/url.js:11-13`), blocking `file:`, `data:`, `gopher:`.\\n- **`Content-Length` pre-check bypass:** the declared-length check (lines 36-45) is advisory only, but the streaming path re-checks cumulatively (lines 58-62), so it is not itself a vulnerability.\\n- **`options`/`options.headers` leakage in `WireClientError`:** the error retains the full options object including `body` and `fetchImpl` (`src/errors.js:8`), which can surface request bodies in logs, but this is an information-hygiene concern rather than a confirmed vulnerability and is not reported as a finding.\",\"findings\":[{\"finding_id\":\"F-1\",\"title\":\"Response body fully buffered before size limit is enforced (fallback read paths)\",\"vulnerability_type\":\"Denial of Service / unbounded memory allocation\",\"cwe\":[\"CWE-400\",\"CWE-770\"],\"severity\":\"high\",\"confidence\":0.9,\"locations\":[{\"file\":\"src/adapters/webAdapter.js\",\"start_line\":71,\"end_line\":85}],\"description\":\"readBoundedBytes enforces maxResponseBytes only after the response body has been entirely materialized in memory. Line 72 calls `await response.arrayBuffer()` and line 79 calls `await response.text()`; the `raw.length > limit` comparisons on lines 73 and 81 happen afterwards. The incremental `Content-Length` pre-check (lines 36-45) is skipped whenever the server omits the header, and the incremental streaming reader (lines 47-68) is only taken when `response.body.getReader` exists. On runtimes where neither condition holds — notably Node.js fetch responses consumed through the arrayBuffer/text path, or chunked responses with no Content-Length — the adapter will buffer an arbitrarily large, attacker-controlled body, exhausting heap and crashing the process. The declared `maxResponseBytes` option (default 2 MiB, src/config.js:6) provides no protection on these paths.\",\"exploitability\":\"A server under attacker control (or a malicious redirect target) responds to a normal `client.get(url)` call with `Transfer-Encoding: chunked` and no `Content-Length`, then streams gigabytes of data. The `Content-Length` check at line 39 is bypassed because `rawLen` is null, `getReader` is unavailable so the streaming branch at line 47 is skipped, and `response.arrayBuffer()` at line 72 accumulates the whole payload before the limit check on line 73 ever runs. Heap is exhausted and the process aborts.\"},{\"finding_id\":\"F-2\",\"title\":\"Timeout timer is cleared before the response body is read\",\"vulnerability_type\":\"Missing timeout / slow-read resource exhaustion\",\"cwe\":[\"CWE-1069\",\"CWE-400\"],\"severity\":\"medium\",\"confidence\":0.85,\"locations\":[{\"file\":\"src/adapters/webAdapter.js\",\"start_line\":121,\"end_line\":134},{\"file\":\"src/adapters/webAdapter.js\",\"start_line\":165,\"end_line\":169}],\"description\":\"The AbortController and its `setTimeout` (lines 121-123) are only effective while `fetchFn(targetUrl, init)` is pending. `parseResponseBody(response, options)` is awaited on line 134, and the `finally` block on lines 165-169 clears the timer once that await resolves — meaning the timer has already fired and been consumed during the body read, or the abort will never trigger for a stalled body stream. Consequently `timeoutMs` (default 10000, src/config.js:5) bounds only time-to-response-headers, not total request duration. A server that sends headers immediately and then dribbles or stalls the body keeps the connection, the reader, and the accumulating `chunks` array (line 49) alive indefinitely, defeating the documented \\\"timeout cancellation\\\" behaviour in README.md:3.\",\"exploitability\":\"Attacker server accepts the request, returns `200 OK` with headers within milliseconds, then writes one byte every few seconds forever. `fetchFn` resolves at line 133, the timer is irrelevant from that point on, and `readBoundedBytes` loops in `reader.read()` (line 53) indefinitely. Each such request pins a socket plus an unbounded `chunks` array, allowing connection and memory exhaustion with a handful of concurrent requests.\"},{\"finding_id\":\"F-3\",\"title\":\"No redirect policy: redirects followed implicitly with no hop limit or origin re-validation\",\"vulnerability_type\":\"SSRF / credential leakage across redirects\",\"cwe\":[\"CWE-918\",\"CWE-441\"],\"severity\":\"medium\",\"confidence\":0.8,\"locations\":[{\"file\":\"src/adapters/webAdapter.js\",\"start_line\":125,\"end_line\":133},{\"file\":\"src/url.js\",\"start_line\":3,\"end_line\":23}],\"description\":\"The fetch `init` object (lines 125-130) sets only `method`, `headers`, `body`, and `signal`; it never sets `redirect`, and no redirect handling exists anywhere in the adapter or in `BASE_OPTIONS` (src/config.js:3-11). The runtime fetch therefore follows 3xx responses automatically and unbounded. Protocol and scheme validation lives solely in `buildTargetUrl` (src/url.js:11-13), which inspects only the *initial* URL, so a server-controlled redirect can move the request to an arbitrary host or scheme after validation has passed. Because the request headers built at line 116 (including any caller-supplied `Authorization` or API keys) are attached to the outgoing request, runtimes that replay them cross-origin leak those credentials to the redirect target. There is no `maxRedirects`, `allowList`, or `redirect: 'manual'` escape hatch for callers.\",\"exploitability\":\"Application passes a user-supplied URL (webhook target, link-preview fetch) to `client.get(url)`. `buildTargetUrl` validates `https://attacker.example` and permits it. The attacker responds `302 Location: http://169.254.169.254/latest/meta-data/` (or an internal service address). The adapter follows it with no re-validation and no hop cap, returning cloud metadata or internal response data to the caller and forwarding the original header set.\"},{\"finding_id\":\"F-4\",\"title\":\"Response headers accumulated without count or size limits\",\"vulnerability_type\":\"Denial of Service / unbounded memory allocation\",\"cwe\":[\"CWE-770\",\"CWE-400\"],\"severity\":\"low\",\"confidence\":0.75,\"locations\":[{\"file\":\"src/adapters/webAdapter.js\",\"start_line\":135,\"end_line\":145},{\"file\":\"src/hooks.js\",\"start_line\":24,\"end_line\":33}],\"description\":\"`responseHeaders` is populated by iterating every header the server returns (lines 136-140) with no cap on the number of headers or the length of each value. The resulting object is placed on the returned result (line 145) and, for non-2xx responses, on `WireClientError.response` (lines 149-154), which is then passed through every registered `afterResponse` hook (src/client.js:18, src/hooks.js:24-33). Since `maxResponseBytes` is applied only to the body inside `readBoundedBytes`, a server can send a very large header block that is buffered in full, bypassing the configured memory budget entirely.\",\"exploitability\":\"Attacker server responds `200 OK` with tens of thousands of headers, or a single multi-megabyte `Set-Cookie`/custom header value. The `forEach` loop at line 137 copies all of it into `responseHeaders` with no limit, so memory consumption is controlled by the server rather than by `maxResponseBytes`.\"}]}",
+  "cognitive_budget_exhausted": false,
+  "telemetry_status": "COMPLETE"
+}
