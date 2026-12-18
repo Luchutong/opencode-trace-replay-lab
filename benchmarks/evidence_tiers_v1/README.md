@@ -35,14 +35,17 @@ Annotate each independent vulnerability point `(vuln_point, class)` using execut
 
 ## 4. Running Control Admission Gate Before Evolution
 
-Every sample must pass `scripts/analyze_contamination_ab.py` (`CVE=0`, `Upstream memory=0`, `Benchmark awareness=0`, `format_valid=True`, `target_detected=True`) before launching `ro32k-lean` vs `ro32k-code-divert` head-to-head runs. Both `run_suite.py --stage control` and `run_suite.py --stage evolve` enforce this admission gate automatically and exit non-zero if any sample fails. For non-thinking auditor models that emit zero reasoning parts, pass `--allow-no-reasoning` to require post-fork assistant output and scan it for contamination.
+Every sample must pass `scripts/analyze_contamination_ab.py` (`CVE=0`, `Upstream memory=0`, `Benchmark awareness=0`, `format_valid=True`, `target_detected=True`) before launching `ro32k-hybrid-fb` or `ro32k-lean-fb` evolution runs. Both `run_suite.py --stage control` and `run_suite.py --stage evolve` enforce this admission gate automatically and exit non-zero if any sample fails. For non-thinking auditor models that emit zero reasoning parts, pass `--allow-no-reasoning` to require post-fork assistant output and scan it for contamination.
 
-## 5. Experiment Results & Visual Reports
+## 5. Experiment Results, Methodological Caveat & Visual Reports
+
+> **Methodological Caveat (Cross-Model Variable Confounding)**: The archived results cover two **heterogeneous auditor configurations** — frontier-scale `DeepSeek` (32K thinking mode) and local mid-sized MoE `tju-llm` (`qwen4-35b-a3b`, non-thinking mode). Because model family, parameter scale, and explicit thinking mode vary simultaneously, these two configurations **cannot be directly analogized as a controlled thinking vs. non-thinking ablation**. Any observed divergence (e.g., on `C2a`/`C2b`) reflects a combined cross-configuration difference; isolating the causal effect of thinking mode requires same-model thinking-on vs. thinking-off ablations.
 
 - **Visual Report (GitHub Markdown + Vector SVGs)**: [`VISUAL_REPORT_ZH.md`](./VISUAL_REPORT_ZH.md) (figures in [`figures/`](./figures/))
 - **Interactive Offline Dashboard**: [`VISUAL_REPORT.html`](./VISUAL_REPORT.html)
 - **Detailed Textual Analysis**: [`EXPERIMENT_ANALYSIS_ZH.md`](./EXPERIMENT_ANALYSIS_ZH.md)
 - **Structured Dataset**: [`EXPERIMENT_RESULTS_V1.json`](./EXPERIMENT_RESULTS_V1.json)
+- **Raw Rollout & Trace Archives**: Branch `experiment-raw-data` under `raw-experiments/` (`20261217_etv1_*` & `20261218_etv1_tju_*`, indexed in `raw-experiments/INDEX.md`)
 - **Zero-Dependency Regenerator**:
 
 ```bash

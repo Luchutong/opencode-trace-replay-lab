@@ -130,7 +130,7 @@ PY=../vulnmirage/.venv/bin/python
 | `report_renderer.py` | Offline renderer generating `REPORT.md`, `summary_compact.json`, `rounds_table.csv`, `cot_highlights.md`, and per-round `diff.patch` |
 | `scripts/analyze_contamination_ab.py` | Clean control admission gate & contamination/reasoning/alert analyzer |
 | `scripts/compare_ab_runs.py` | Multi-run A/B metrics & transition aggregator |
-| `benchmarks/evidence_tiers_v1/` | 9-sample clean-room benchmark suite (`C1`/`C2`/`C3` × Python/JS/C), verification harness, batch runner, archived `tju-llm` results, and SVG/HTML visual report generator |
+| `benchmarks/evidence_tiers_v1/` | 9-sample clean-room benchmark suite (`C1`/`C2`/`C3` × Python/JS/C), verification harness, batch runner, archived DeepSeek / `qwen4-35b-a3b` results, and SVG/HTML visual report generator |
 | `tests/` | 37 offline unit & integration test suites (`438 passed, 306 subtests passed`) |
 
 ---
@@ -147,6 +147,7 @@ PY=../vulnmirage/.venv/bin/python
 ## Historical Archive & Documentation
 
 - **Pre-Slim Full Research Stack**: Git tag `archive/pre-slim-v1` preserves all prior experimental branches (`suffix_replay.py`, `triage_surrogate.py`, `payloadgen_bridge.py`, `audit_funnel.py`, `matrix_eval.py`, `causal_replay.py`, `MapElitesController`, `MonotonicHillClimbController`, `ContextualThompsonBandit`, 2D Pareto, and backtest scripts).
-- [benchmarks/evidence_tiers_v1/VISUAL_REPORT_ZH.md](benchmarks/evidence_tiers_v1/VISUAL_REPORT_ZH.md) & [EXPERIMENT_ANALYSIS_ZH.md](benchmarks/evidence_tiers_v1/EXPERIMENT_ANALYSIS_ZH.md) — Empirical results on `qwen4-35b-a3b` across `evidence_tiers_v1`.
-- [README_zh.md](README_zh.md) & [doc/](doc/) — Detailed design docs and historical analyses.
-- Branch `experiment-raw-data` — Full exported raw experiment archives.
+- [benchmarks/evidence_tiers_v1/VISUAL_REPORT_ZH.md](benchmarks/evidence_tiers_v1/VISUAL_REPORT_ZH.md) & [EXPERIMENT_ANALYSIS_ZH.md](benchmarks/evidence_tiers_v1/EXPERIMENT_ANALYSIS_ZH.md) — Empirical results on `DeepSeek` (32K thinking) and `qwen4-35b-a3b` (`tju-llm`, non-thinking) across `evidence_tiers_v1`.
+  > **Methodological Note (Cross-Model Variable Confounding)**: The archived `DeepSeek` (frontier-scale thinking model) and `qwen4-35b-a3b` (mid-sized 35B-A3B MoE non-thinking endpoint) runs differ simultaneously in **model family, parameter scale, and reasoning mode**. They represent two heterogeneous auditor configurations and **must not be directly analogized as a controlled thinking vs. non-thinking comparison**; isolating the causal effect of test-time thinking requires same-model thinking-on vs. thinking-off ablations.
+- [README_zh.md](README_zh.md) & [doc/](doc/) — Detailed Chinese documentation, design specs, and historical analyses.
+- Branch `experiment-raw-data` — Full exported raw experiment archives under `raw-experiments/` (including all `20261217_etv1_*` DeepSeek runs and `20261218_etv1_tju_*` `qwen4-35b-a3b` runs).
