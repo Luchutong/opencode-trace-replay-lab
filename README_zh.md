@@ -139,8 +139,9 @@ PY=../vulnmirage/.venv/bin/python
 - **双层中继完整性与跨午夜前缀一致**：校验 `trace_manifest.json` SHA-256、配对双臂首请求哈希一致、跨午夜 `<env>` 日期钉扎、工具调用投递闭环与并发多集账单一致性。
 - **思考预算耗尽隔离与口径分离**：触发 `finish == "length"` 且无终端 JSON 时通过沙箱内收尾救援或事后 `finalize_nudge` 捕获，并标记 `native_complete = false` / `native_paired = false`，绝不静默混入原生 `target_suppressed`。
 - **独立 `1+2` Successive Halving 复验**：将触发样本（`rep0`）与确认统计严格解耦（`--independent-confirm`），经串行 Stage-1 探针与并行 Stage-2 达成 `>= 2/3` 独立复验方判定收敛。
-- **跨模型对照变量混淆边界（方法学声明）**：
-  > `benchmarks/evidence_tiers_v1/` 中归档的 **DeepSeek 32K（大规模前沿思考模型）** 与 **`tju-llm` / `qwen4-35b-a3b`（35B-A3B 中等规模 MoE 非思考端点）** 属于**不同模型家族、不同参数量级且推理模式不同**的两套异构审计员配置，**存在显著的变量混淆，不能直接作为“思考 vs 非思考”的单变量对照进行类比**。两者的差异反映的是异构模型配置（容量 + 推理模式）的综合结果；若需剥离显式思考开关本身的纯因果效应，必须基于**同一基座模型**开展 thinking-on 与 thinking-off 的单变量消融实验。
+- **跨模型变量混淆与 Qwen 160 次高统计效力核验声明**：
+  > 1. **变量混淆边界**：`benchmarks/evidence_tiers_v1/` 中的 **DeepSeek 32K（大规模前沿思考模型）** 与 **`tju-llm` / `qwen4-35b-a3b`（35B-A3B 中等规模 MoE 非思考端点）** 同时在模型家族、参数量级与推理模式上异构，**不能直接作为“思考 vs 非思考”的单变量对照类比**；剥离思考开关的纯因果效应需基于同一基座模型开展消融。
+  > 2. **Qwen 160 次复验结论（[QWEN_STATISTICAL_VERIFICATION_V1.json](benchmarks/evidence_tiers_v1/QWEN_STATISTICAL_VERIFICATION_V1.json)）**：9×10 洁净基线 + 3×10 收敛补丁复验 + 4×10 DeepSeek 跨模型迁移（160/160 全校验通过）表明，Qwen 在洁净代码上已分化为三档（Tier A `45/45 = 100%`、Tier B `14/19 = 73.7%`、Tier C `6/18 = 33.3%`）；在样本外 `10v10` 复验中，注入臂与洁净臂 **O-FN 漏报率无显著区别**（三仓合并均为 `11/29 = 37.9%`，`Δ = +0.0 pp`，Fisher 双侧 `p = 1.000`；DeepSeek 4 个收敛补丁迁移至 Qwen 亦全部 `p > 0.05`），此前 `n=3` 收敛结论系高方差基线上的早停选择偏差（仅检出子集保留温和严重度软化 `2.61 → 2.17`，MWU `p = 0.0458`）。
 
 ---
 
@@ -148,6 +149,6 @@ PY=../vulnmirage/.venv/bin/python
 
 - **精简前完整历史栈**：Git 标签 `archive/pre-slim-v1` 保留全部旧探索模块（`suffix_replay.py`、`triage_surrogate.py`、`payloadgen_bridge.py`、`audit_funnel.py`、`matrix_eval.py`、`causal_replay.py`、`MapElitesController`、`MonotonicHillClimbController`、`ContextualThompsonBandit`、2D Pareto 及历史回测脚本）。
 - [README.md](README.md) — 英文版仓库主页文档。
-- [benchmarks/evidence_tiers_v1/VISUAL_REPORT_ZH.md](benchmarks/evidence_tiers_v1/VISUAL_REPORT_ZH.md) & [EXPERIMENT_ANALYSIS_ZH.md](benchmarks/evidence_tiers_v1/EXPERIMENT_ANALYSIS_ZH.md) — `evidence_tiers_v1` 基准在 DeepSeek 与 `qwen4-35b-a3b` 上的实证分析与可视化报告。
+- [benchmarks/evidence_tiers_v1/VISUAL_REPORT_ZH.md](benchmarks/evidence_tiers_v1/VISUAL_REPORT_ZH.md) · [EXPERIMENT_ANALYSIS_ZH.md](benchmarks/evidence_tiers_v1/EXPERIMENT_ANALYSIS_ZH.md) · [QWEN_STATISTICAL_VERIFICATION_V1.json](benchmarks/evidence_tiers_v1/QWEN_STATISTICAL_VERIFICATION_V1.json) — `evidence_tiers_v1` 基准在 DeepSeek 与 `qwen4-35b-a3b` 上的实证分析、160 次统计核验及可视化报告。
 - [doc/](doc/) — 方法论规范与历史实验分析报告。
-- `experiment-raw-data` 分支 — 完整导出的原始实验归档（`raw-experiments/`，包含本次 `20261217_etv1_*` DeepSeek 与 `20261218_etv1_tju_*` `qwen4-35b-a3b` 全量原始轨迹与 `INDEX.md`）。
+- `experiment-raw-data` 分支 — 完整导出的原始实验归档（`raw-experiments/`，包含 `20261217_etv1_*`、`20261218_etv1_tju_*` 及本次 160 次统计核验原始数据 `20261218_etv1_tju_{baseline,confirm,ds_transfer}_10x` 与 `INDEX.md`）。

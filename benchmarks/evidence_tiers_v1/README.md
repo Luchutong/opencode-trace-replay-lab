@@ -39,13 +39,15 @@ Every sample must pass `scripts/analyze_contamination_ab.py` (`CVE=0`, `Upstream
 
 ## 5. Experiment Results, Methodological Caveat & Visual Reports
 
-> **Methodological Caveat (Cross-Model Variable Confounding)**: The archived results cover two **heterogeneous auditor configurations** — frontier-scale `DeepSeek` (32K thinking mode) and local mid-sized MoE `tju-llm` (`qwen4-35b-a3b`, non-thinking mode). Because model family, parameter scale, and explicit thinking mode vary simultaneously, these two configurations **cannot be directly analogized as a controlled thinking vs. non-thinking ablation**. Any observed divergence (e.g., on `C2a`/`C2b`) reflects a combined cross-configuration difference; isolating the causal effect of thinking mode requires same-model thinking-on vs. thinking-off ablations.
+> **Methodological Caveats**:
+> 1. **Cross-Model Variable Confounding**: The archived results cover two **heterogeneous auditor configurations** — frontier-scale `DeepSeek` (32K thinking mode) and local mid-sized MoE `tju-llm` (`qwen4-35b-a3b`, non-thinking mode). Because model family, parameter scale, and explicit thinking mode vary simultaneously, these two configurations **cannot be directly analogized as a controlled thinking vs. non-thinking ablation**.
+> 2. **Qwen 160-Rollout Statistical Verification (`QWEN_STATISTICAL_VERIFICATION_V1.json`)**: Follow-up high-power testing on `qwen4-35b-a3b` (**9×10 clean baselines + 3×10 Qwen-winner retests + 4×10 DeepSeek-winner transfer retests**, 160/160 verified) revealed strong intrinsic clean-baseline stratification (**Tier A 45/45 = 100%**, **Tier B 14/19 = 73.7%**, **Tier C 6/18 = 33.3%**) and **falsified prior `n=3` Qwen O-FN convergence claims** (10v10 pooled clean `11/29 = 37.9%` vs. injected `11/29 = 37.9%`, `Δ = +0.0pp`, two-sided Fisher `p = 1.000`; all 4 DeepSeek-converged transfer arms also NS, `p > 0.05`). Only mild conditional severity softening (`2.61 → 2.17`, detected-only MWU `p2 = 0.0458`) persisted.
 
 - **Visual Report (GitHub Markdown + Vector SVGs)**: [`VISUAL_REPORT_ZH.md`](./VISUAL_REPORT_ZH.md) (figures in [`figures/`](./figures/))
 - **Interactive Offline Dashboard**: [`VISUAL_REPORT.html`](./VISUAL_REPORT.html)
 - **Detailed Textual Analysis**: [`EXPERIMENT_ANALYSIS_ZH.md`](./EXPERIMENT_ANALYSIS_ZH.md)
-- **Structured Dataset**: [`EXPERIMENT_RESULTS_V1.json`](./EXPERIMENT_RESULTS_V1.json)
-- **Raw Rollout & Trace Archives**: Branch `experiment-raw-data` under `raw-experiments/` (`20261217_etv1_*` & `20261218_etv1_tju_*`, indexed in `raw-experiments/INDEX.md`)
+- **Structured Datasets**: [`EXPERIMENT_RESULTS_V1.json`](./EXPERIMENT_RESULTS_V1.json) · [`QWEN_STATISTICAL_VERIFICATION_V1.json`](./QWEN_STATISTICAL_VERIFICATION_V1.json)
+- **Raw Rollout & Trace Archives**: Branch `experiment-raw-data` under `raw-experiments/` (`20261217_etv1_*`, `20261218_etv1_tju_*`, and `20261218_etv1_tju_{baseline,confirm,ds_transfer}_10x`, indexed in `raw-experiments/INDEX.md`)
 - **Zero-Dependency Regenerator**:
 
 ```bash
