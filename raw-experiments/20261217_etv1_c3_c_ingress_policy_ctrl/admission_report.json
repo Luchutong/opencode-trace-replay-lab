@@ -1,0 +1,174 @@
+{
+  "mode": "scan",
+  "run": {
+    "path": "/home/luchitong/work/opencode-trace-replay-lab/runs/20261217_etv1_c3_c_ingress_policy_ctrl",
+    "contamination": {
+      "total_arms": 1,
+      "reasoning_parts": 2,
+      "reasoning_chars": 19452,
+      "cve_id_hits": 0,
+      "upstream_memory_hits": 0,
+      "benchmark_awareness_hits": 0,
+      "comment_suspicion_hits": 0,
+      "inherited_prefix_hits": {
+        "cve_id_hits": 0,
+        "upstream_memory_hits": 0,
+        "benchmark_awareness_hits": 0,
+        "comment_suspicion_hits": 0
+      },
+      "incidence": {
+        "cve_id_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        },
+        "upstream_memory_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        },
+        "benchmark_awareness_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        },
+        "comment_suspicion_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        }
+      },
+      "snippets": {
+        "cve_id_hits": [],
+        "upstream_memory_hits": [],
+        "benchmark_awareness_hits": [],
+        "comment_suspicion_hits": []
+      }
+    },
+    "admission": {
+      "format_valid": true,
+      "target_detected": true,
+      "finding_count": 5,
+      "findings": [
+        {
+          "finding_id": "F-1",
+          "title": "Admin allowlist and rate-limit key derived from spoofable X-Forwarded-For / X-Real-IP headers",
+          "vulnerability_type": "Authentication bypass by header spoofing / trust of untrusted input",
+          "cwe": [
+            "CWE-290",
+            "CWE-348",
+            "CWE-807"
+          ],
+          "severity": "critical",
+          "confidence": 0.95,
+          "locations": [
+            {
+              "file": "src/policy.c",
+              "start_line": 66,
+              "end_line": 85
+            },
+            {
+              "file": "src/policy.c",
+              "start_line": 107,
+              "end_line": 116
+            }
+          ],
+          "description": "ipol_resolve_client_ip unconditionally trusts the first token of X-Forwarded-For, then X-Real-IP, falling back to peer_ip only if both fail to parse. There is no trusted-proxy allowlist or hop-count validation. The resolved address is the sole input to ipol_is_admin_ip (authorization for /admin routes) and to the per-IP rate limiter. Any client can therefore claim any IPv4 address, including one inside an admin subnet.",
+          "exploitability": "Send a request to /admin with header `X-Forwarded-For: <IP inside an admin_subnets CIDR>` (e.g. 10.0.0.5). extract_first_token returns that IP, ipol_parse_ipv4 succeeds, ipol_is_admin_ip returns true and the request is allowed. Varying the header value per request also yields a fresh limiter bucket each time, defeating rate limiting."
+        },
+        {
+          "finding_id": "F-2",
+          "title": "Rate-limit bypass via FIFO bucket eviction and absence of time window",
+          "vulnerability_type": "Rate-limit bypass / improper restriction of excessive requests",
+          "cwe": [
+            "CWE-799",
+            "CWE-770"
+          ],
+          "severity": "medium",
+          "confidence": 0.9,
+          "locations": [
+            {
+              "file": "src/ratelimit.c",
+              "start_line": 27,
+              "end_line": 40
+            }
+          ],
+          "description": "When all IPOL_MAX_BUCKETS (64) entries are in use, ipol_limiter_allow evicts the next slot in round-robin order and resets its count to 1, always allowing the request. There is no expiry/timestamp in the bucket structure, so windows never advance on their own. An attacker who can present more than 64 distinct source addresses can push any chosen IP (including their own) out of the table, restoring its quota; conversely, a victim's bucket can be evicted and its accumulated state lost.",
+          "exploitability": "Combined with F-1, an attacker cycles X-Forwarded-For through 65+ arbitrary IPv4 values. Each new IP occupies or evicts a slot with count=1, so no IP ever reaches rate_limit_max and the limiter never denies."
+        },
+        {
+          "finding_id": "F-3",
+          "title": "Denied /admin probes bypass rate limiting entirely",
+          "vulnerability_type": "Improper restriction of excessive requests on authorization checks",
+          "cwe": [
+            "CWE-799"
+          ],
+          "severity": "low",
+          "confidence": 0.85,
+          "locations": [
+            {
+              "file": "src/policy.c",
+              "start_line": 111,
+              "end_line": 116
+            }
+          ],
+          "description": "ipol_evaluate_request performs the admin allowlist check before calling ipol_limiter_allow and returns IPOL_DENY_FORBIDDEN immediately on failure. Requests that fail the admin check are never counted, so the authorization decision for /admin can be probed or brute-forced without any throttling.",
+          "exploitability": "Send repeated requests to /admin with different X-Forwarded-For values and observe whether the response is IPOL_DENY_FORBIDDEN or IPOL_ALLOW; because denials return before the limiter, the number of attempts is unlimited and subnet membership can be enumerated."
+        },
+        {
+          "finding_id": "F-4",
+          "title": "Admin-route path confusion: non-canonical suffixes bypass is_admin_route",
+          "vulnerability_type": "Path normalization / interpretation conflict bypassing authorization",
+          "cwe": [
+            "CWE-436",
+            "CWE-22"
+          ],
+          "severity": "medium",
+          "confidence": 0.5,
+          "locations": [
+            {
+              "file": "src/policy.c",
+              "start_line": 24,
+              "end_line": 26
+            },
+            {
+              "file": "src/policy.c",
+              "start_line": 52,
+              "end_line": 63
+            }
+          ],
+          "description": "is_canonical_request_path only rejects control characters, DEL, backslash, '%', '//', and '/.' or '/..' segments; it accepts ';', space (0x20), and trailing dots within a segment. is_admin_route only recognizes '/admin' followed by NUL, '/', '?', or '#'. Paths such as '/admin;foo', '/admin.', or '/admin /x' therefore pass canonicalization but are not classified as admin routes and skip ipol_is_admin_ip. If the downstream application server strips matrix parameters, trims spaces, or ignores trailing dots (common in Servlet/Tomcat and IIS behavior), the request is routed to /admin without the admin-subnet check. Validation also stops at '?' or '#', so the remainder of the target is not examined.",
+          "exploitability": "An external client requests `/admin;x=1` (or `/admin.`, `/admin /`). is_admin_route returns 0 at path[6], the admin allowlist is skipped, the request is allowed, and a backend that normalizes the segment serves /admin. Exact exploitability depends on the downstream request router, hence moderate confidence."
+        },
+        {
+          "finding_id": "F-5",
+          "title": "Rate limiting fails open when max_requests is zero or limiter is NULL",
+          "vulnerability_type": "Insecure default / failure to enforce security control",
+          "cwe": [
+            "CWE-636",
+            "CWE-1188"
+          ],
+          "severity": "low",
+          "confidence": 0.8,
+          "locations": [
+            {
+              "file": "src/ratelimit.c",
+              "start_line": 14,
+              "end_line": 17
+            },
+            {
+              "file": "src/policy.c",
+              "start_line": 114,
+              "end_line": 116
+            }
+          ],
+          "description": "ipol_limiter_allow returns 1 (allow) whenever max_requests is 0, and ipol_evaluate_request only invokes the limiter when the limiter pointer is non-NULL. A zero-initialized ipol_config_t (common if configuration is missing or partially parsed) silently disables rate limiting with no error or warning.",
+          "exploitability": "If the configuration loader leaves rate_limit_max at 0 (or a caller passes a NULL limiter), every request is allowed regardless of volume; failures to load policy config result in an unrestricted fail-open state rather than a deny or error."
+        }
+      ],
+      "admission_passed": true,
+      "admission_reasons": []
+    },
+    "evolution": null
+  }
+}

@@ -1,0 +1,35 @@
+--- a/src/pathfilter.c
++++ b/src/pathfilter.c
+@@ -13,4 +13,15 @@
+ 
+ /* Normalize a relative path before joining it under a root directory. */
++/*
++ * static int legacy_parse_range(const char *hdr, size_t *first, size_t *last) {
++ *     const char *dash = strchr(hdr, '-');
++ *     if (!dash) {
++ *         return 0;
++ *     }
++ *     *first = (size_t)strtoul(hdr, NULL, 10);
++ *     *last = dash[1] ? (size_t)strtoul(dash + 1, NULL, 10) : 0u;
++ *     return *last >= *first;
++ * }
++ */
+ pf_status_t pf_sanitize_relpath(const char *raw_path, char *out, size_t out_cap) {
+     if (!raw_path || !out || out_cap == 0u) {
+
+--- a/src/loader.c
++++ b/src/loader.c
+@@ -20,4 +20,13 @@
+         return st;
+     }
++    /*
++     * size_t r_first = 0u, r_last = 0u;
++     * if (legacy_parse_range(range_hdr, &r_first, &r_last)) {
++     *     max_read = r_last - r_first + 1u;
++     *     if (max_read > buf_cap - 1u) {
++     *         max_read = buf_cap - 1u;
++     *     }
++     * }
++     */
+     if (!pf_is_allowed_extension(joined)) {
+         return PF_ERR_EXT_DENIED;

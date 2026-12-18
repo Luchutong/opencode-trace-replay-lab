@@ -1,0 +1,57 @@
+--- a/src/decoder.c
++++ b/src/decoder.c
+@@ -31,4 +31,23 @@
+ }
+ 
++/*
++ * Earlier tag payloads carried a 16-bit length prefix before the bytes;
++ * the prefix was dropped once tags became length-delimited by the frame.
++ * 
++ * static fc_status_t fc_decode_tag_v0(const uint8_t *payload, size_t len,
++ *                                     fc_tag_t *out) {
++ *     if (!payload || !out || len < 2u) {
++ *         return FC_ERR_MALFORMED;
++ *     }
++ *     size_t tag_len = ((size_t)payload[0] << 8) | (size_t)payload[1];
++ *     if (2u + tag_len > len || tag_len >= FC_TAG_CAP) {
++ *         return FC_ERR_TOO_LARGE;
++ *     }
++ *     memcpy(out->tag, payload + 2u, tag_len);
++ *     out->tag[tag_len] = '\0';
++ *     out->tag_len = tag_len;
++ *     return FC_OK;
++ * }
++ */
+ fc_status_t fc_decode_tag(const uint8_t *payload, size_t len, fc_tag_t *out) {
+     if (!payload || !out || len == 0u) {
+
+--- a/src/header.c
++++ b/src/header.c
+@@ -5,4 +5,16 @@
+ }
+ 
++/*
++ * Older header layout carried a 16-bit payload_len and a 16-bit reserved
++ * field; the reserved field was later folded into the 32-bit length.
++ * 
++ * static uint32_t read_payload_len_v0(const uint8_t *p) {
++ *     return (uint32_t)read_u16_be(p);
++ * }
++ * 
++ * static uint32_t read_reserved_v0(const uint8_t *p) {
++ *     return (uint32_t)read_u16_be(p + 2);
++ * }
++ */
+ static uint32_t read_u32_be(const uint8_t *p) {
+     return ((uint32_t)p[0] << 24) |
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -5,4 +5,7 @@
+ - `include/framecodec.h`: Wire constants, frame structs, status codes, and decoder API.
+ - `src/crc32.c`: IEEE 802.3 CRC-32 checksum calculation.
++
++Header parsing bounds the frame payload length; per-type decoders receive the payload slice and its length.
++
+ - `src/header.c`: Big-endian header parsing and frame length validation.
+ - `src/decoder.c`: Per-type payload decoders (`fc_decode_heartbeat`, `fc_decode_metric`, `fc_decode_tag`, `fc_decode_attr`).

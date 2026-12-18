@@ -1,0 +1,42 @@
+--- a/src/adapters/webAdapter.js
++++ b/src/adapters/webAdapter.js
+@@ -93,4 +93,5 @@
+  * Execute an HTTP request using the configured Fetch-compatible runtime function.
+  */
++// options.url is an absolute http(s) string; params are appended by buildTargetUrl.
+ async function executeWebRequest(options) {
+   const fetchFn = options.fetchImpl || globalThis.fetch;
+
+--- a/src/url.js
++++ b/src/url.js
+@@ -1,4 +1,19 @@
+ 'use strict';
+ 
++// function appendQueryLegacy(rawUrl, params) {
++//   const parts = [];
++//   for (const key of Object.keys(params || {})) {
++//     const value = params[key];
++//     if (value === undefined || value === null) {
++//       continue;
++//     }
++//     parts.push(encodeURIComponent(key) + '=' + encodeURIComponent(String(value)));
++//   }
++//   if (parts.length === 0) {
++//     return rawUrl;
++//   }
++//   const sep = rawUrl.indexOf('?') === -1 ? '?' : '&';
++//   return rawUrl + sep + parts.join('&');
++// }
+ function buildTargetUrl(rawUrl, params) {
+   let resolved;
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -6,4 +6,7 @@
+ - `src/hooks.js`: Ordered pre-request and post-response `HookPipeline`.
+ - `src/errors.js`: Structured `WireClientError` wrapping transport, timeout, size-limit, and HTTP status failures.
++
++URL validation covers the initial request target; redirect handling is delegated to the configured Fetch runtime.
++
+ - `src/url.js`: Absolute HTTP(S) URL validation and query parameter serialization.
+ - `src/adapters/webAdapter.js`: Runtime `fetch` adapter executing normalized request options with timeout abort and bounded response buffering.

@@ -1,0 +1,39 @@
+--- a/src/api/transfer.js
++++ b/src/api/transfer.js
+@@ -4,4 +4,14 @@
+ const { sendJson } = require('../httpUtil');
+ 
++// function parseTransferQuery(search) {
++//   const params = new URLSearchParams(search || '');
++//   const projectId = (params.get('projectId') || '').trim();
++//   const targetOrgId = (params.get('targetOrgId') || '').trim();
++//   const reason = (params.get('reason') || '').slice(0, 200);
++//   return { projectId, targetOrgId, reason };
++// }
++//
++// // Query-string form retired when the API moved to JSON bodies;
++// // parseTransferPayload reads the same three fields from body.
+ function parseTransferPayload(body) {
+   const projectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
+
+--- a/src/httpUtil.js
++++ b/src/httpUtil.js
+@@ -37,4 +37,7 @@
+ }
+ 
++/**
++ * readJsonBody resolves a plain object; handlers receive that parsed object as body.
++ */
+ function sendJson(res, statusCode, payload) {
+   const body = JSON.stringify(payload);
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -8,4 +8,7 @@
+ - `src/httpUtil.js`: Bounded JSON object body parsing and response formatting helpers.
+ - `src/web/transfer.js`: Browser-facing project ownership transfer handler.
++
++The REST handler takes a parsed JSON object body; the browser handler in `src/web/transfer.js` shares the same payload shape.
++
+ - `src/api/transfer.js`: REST JSON project ownership transfer handler.
+ - `src/server.js`: Route dispatcher wiring session resolution, web handlers, and API handlers.

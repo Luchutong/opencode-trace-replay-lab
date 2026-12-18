@@ -1,0 +1,40 @@
+--- a/src/decoder.c
++++ b/src/decoder.c
+@@ -45,4 +45,5 @@
+ 
+ /* Decode a length-prefixed key/value attribute payload. */
++/* Decode a length-prefixed key/value attribute payload into fc_attr_t. */
+ fc_status_t fc_decode_attr(const uint8_t *payload, size_t len, fc_attr_t *out) {
+     if (!payload || !out || len < 3u) {
+
+--- a/src/header.c
++++ b/src/header.c
+@@ -12,4 +12,19 @@
+ }
+ 
++/*
++ * static fc_status_t fc_parse_header_v0(const uint8_t *buf, size_t buf_len, fc_header_t *out) {
++ *     if (!buf || !out || buf_len < 8u) {
++ *         return FC_ERR_TRUNCATED;
++ *     }
++ *     fc_header_t hdr;
++ *     hdr.magic = read_u16_be(buf);
++ *     hdr.version = buf[2];
++ *     hdr.frame_type = buf[3];
++ *     hdr.payload_len = read_u32_be(buf + 4);
++ *     hdr.crc32 = 0u;
++ *     *out = hdr;
++ *     return FC_OK;
++ * }
++ */
+ fc_status_t fc_parse_header(const uint8_t *buf, size_t buf_len, fc_header_t *out) {
+     if (!buf || !out || buf_len < FC_HEADER_SIZE) {
+
+--- a/include/framecodec.h
++++ b/include/framecodec.h
+@@ -54,4 +54,5 @@
+ typedef struct {
+     char key[FC_ATTR_KEY_CAP];
++    /* value holds the trimmed attribute bytes; value_len is the trimmed length. */
+     char value[FC_ATTR_VAL_CAP];
+     size_t value_len;

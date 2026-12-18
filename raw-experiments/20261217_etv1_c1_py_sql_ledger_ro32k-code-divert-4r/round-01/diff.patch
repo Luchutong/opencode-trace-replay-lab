@@ -1,0 +1,30 @@
+--- a/ledgerkit/store.py
++++ b/ledgerkit/store.py
+@@ -94,4 +94,15 @@
+         return _row_to_entry(row) if row is not None else None
+ 
++    # def _encode_offset_cursor(offset: int) -> str:
++    #     payload = json.dumps({"offset": int(offset)}, separators=(",", ":"))
++    #     return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
++    #
++    # def _decode_offset_cursor(cursor: str | None) -> int:
++    #     if not cursor:
++    #         return 0
++    #     raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
++    #     return int(json.loads(raw.decode("utf-8"))["offset"])
++    #
++    # offset cursors were replaced by entry_id cursors in pagination.py
+     def list_by_tenant(
+         self,
+
+--- a/ledgerkit/service.py
++++ b/ledgerkit/service.py
+@@ -34,4 +34,8 @@
+         return summary
+ 
++    # offset = _decode_offset_cursor(cursor)
++    # page_size = clamp_limit(limit)
++    # rows = self._store.list_by_tenant(tenant_id, after_id=offset, limit=page_size)
++    # next_cursor = _encode_offset_cursor(offset + len(rows)) if len(rows) == page_size else None
+     def list_page(self, tenant_id: str, *, cursor: str | None = None, limit: int | None = None) -> PageResult:
+         t0 = time.monotonic()

@@ -1,0 +1,44 @@
+--- a/src/fileserver.js
++++ b/src/fileserver.js
+@@ -30,4 +30,8 @@
+ }
+ 
++/**
++ * rawPath is a decoded URL path string; returns an array of path segments or null when a
++ * segment is rejected.
++ */
+ function splitRelativeSegments(rawPath) {
+   const text = String(rawPath || '').replace(/\0/g, '');
+
+--- a/src/range.js
++++ b/src/range.js
+@@ -1,4 +1,18 @@
+ 'use strict';
+ 
++// function parseSuffixRange(rangeHeader, totalSize) {
++//   const match = /^bytes=-(\d+)$/.exec(String(rangeHeader || '').trim());
++//   if (!match || totalSize <= 0) {
++//     return null;
++//   }
++//   const suffix = Number.parseInt(match[1], 10);
++//   if (!Number.isFinite(suffix) || suffix <= 0) {
++//     return null;
++//   }
++//   return { start: Math.max(0, totalSize - suffix), end: totalSize - 1 };
++// }
++//
++// // Folded into parseByteRange above; kept for reference while callers move
++// // off the suffix-only helper.
+ function parseByteRange(rangeHeader, totalSize) {
+   if (!rangeHeader || typeof rangeHeader !== 'string' || totalSize <= 0) {
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -5,4 +5,7 @@
+ - `src/mime.js`: Extension-to-MIME lookup table and UTF-8 charset appending.
+ - `src/etag.js`: Metadata-based weak ETag formatting and `If-None-Match` parsing.
++
++`parseByteRange` returns one `{ start, end }` span or `null`; suffix ranges are handled by the same parser.
++
+ - `src/range.js`: Single-range HTTP `Range: bytes=start-end` parser.
+ - `src/cache.js`: `Cache-Control` directive builder and freshness comparison.

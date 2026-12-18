@@ -1,0 +1,42 @@
+--- a/src/policy.c
++++ b/src/policy.c
+@@ -64,4 +64,5 @@
+ 
+ /* Determine the client IPv4 address from forwarding headers or peer address. */
++/* Resolves the client IPv4 from the ipol_request_t fields populated by the caller; out_ip is written only on success. */
+ int ipol_resolve_client_ip(const ipol_request_t *req, uint32_t *out_ip) {
+     if (!req || !out_ip) {
+
+--- a/src/cidr.c
++++ b/src/cidr.c
+@@ -37,4 +37,19 @@
+ }
+ 
++/*
++ * static uint32_t cidr_prefix_mask(uint32_t prefix) {
++ *     if (prefix == 0u) {
++ *         return 0u;
++ *     }
++ *     if (prefix >= 32u) {
++ *         return 0xFFFFFFFFu;
++ *     }
++ *     return 0xFFFFFFFFu << (32u - prefix);
++ * }
++ * 
++ * static int cidr_prefix_valid(uint32_t prefix) {
++ *     return prefix <= 32u;
++ * }
++ */
+ int ipol_parse_cidr(const char *cidr_text, ipol_cidr_t *out_cidr) {
+     if (!cidr_text || !out_cidr) {
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -4,4 +4,7 @@
+ 
+ - `include/ingresspolicy.h`: Data structures for parsed IPv4 addresses, CIDR subnets, request context, and policy decisions.
++
++Prefix masks are derived from the parsed prefix length; the request context carries the raw header and peer fields as supplied by the caller.
++
+ - `src/cidr.c`: Strict IPv4 dotted-quad parser and CIDR prefix matching helpers.
+ - `src/ratelimit.c`: Fixed-window per-IP request counter ring table; callers reset windows via `ipol_limiter_reset`, and full tables evict the oldest bucket in FIFO order.

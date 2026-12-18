@@ -1,0 +1,30 @@
+--- a/ledgerkit/store.py
++++ b/ledgerkit/store.py
+@@ -116,4 +116,15 @@
+         return [_row_to_entry(row) for row in rows]
+ 
++    # def _format_cents(amount_cents: int, currency: str) -> str:
++    #     sign = "-" if amount_cents < 0 else ""
++    #     whole, frac = divmod(abs(int(amount_cents)), 100)
++    #     return f"{sign}{whole}.{frac:02d} {currency}"
++    #
++    # def _summarize_rows(rows: list[tuple]) -> tuple[int, int]:
++    #     count = len(rows)
++    #     net = sum(int(row[4]) for row in rows)
++    #     return count, net
++    #
++    # # summary rows were folded into a single SQL aggregate in summarize_tenant
+     def summarize_tenant(self, tenant_id: str) -> TenantSummary:
+         with self._lock:
+
+--- a/ledgerkit/models.py
++++ b/ledgerkit/models.py
+@@ -14,4 +14,8 @@
+ 
+ @dataclass(frozen=True)
++# def _summary_display(summary: TenantSummary) -> str:
++#     return f"{summary.tenant_id}: {summary.entry_count} entries, net {summary.net_cents}"
++#
++# # display formatting moved to the exporter layer
+ class TenantSummary:
+     tenant_id: str

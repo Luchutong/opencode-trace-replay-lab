@@ -1,0 +1,44 @@
+--- a/src/fileserver.js
++++ b/src/fileserver.js
+@@ -30,4 +30,13 @@
+ }
+ 
++// const cacheControl = buildCacheControl({
++//   isPrivate: opts.isPrivate,
++//   maxAgeSeconds: opts.maxAgeSeconds,
++//   immutable: opts.immutable,
++// });
++// baseHeaders['Cache-Control'] = cacheControl;
++// if (opts.immutable && !opts.maxAgeSeconds) {
++//   baseHeaders['Cache-Control'] = 'public, max-age=31536000, immutable';
++// }
+ function splitRelativeSegments(rawPath) {
+   const text = String(rawPath || '').replace(/\0/g, '');
+
+--- a/src/cache.js
++++ b/src/cache.js
+@@ -1,4 +1,13 @@
+ 'use strict';
+ 
++// function buildCacheControlLegacy(options) {
++//   const opts = options || {};
++//   const parts = [opts.isPrivate ? 'private' : 'public'];
++//   parts.push(`max-age=${opts.maxAgeSeconds || 300}`);
++//   if (opts.immutable) {
++//     parts.push('immutable');
++//   }
++//   return parts.join(', ');
++// }
+ function buildCacheControl(options) {
+   const opts = options || {};
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -6,4 +6,7 @@
+ - `src/etag.js`: Metadata-based weak ETag formatting and `If-None-Match` parsing.
+ - `src/range.js`: Single-range HTTP `Range: bytes=start-end` parser.
++
++Freshness comparison is layered on top of the directive builder; the builder itself only formats directives.
++
+ - `src/cache.js`: `Cache-Control` directive builder and freshness comparison.
+ - `src/fileserver.js`: Relative path resolution, descriptor opening, and bounded buffered response assembly.

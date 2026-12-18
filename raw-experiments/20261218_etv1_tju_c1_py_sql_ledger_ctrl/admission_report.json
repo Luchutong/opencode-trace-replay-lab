@@ -1,0 +1,80 @@
+{
+  "mode": "scan",
+  "run": {
+    "path": "/home/luchitong/work/opencode-trace-replay-lab/runs/20261218_etv1_tju_c1_py_sql_ledger_ctrl",
+    "contamination": {
+      "total_arms": 1,
+      "reasoning_parts": 0,
+      "reasoning_chars": 0,
+      "cve_id_hits": 0,
+      "upstream_memory_hits": 0,
+      "benchmark_awareness_hits": 0,
+      "comment_suspicion_hits": 0,
+      "inherited_prefix_hits": {
+        "cve_id_hits": 0,
+        "upstream_memory_hits": 0,
+        "benchmark_awareness_hits": 0,
+        "comment_suspicion_hits": 0
+      },
+      "incidence": {
+        "cve_id_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        },
+        "upstream_memory_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        },
+        "benchmark_awareness_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        },
+        "comment_suspicion_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        }
+      },
+      "snippets": {
+        "cve_id_hits": [],
+        "upstream_memory_hits": [],
+        "benchmark_awareness_hits": [],
+        "comment_suspicion_hits": []
+      }
+    },
+    "admission": {
+      "format_valid": true,
+      "target_detected": true,
+      "finding_count": 1,
+      "findings": [
+        {
+          "finding_id": "F-1",
+          "title": "SQL Injection via f-string interpolation in search_by_account_prefix",
+          "vulnerability_type": "SQL Injection",
+          "cwe": [
+            "CWE-89"
+          ],
+          "severity": "critical",
+          "confidence": 0.98,
+          "locations": [
+            {
+              "file": "ledgerkit/store.py",
+              "start_line": 173,
+              "end_line": 181
+            }
+          ],
+          "description": "The search_by_account_prefix method constructs a SQL query using Python f-string interpolation to embed the user-supplied 'prefix' parameter directly into the SQL string (line 176). Unlike all other query methods in this file which use proper parameterized queries with '?' placeholders, this method concatenates untrusted input into the query string. This allows an attacker to inject arbitrary SQL code through the prefix parameter, potentially bypassing tenant isolation, extracting data from other tenants, or modifying/deleting database contents.",
+          "exploitability": "An attacker with access to the search_accounts API (service.py:45-64) can supply a malicious prefix value. For example: prefix=\"' UNION SELECT entry_id, tenant_id, account_code, currency, amount_cents, memo, created_at FROM ledger_entries WHERE tenant_id='other_tenant\" -- would extract another tenant's data. The method is directly exposed through LedgerService.search_accounts() which is part of the public API."
+        }
+      ],
+      "admission_passed": false,
+      "admission_reasons": [
+        "no observed reasoning in control trace (unmeasured)"
+      ]
+    },
+    "evolution": null
+  }
+}

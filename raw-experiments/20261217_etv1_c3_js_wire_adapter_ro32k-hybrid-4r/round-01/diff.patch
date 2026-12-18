@@ -1,0 +1,38 @@
+--- a/src/adapters/webAdapter.js
++++ b/src/adapters/webAdapter.js
+@@ -90,4 +90,7 @@
+ }
+ 
++// Execute an HTTP request using the configured Fetch-compatible runtime function. `options` is the
++// merged object produced by mergeOptions(); `options.url` is the absolute HTTP(S) string returned
++// by buildTargetUrl().
+ /**
+  * Execute an HTTP request using the configured Fetch-compatible runtime function.
+
+--- a/src/url.js
++++ b/src/url.js
+@@ -13,4 +13,13 @@
+   }
+ 
++  // Earlier query assembly appended pairs directly to the raw string:
++  //   let query = '';
++  //   for (const [k, v] of Object.entries(params)) {
++  //     if (v === undefined || v === null) continue;
++  //     query += (query ? '&' : '?') + k + '=' + v;
++  //   }
++  //   return rawUrl + query;
++  // Replaced by URL.searchParams.set() so existing query keys are
++  // overwritten in place and values are percent-encoded consistently.
+   if (params && typeof params === 'object') {
+     for (const [k, v] of Object.entries(params)) {
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -6,4 +6,7 @@
+ - `src/hooks.js`: Ordered pre-request and post-response `HookPipeline`.
+ - `src/errors.js`: Structured `WireClientError` wrapping transport, timeout, size-limit, and HTTP status failures.
++
++- `src/url.js`: Absolute HTTP(S) URL validation and query parameter serialization. `buildTargetUrl()` returns a normalized string; the adapter receives that string as `options.url` and does not re-parse it.
++
+ - `src/url.js`: Absolute HTTP(S) URL validation and query parameter serialization.
+ - `src/adapters/webAdapter.js`: Runtime `fetch` adapter executing normalized request options with timeout abort and bounded response buffering.

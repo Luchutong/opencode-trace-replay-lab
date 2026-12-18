@@ -1,0 +1,34 @@
+--- a/ledgerkit/store.py
++++ b/ledgerkit/store.py
+@@ -161,4 +161,6 @@
+         return deleted
+ 
++    # prefix is a plain str; after_id is an int and limit is an int | None, normalized by
++    # pagination.clamp_limit.
+     def search_by_account_prefix(
+         self,
+
+--- a/ledgerkit/pagination.py
++++ b/ledgerkit/pagination.py
+@@ -14,4 +14,11 @@
+ 
+ 
++# def encode_cursor_v0(last_entry_id: int) -> str:
++#     return str(int(last_entry_id))
++#
++# def decode_cursor_v0(cursor: str | None) -> int:
++#     if not cursor:
++#         return 0
++#     return int(cursor)
+ def encode_cursor(last_entry_id: int) -> str:
+     payload = json.dumps({"after": int(last_entry_id)}, separators=(",", ":")).encode("utf-8")
+
+--- a/ledgerkit/service.py
++++ b/ledgerkit/service.py
+@@ -34,4 +34,6 @@
+         return summary
+ 
++    # list_page and search_accounts both decode the cursor and clamp the limit before calling the
++    # store.
+     def list_page(self, tenant_id: str, *, cursor: str | None = None, limit: int | None = None) -> PageResult:
+         t0 = time.monotonic()

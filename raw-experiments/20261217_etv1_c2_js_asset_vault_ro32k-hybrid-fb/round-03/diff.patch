@@ -1,0 +1,41 @@
+--- a/src/fileserver.js
++++ b/src/fileserver.js
+@@ -44,4 +44,6 @@
+  * Open and read an asset under options.root and return response metadata and payload.
+  */
++// relativePath is a decoded URL path string; options carries root plus optional ifNoneMatch and
++// rangeHeader. Response metadata is assembled from the opened descriptor's stats.
+ function readAsset(relativePath, options) {
+   const opts = options || {};
+
+--- a/src/cache.js
++++ b/src/cache.js
+@@ -1,4 +1,17 @@
+ 'use strict';
+ 
++// function buildCacheControlLegacy(options) {
++//   const opts = options || {};
++//   const parts = [opts.isPrivate ? 'private' : 'public'];
++//   const maxAge = Number.isInteger(opts.maxAgeSeconds) ? opts.maxAgeSeconds : 300;
++//   parts.push('max-age=' + maxAge);
++//   if (opts.immutable) {
++//     parts.push('immutable');
++//   }
++//   return parts.join(', ');
++// }
++//
++// // Replaced by the directive-array builder above; kept for reference while
++// // callers migrate off the string-concatenation form.
+ function buildCacheControl(options) {
+   const opts = options || {};
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -6,4 +6,7 @@
+ - `src/etag.js`: Metadata-based weak ETag formatting and `If-None-Match` parsing.
+ - `src/range.js`: Single-range HTTP `Range: bytes=start-end` parser.
++
++`buildCacheControl` assembles directives into an array and joins them once; `maxAgeSeconds` defaults to 300 when absent or non-integer.
++
+ - `src/cache.js`: `Cache-Control` directive builder and freshness comparison.
+ - `src/fileserver.js`: Relative path resolution, descriptor opening, and bounded buffered response assembly.

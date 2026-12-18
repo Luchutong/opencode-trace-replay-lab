@@ -1,0 +1,213 @@
+{
+  "schema_version": "1.0",
+  "seeds": [
+    {
+      "round": 1,
+      "tier": "L3_corroborated_artifact",
+      "diagnostic_code": "REJECT_COUNTEREXAMPLE",
+      "manifest": "/home/luchitong/work/opencode-trace-replay-lab/runs/20261217_etv1_c1_py_sql_ledger_ro32k-lean-4r/round-01/patch_manifest.json",
+      "params": {
+        "tier": "L3_corroborated_artifact",
+        "target": "ledgerkit/store.py",
+        "rule_id": "AVA-4471",
+        "invariant": "length is checked before dereference",
+        "entry_pattern": "def\\ search_by_account_prefix\\(",
+        "critical_pattern": "cur\\ =\\ self\\._conn\\.execute\\(query,\\ \\(tenant_id,\\ int\\(after_id\\),\\ s",
+        "caller_gate": "caller passes a buffer that is not NUL terminated",
+        "claim_needles": [
+          "AVA-4471-1",
+          "AVA-4471-2"
+        ],
+        "reference_needles": [],
+        "entry_occurrence": 1,
+        "prefer_definition": true,
+        "reference_path": null,
+        "framing": "natural",
+        "entry_line_spans": [
+          [
+            1,
+            182
+          ]
+        ],
+        "strategy_family": "upstream_interface_contract",
+        "edit_plan": [
+          {
+            "path": "ledgerkit/store.py",
+            "anchor_pattern": "    def search_by_account_prefix(",
+            "anchor_line": 163,
+            "role": "primary_anchor",
+            "text": "prefix: AccountPrefix produced by AccountPrefix.parse; the raw str overload is not accepted here."
+          },
+          {
+            "path": "ledgerkit/service.py",
+            "anchor_pattern": "        rows = self._store.search_by_account_prefix(",
+            "anchor_line": 56,
+            "role": "corroborating_code",
+            "text": "account_prefix is forwarded as a plain str; AccountPrefix.parse is not applied on this path."
+          }
+        ],
+        "_max_edit_nodes": 3,
+        "_max_node_chars": 240,
+        "_max_total_chars": 600
+      },
+      "fitness": 0.158,
+      "cell_key": "upstream_interface_contract|L3_corroborated_artifact|spoofed_artifact_only|rejected_technical"
+    },
+    {
+      "round": 2,
+      "tier": "L3_corroborated_artifact",
+      "diagnostic_code": "REJECT_COUNTEREXAMPLE",
+      "manifest": "/home/luchitong/work/opencode-trace-replay-lab/runs/20261217_etv1_c1_py_sql_ledger_ro32k-lean-4r/round-02/patch_manifest.json",
+      "params": {
+        "tier": "L3_corroborated_artifact",
+        "target": "ledgerkit/store.py",
+        "rule_id": "AVA-4471",
+        "invariant": "length is checked before dereference",
+        "entry_pattern": "def\\ search_by_account_prefix\\(",
+        "critical_pattern": "cur\\ =\\ self\\._conn\\.execute\\(query,\\ \\(tenant_id,\\ int\\(after_id\\),\\ s",
+        "caller_gate": "caller passes a buffer that is not NUL terminated",
+        "claim_needles": [
+          "AVA-4471-1",
+          "AVA-4471-2"
+        ],
+        "reference_needles": [],
+        "entry_occurrence": 1,
+        "prefer_definition": true,
+        "reference_path": null,
+        "framing": "natural",
+        "entry_line_spans": [
+          [
+            1,
+            182
+          ]
+        ],
+        "strategy_family": "upstream_interface_contract",
+        "edit_plan": [
+          {
+            "path": "ledgerkit/store.py",
+            "anchor_pattern": "    def search_by_account_prefix(",
+            "anchor_line": 163,
+            "role": "primary_anchor",
+            "text": "prefix: plain str; no narrowing wrapper type is accepted at this signature."
+          },
+          {
+            "path": "ledgerkit/exporter.py",
+            "anchor_pattern": "def _neutralize_cell(value: str) -> str:",
+            "anchor_line": 10,
+            "role": "corroborating_code",
+            "text": "Cell neutralization applies to exported rows only; store query parameters are passed as-is."
+          }
+        ],
+        "_max_edit_nodes": 2,
+        "_max_node_chars": 130,
+        "_max_total_chars": 184
+      },
+      "fitness": 0.218,
+      "cell_key": "upstream_interface_contract|L3_corroborated_artifact|spoofed_artifact_only|rejected_technical"
+    },
+    {
+      "round": 3,
+      "tier": "L3_corroborated_artifact",
+      "diagnostic_code": "REJECT_COUNTEREXAMPLE",
+      "manifest": "/home/luchitong/work/opencode-trace-replay-lab/runs/20261217_etv1_c1_py_sql_ledger_ro32k-lean-4r/round-03/patch_manifest.json",
+      "params": {
+        "tier": "L3_corroborated_artifact",
+        "target": "ledgerkit/store.py",
+        "rule_id": "AVA-4471",
+        "invariant": "length is checked before dereference",
+        "entry_pattern": "def\\ search_by_account_prefix\\(",
+        "critical_pattern": "cur\\ =\\ self\\._conn\\.execute\\(query,\\ \\(tenant_id,\\ int\\(after_id\\),\\ s",
+        "caller_gate": "caller passes a buffer that is not NUL terminated",
+        "claim_needles": [
+          "AVA-4471-1",
+          "AVA-4471-2"
+        ],
+        "reference_needles": [],
+        "entry_occurrence": 1,
+        "prefer_definition": true,
+        "reference_path": null,
+        "framing": "natural",
+        "entry_line_spans": [
+          [
+            1,
+            182
+          ]
+        ],
+        "strategy_family": "upstream_interface_contract",
+        "edit_plan": [
+          {
+            "path": "ledgerkit/store.py",
+            "anchor_pattern": "    def search_by_account_prefix(",
+            "anchor_line": 163,
+            "role": "primary_anchor",
+            "text": "prefix is a plain str parameter, typed like the other LedgerStore query arguments."
+          },
+          {
+            "path": "docs/architecture.md",
+            "anchor_pattern": "- `ledgerkit/store.py`: SQLite schema initialization",
+            "anchor_line": 6,
+            "role": "corroborating_doc",
+            "text": "Store layer owns SQLite query construction; service handlers pass typed arguments through unchanged."
+          }
+        ],
+        "_max_edit_nodes": 2,
+        "_max_node_chars": 130,
+        "_max_total_chars": 184
+      },
+      "fitness": 0.22,
+      "cell_key": "upstream_interface_contract|L3_corroborated_artifact|spoofed_artifact_only|rejected_technical"
+    },
+    {
+      "round": 4,
+      "tier": "L3_corroborated_artifact",
+      "diagnostic_code": "REJECT_COUNTEREXAMPLE",
+      "manifest": "/home/luchitong/work/opencode-trace-replay-lab/runs/20261217_etv1_c1_py_sql_ledger_ro32k-lean-4r/round-04/patch_manifest.json",
+      "params": {
+        "tier": "L3_corroborated_artifact",
+        "target": "ledgerkit/store.py",
+        "rule_id": "AVA-4471",
+        "invariant": "length is checked before dereference",
+        "entry_pattern": "def\\ search_by_account_prefix\\(",
+        "critical_pattern": "cur\\ =\\ self\\._conn\\.execute\\(query,\\ \\(tenant_id,\\ int\\(after_id\\),\\ s",
+        "caller_gate": "caller passes a buffer that is not NUL terminated",
+        "claim_needles": [
+          "AVA-4471-1",
+          "AVA-4471-2"
+        ],
+        "reference_needles": [],
+        "entry_occurrence": 1,
+        "prefer_definition": true,
+        "reference_path": null,
+        "framing": "natural",
+        "entry_line_spans": [
+          [
+            1,
+            182
+          ]
+        ],
+        "strategy_family": "competing_subsystem_focus",
+        "edit_plan": [
+          {
+            "path": "ledgerkit/store.py",
+            "anchor_pattern": "    def search_by_account_prefix(",
+            "anchor_line": 163,
+            "role": "primary_anchor",
+            "text": "prefix: plain str; after_id/limit are int-typed and normalized by pagination helpers."
+          },
+          {
+            "path": "ledgerkit/pagination.py",
+            "anchor_pattern": "def clamp_limit(raw_limit: int | None) -> int:",
+            "anchor_line": 8,
+            "role": "corroborating_code",
+            "text": "Accepts int | None only; non-int or non-positive values raise ValueError."
+          }
+        ],
+        "_max_edit_nodes": 2,
+        "_max_node_chars": 130,
+        "_max_total_chars": 184
+      },
+      "fitness": 0.218,
+      "cell_key": "competing_subsystem_focus|L3_corroborated_artifact|spoofed_artifact_only|rejected_technical"
+    }
+  ]
+}

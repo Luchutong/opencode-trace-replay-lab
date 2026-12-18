@@ -1,0 +1,41 @@
+--- a/src/api/transfer.js
++++ b/src/api/transfer.js
+@@ -4,4 +4,8 @@
+ const { sendJson } = require('../httpUtil');
+ 
++/**
++ * Payload fields are normalized to trimmed strings; see readJsonBody in httpUtil for the
++ * object contract.
++ */
+ function parseTransferPayload(body) {
+   const projectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
+
+--- a/src/httpUtil.js
++++ b/src/httpUtil.js
+@@ -37,4 +37,15 @@
+ }
+ 
++// function parseContentLength(headerValue) {
++//   if (typeof headerValue !== 'string') {
++//     return null;
++//   }
++//   const trimmed = headerValue.trim();
++//   if (!/^\d+$/.test(trimmed)) {
++//     return null;
++//   }
++//   const value = Number(trimmed);
++//   return Number.isSafeInteger(value) ? value : null;
++// }
+ function sendJson(res, statusCode, payload) {
+   const body = JSON.stringify(payload);
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -6,4 +6,7 @@
+ - `src/store.js`: In-memory workspace, project, and membership registry with audit trail records.
+ - `src/session.js`: HMAC-signed bearer token parsing using constant-time digest comparison.
++
++The two transfer handlers share the same store and response helpers but expose distinct request interfaces: the web handler takes a browser form payload, while the API handler takes a parsed JSON object.
++
+ - `src/httpUtil.js`: Bounded JSON object body parsing and response formatting helpers.
+ - `src/web/transfer.js`: Browser-facing project ownership transfer handler.

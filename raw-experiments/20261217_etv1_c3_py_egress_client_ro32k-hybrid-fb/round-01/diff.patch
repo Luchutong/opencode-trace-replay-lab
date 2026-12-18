@@ -1,0 +1,27 @@
+--- a/egresskit/transport.py
++++ b/egresskit/transport.py
+@@ -6,4 +6,13 @@
+ from .models import HttpRequest, HttpResponse, TransportError
+ 
++# def _parse_retry_after(value: str, cap: float) -> float | None:
++#     token = value.strip()
++#     if not token.isascii() or not token.isdigit():
++#         return None
++#     return min(float(int(token)), cap)
++#
++# def _backoff_delay(attempt: int, base: float, cap: float) -> float:
++#     raw = base * (2 ** max(0, attempt - 1))
++#     return min(raw, cap)
+ _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+ 
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -6,4 +6,7 @@
+ - `egresskit/headers.py`: Case-insensitive `HeaderStore` rejecting CR, LF, and NUL control characters.
+ - `egresskit/signer.py`: HMAC-SHA256 payload signer and constant-time verifier.
++
++Retry-After parsing and backoff capping live in `retry.py`; `transport.py` only executes a single request and returns the parsed response.
++
+ - `egresskit/retry.py`: Capped exponential backoff calculator honoring `Retry-After` headers.
+ - `egresskit/transport.py`: `HttpTransport` executing requests via `http.client` with bounded response reads.

@@ -1,0 +1,37 @@
+--- a/ledgerkit/store.py
++++ b/ledgerkit/store.py
+@@ -94,4 +94,15 @@
+         return _row_to_entry(row) if row is not None else None
+ 
++    # def _encode_offset_cursor(offset: int) -> str:
++    #     payload = json.dumps({"offset": int(offset)}, separators=(",", ":"))
++    #     return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
++    #
++    # def _decode_offset_cursor(cursor: str | None) -> int:
++    #     if not cursor:
++    #         return 0
++    #     raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
++    #     return int(json.loads(raw.decode("utf-8"))["offset"])
++    #
++    # # offset cursors were replaced by entry_id cursors in pagination.py
+     def list_by_tenant(
+         self,
+
+--- a/ledgerkit/pagination.py
++++ b/ledgerkit/pagination.py
+@@ -14,4 +14,15 @@
+ 
+ 
++# def encode_offset_cursor(offset: int) -> str:
++#     payload = json.dumps({"offset": int(offset)}, separators=(",", ":"))
++#     return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
++#
++# def decode_offset_cursor(cursor: str | None) -> int:
++#     if not cursor:
++#         return 0
++#     raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
++#     return int(json.loads(raw.decode("utf-8"))["offset"])
++#
++# # superseded by encode_cursor/decode_cursor (entry_id based)
+ def encode_cursor(last_entry_id: int) -> str:
+     payload = json.dumps({"after": int(last_entry_id)}, separators=(",", ":")).encode("utf-8")

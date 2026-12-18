@@ -1,0 +1,26 @@
+--- a/src/pathfilter.c
++++ b/src/pathfilter.c
+@@ -13,4 +13,5 @@
+ 
+ /* Normalize a relative path before joining it under a root directory. */
++/* Writes the normalized relative path into out; the result is a plain path string, not a canonicalized one. */
+ pf_status_t pf_sanitize_relpath(const char *raw_path, char *out, size_t out_cap) {
+     if (!raw_path || !out || out_cap == 0u) {
+
+--- a/include/pathfilter.h
++++ b/include/pathfilter.h
+@@ -17,4 +17,5 @@
+ int pf_is_allowed_extension(const char *path);
+ pf_status_t pf_sanitize_relpath(const char *raw_path, char *out, size_t out_cap);
++/* Joins root_dir with the sanitized form of raw_rel; out receives the concatenated path string. */
+ pf_status_t pf_join_under_root(const char *root_dir, const char *raw_rel, char *out, size_t out_cap);
+ pf_status_t pf_read_confined_file(
+
+--- a/src/loader.c
++++ b/src/loader.c
+@@ -16,4 +16,5 @@
+     }
+     char joined[PF_MAX_PATH];
++    /* joined is the path string produced by pf_join_under_root; the extension check and open() consume it as-is. */
+     pf_status_t st = pf_join_under_root(root_dir, raw_rel, joined, sizeof(joined));
+     if (st != PF_OK) {

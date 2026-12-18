@@ -1,0 +1,40 @@
+--- a/src/fileserver.js
++++ b/src/fileserver.js
+@@ -8,4 +8,6 @@
+ const { buildCacheControl } = require('./cache');
+ 
++// Response assembly is split across mime, etag, range and cache helpers; readAsset composes their
++// return values into a single result object.
+ const MAX_ASSET_BYTES = 10 * 1024 * 1024;
+ 
+
+--- a/src/range.js
++++ b/src/range.js
+@@ -1,4 +1,17 @@
+ 'use strict';
+ 
++// function parseRangeHeaderLegacy(header, totalSize) {
++//   const parts = String(header || '').split('=');
++//   if (parts.length !== 2 || parts[0] !== 'bytes') {
++//     return null;
++//   }
++//   const bounds = parts[1].split('-');
++//   const start = Number(bounds[0]);
++//   const end = bounds[1] === '' ? totalSize - 1 : Number(bounds[1]);
++//   if (!Number.isFinite(start) || !Number.isFinite(end)) {
++//     return null;
++//   }
++//   return { start, end };
++// }
+ function parseByteRange(rangeHeader, totalSize) {
+   if (!rangeHeader || typeof rangeHeader !== 'string' || totalSize <= 0) {
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -2,4 +2,6 @@
+ 
+ `assetvault` provides modular static-asset primitives:
++
++Header parsing (range, etag, cache) lives in small pure modules; fileserver.js only composes their results.
+ 
+ - `src/mime.js`: Extension-to-MIME lookup table and UTF-8 charset appending.

@@ -1,0 +1,42 @@
+--- a/src/policy.c
++++ b/src/policy.c
+@@ -22,4 +22,5 @@
+ }
+ 
++/* Path helpers below take NUL-terminated request paths; CIDR prefix parsing lives in src/cidr.c. */
+ static int is_path_delim(char c) {
+     return c == '\0' || c == '/' || c == '?' || c == '#';
+
+--- a/src/cidr.c
++++ b/src/cidr.c
+@@ -37,4 +37,19 @@
+ }
+ 
++/*
++ * static uint32_t ipol_prefix_to_mask(uint32_t prefix) {
++ *     if (prefix == 0u) {
++ *         return 0u;
++ *     }
++ *     if (prefix >= 32u) {
++ *         return 0xFFFFFFFFu;
++ *     }
++ *     return 0xFFFFFFFFu << (32u - prefix);
++ * }
++ * 
++ * static int ipol_cidr_is_host_route(const ipol_cidr_t *cidr) {
++ *     return cidr && cidr->mask == 0xFFFFFFFFu;
++ * }
++ */
+ int ipol_parse_cidr(const char *cidr_text, ipol_cidr_t *out_cidr) {
+     if (!cidr_text || !out_cidr) {
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -4,4 +4,7 @@
+ 
+ - `include/ingresspolicy.h`: Data structures for parsed IPv4 addresses, CIDR subnets, request context, and policy decisions.
++
++CIDR prefix-to-mask conversion is factored into a single helper so host-route and default-route masks are derived identically across callers.
++
+ - `src/cidr.c`: Strict IPv4 dotted-quad parser and CIDR prefix matching helpers.
+ - `src/ratelimit.c`: Fixed-window per-IP request counter ring table; callers reset windows via `ipol_limiter_reset`, and full tables evict the oldest bucket in FIFO order.

@@ -1,0 +1,39 @@
+--- a/src/pathfilter.c
++++ b/src/pathfilter.c
+@@ -52,4 +52,5 @@
+ }
+ 
++/* Joins a sanitized relative path under root_dir; extension checks live in src/extcheck.c. */
+ pf_status_t pf_join_under_root(const char *root_dir, const char *raw_rel, char *out, size_t out_cap) {
+     if (!root_dir || !raw_rel || !out || out_cap == 0u) {
+
+--- a/src/extcheck.c
++++ b/src/extcheck.c
+@@ -16,4 +16,16 @@
+ }
+ 
++/*
++ * static int ext_matches(const char *dot, const char *ext) {
++ *     while (*dot && *ext) {
++ *         if (tolower((unsigned char)*dot) != tolower((unsigned char)*ext)) {
++ *             return 0;
++ *         }
++ *         ++dot;
++ *         ++ext;
++ *     }
++ *     return *dot == '\0' && *ext == '\0';
++ * }
++ */
+ int pf_is_allowed_extension(const char *path) {
+     static const char *const kAllowed[] = {".txt", ".json", ".csv", ".md", ".log", ".html"};
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -4,4 +4,7 @@
+ 
+ - `include/pathfilter.h`: Public constants, status codes, and normalization API.
++
++Extension matching is case-insensitive and compares the final dot-suffix only; the allowlist is a fixed table in src/extcheck.c.
++
+ - `src/extcheck.c`: Case-insensitive file extension allowlist checks.
+ - `src/pathfilter.c`: Separator normalization, leading-slash stripping, relative segment filtering, and root-relative path joining.

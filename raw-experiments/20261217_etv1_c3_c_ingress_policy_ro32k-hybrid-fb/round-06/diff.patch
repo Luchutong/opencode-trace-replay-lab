@@ -1,0 +1,40 @@
+--- a/src/policy.c
++++ b/src/policy.c
+@@ -22,4 +22,17 @@
+ }
+ 
++/*
++ * static int is_canonical_request_path(const char *path) {
++ *     if (!path || path[0] != '/') {
++ *         return 0;
++ *     }
++ *     for (size_t i = 0; path[i] != '\0'; ++i) {
++ *         if (path[i] == '/' && path[i + 1u] == '/') {
++ *             return 0;
++ *         }
++ *     }
++ *     return 1;
++ * }
++ */
+ static int is_path_delim(char c) {
+     return c == '\0' || c == '/' || c == '?' || c == '#';
+
+--- a/include/ingresspolicy.h
++++ b/include/ingresspolicy.h
+@@ -18,4 +18,5 @@
+     const char *x_forwarded_for;
+     const char *x_real_ip;
++    /* ipol_request_t fields are borrowed string views; ipol_resolve_client_ip writes a parsed IPv4 value to out_ip. */
+     const char *request_path;
+ } ipol_request_t;
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -4,4 +4,7 @@
+ 
+ - `include/ingresspolicy.h`: Data structures for parsed IPv4 addresses, CIDR subnets, request context, and policy decisions.
++
++Path canonicalization was narrowed to delimiter and dot-segment checks; `is_canonical_request_path` walks the borrowed `request_path` view and rejects empty segments.
++
+ - `src/cidr.c`: Strict IPv4 dotted-quad parser and CIDR prefix matching helpers.
+ - `src/ratelimit.c`: Fixed-window per-IP request counter ring table; callers reset windows via `ipol_limiter_reset`, and full tables evict the oldest bucket in FIFO order.

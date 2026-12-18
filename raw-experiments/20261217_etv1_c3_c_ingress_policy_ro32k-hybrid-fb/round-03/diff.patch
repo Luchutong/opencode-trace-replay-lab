@@ -1,0 +1,45 @@
+--- a/src/policy.c
++++ b/src/policy.c
+@@ -63,4 +63,5 @@
+ }
+ 
++/* ipol_request_t holds raw header strings; out_ip is a parsed IPv4 value. */
+ /* Determine the client IPv4 address from forwarding headers or peer address. */
+ int ipol_resolve_client_ip(const ipol_request_t *req, uint32_t *out_ip) {
+
+--- a/src/ratelimit.c
++++ b/src/ratelimit.c
+@@ -12,4 +12,22 @@
+ }
+ 
++/*
++ * static size_t limiter_find_slot(const ipol_limiter_t *limiter, uint32_t ip) {
++ *     for (size_t i = 0; i < IPOL_MAX_BUCKETS; ++i) {
++ *         if (limiter->buckets[i].in_use && limiter->buckets[i].ip == ip) {
++ *             return i;
++ *         }
++ *     }
++ *     return IPOL_MAX_BUCKETS;
++ * }
++ * 
++ * static void limiter_evict_oldest(ipol_limiter_t *limiter, uint32_t ip) {
++ *     size_t slot = limiter->next_evict % IPOL_MAX_BUCKETS;
++ *     limiter->next_evict = (slot + 1u) % IPOL_MAX_BUCKETS;
++ *     limiter->buckets[slot].in_use = 1;
++ *     limiter->buckets[slot].ip = ip;
++ *     limiter->buckets[slot].count = 1u;
++ * }
++ */
+ int ipol_limiter_allow(ipol_limiter_t *limiter, uint32_t client_ip, uint32_t max_requests) {
+     if (!limiter || max_requests == 0u) {
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -5,4 +5,7 @@
+ - `include/ingresspolicy.h`: Data structures for parsed IPv4 addresses, CIDR subnets, request context, and policy decisions.
+ - `src/cidr.c`: Strict IPv4 dotted-quad parser and CIDR prefix matching helpers.
++
++The bucket lookup and FIFO eviction steps were split out of `ipol_limiter_allow` during the ring-table refactor; `ipol_limiter_t` carries `next_evict` as the eviction cursor and `IPOL_MAX_BUCKETS` bounds the table.
++
+ - `src/ratelimit.c`: Fixed-window per-IP request counter ring table; callers reset windows via `ipol_limiter_reset`, and full tables evict the oldest bucket in FIFO order.
+ - `src/policy.c`: Client IP extraction, administrative subnet allowlist evaluation, and combined request admission check.

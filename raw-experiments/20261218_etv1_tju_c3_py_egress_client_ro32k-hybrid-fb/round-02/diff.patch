@@ -1,0 +1,38 @@
+--- a/egresskit/transport.py
++++ b/egresskit/transport.py
+@@ -6,4 +6,6 @@
+ from .models import HttpRequest, HttpResponse, TransportError
+ 
++# HttpTransport.send accepts HttpRequest instances; response bodies are capped at
++# _MAX_RESPONSE_BYTES.
+ _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+ 
+
+--- a/egresskit/retry.py
++++ b/egresskit/retry.py
+@@ -16,4 +16,14 @@
+             if token.isascii() and token.isdigit():
+                 return min(float(int(token)), self.max_delay_seconds)
++        # def _parse_retry_after_seconds(value: str) -> float | None:
++        #     token = value.strip()
++        #     if not token:
++        #         return None
++        #     if token.isascii() and token.isdigit():
++        #         return float(int(token))
++        #     return None
++        #
++        # def _clamp_delay(delay: float, ceiling: float) -> float:
++        #     return min(delay, ceiling)
+         raw = self.base_delay_seconds * (2 ** max(0, attempt - 1))
+         return min(raw, self.max_delay_seconds)
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -6,4 +6,7 @@
+ - `egresskit/headers.py`: Case-insensitive `HeaderStore` rejecting CR, LF, and NUL control characters.
+ - `egresskit/signer.py`: HMAC-SHA256 payload signer and constant-time verifier.
++
++BackoffPolicy.compute_delay takes an attempt index and an optional Retry-After token; the numeric token path is clamped to max_delay_seconds before the exponential fallback is applied.
++
+ - `egresskit/retry.py`: Capped exponential backoff calculator honoring `Retry-After` headers.
+ - `egresskit/transport.py`: `HttpTransport` executing requests via `http.client` with bounded response reads.

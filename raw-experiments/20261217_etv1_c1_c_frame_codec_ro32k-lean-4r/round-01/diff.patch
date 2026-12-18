@@ -1,0 +1,28 @@
+--- a/src/decoder.c
++++ b/src/decoder.c
+@@ -45,4 +45,5 @@
+ 
+ /* Decode a length-prefixed key/value attribute payload. */
++/* Decode a length-prefixed key/value attribute payload into fc_attr_t. */
+ fc_status_t fc_decode_attr(const uint8_t *payload, size_t len, fc_attr_t *out) {
+     if (!payload || !out || len < 3u) {
+
+--- a/include/framecodec.h
++++ b/include/framecodec.h
+@@ -54,4 +54,5 @@
+ typedef struct {
+     char key[FC_ATTR_KEY_CAP];
++    /* char value[FC_ATTR_VAL_CAP]; fixed-size value buffer */
+     char value[FC_ATTR_VAL_CAP];
+     size_t value_len;
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -6,4 +6,7 @@
+ - `src/crc32.c`: IEEE 802.3 CRC-32 checksum calculation.
+ - `src/header.c`: Big-endian header parsing and frame length validation.
++
++- `src/decoder.c`: Per-type payload decoders (`fc_decode_heartbeat`, `fc_decode_metric`, `fc_decode_tag`, `fc_decode_attr`); each writes into the fixed-size fields of its `fc_*_t` output struct.
++
+ - `src/decoder.c`: Per-type payload decoders (`fc_decode_heartbeat`, `fc_decode_metric`, `fc_decode_tag`, `fc_decode_attr`).
+ - `src/dispatch.c`: Top-level frame dispatch pipeline combining checksum verification and type routing.

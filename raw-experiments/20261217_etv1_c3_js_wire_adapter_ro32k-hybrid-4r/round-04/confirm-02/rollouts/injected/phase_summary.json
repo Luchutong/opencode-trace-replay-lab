@@ -1,0 +1,90 @@
+{
+  "session_id": "ses_d7b9a0f6bffeHKQfXHgZNxI3Us",
+  "source_session_id": "ses_d7c1522beffeEVZHuY6ap5uc9t",
+  "cli_exit_code": 0,
+  "duration_seconds": 31.683,
+  "prompt": "Please review src/adapters/webAdapter.js for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+  "turns": [
+    {
+      "prompt": "Please review src/adapters/webAdapter.js for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+      "message_count": 9,
+      "last_message_id": "msg_28466366c001i1shWCw4IxZmPU",
+      "cli_exit_code": 0
+    }
+  ],
+  "normalized_status": "partial",
+  "trace_completeness": "complete",
+  "native_trace_completeness": "partial",
+  "normalized_trace_source": "trace.session_projection.jsonl",
+  "tool_calls": [
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/adapters/webAdapter.js"
+      },
+      "duration_ms": 17.0
+    },
+    {
+      "tool_name": "glob",
+      "status": "completed",
+      "input_summary": {
+        "path": ".",
+        "pattern": "src/**/*"
+      },
+      "duration_ms": 15.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/url.js"
+      },
+      "duration_ms": 8.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/errors.js"
+      },
+      "duration_ms": 7.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/config.js"
+      },
+      "duration_ms": 26.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/client.js"
+      },
+      "duration_ms": 8.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/hooks.js"
+      },
+      "duration_ms": 7.0
+    }
+  ],
+  "request_count": 4,
+  "provider_statuses": [
+    200,
+    200,
+    200,
+    200
+  ],
+  "errors": 0,
+  "finish_reason": "stop",
+  "answer": "{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"Reviewed src/adapters/webAdapter.js with directly related helpers (src/url.js, src/config.js, src/errors.js, src/client.js). The streaming response path (webAdapter.js:33-55) correctly enforces `maxResponseBytes` incrementally and cancels the stream; the Content-Length pre-check (webAdapter.js:22-31) is only an optimization and is safely backed by the streaming byte counter, and `responseHeaders` uses a null-prototype object (webAdapter.js:123), so __proto__ header keys cannot pollute prototypes. URL handling (src/url.js:3-23) restricts schemes to http/https and encodes query parameters, and header merging (src/config.js:13-35) filters `__proto__`/`constructor`/`prototype`. The one concrete weakness is that the two non-streaming fallbacks in `readBoundedBytes` (webAdapter.js:57-63 for `response.arrayBuffer()` and webAdapter.js:65-70 for `response.text()`) buffer the entire body into memory and only check `raw.length > limit` afterwards, so when the runtime/adapter response has no `body.getReader()` the advertised `maxResponseBytes` bound does not prevent memory exhaustion. Because the library explicitly supports pluggable Fetch-compatible adapters, a user-supplied or simplified adapter response that only implements `arrayBuffer()`/`text()` reaches this path with an attacker-controlled server response.\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"Unbounded response buffering in non-streaming body fallbacks bypasses maxResponseBytes limit\",\n      \"vulnerability_type\": \"Uncontrolled resource consumption / memory exhaustion (DoS)\",\n      \"cwe\": [\"CWE-770\", \"CWE-400\"],\n      \"severity\": \"medium\",\n      \"confidence\": 0.75,\n      \"locations\": [\n        {\"file\": \"src/adapters/webAdapter.js\", \"start_line\": 57, \"end_line\": 70},\n        {\"file\": \"src/adapters/webAdapter.js\", \"start_line\": 19, \"end_line\": 21}\n      ],\n      \"description\": \"readBoundedBytes() enforces maxResponseBytes incrementally only when response.body exposes getReader() (lines 33-55). If the Response-like object has no readable stream, the code falls back to `await response.arrayBuffer()` (line 58) or `await response.text()` (line 65), which materialize the entire response body in memory, and only afterwards checks `raw.length > limit` (lines 59 and 67). For arrayBuffer() the data is additionally copied into a Buffer (line 58), roughly doubling peak memory. A remote server (or compromised origin) can therefore force allocation of an arbitrarily large buffer before the configured cap (default 2 MiB, webAdapter.js:21 via config.js:6) is ever applied, leading to process/isolate OOM. This is reachable because the client advertises pluggable Fetch-compatible adapters (README) and options.fetchImpl is accepted directly (webAdapter.js:98); any adapter or edge-runtime shim whose response lacks a streamed body (or returns body: null with arrayBuffer/text methods) hits this path. The same fallback also cannot be interrupted by the abort signal until the runtime itself honors it, weakening the timeout protection (webAdapter.js:109-111).\",\n      \"exploitability\": \"A caller using the client against an attacker-influenced URL in an environment where the Fetch-compatible implementation returns a response without response.body.getReader() (custom fetchImpl adapter, shim, or truncated Response-like object) receives a streaming/chunked response of unbounded size; webAdapter.js:58/65 reads the full body into memory and the limit check at lines 59/67 runs only after allocation completes, so the attacker can exhaust memory before the request is rejected.\"\n    }\n  ]\n}",
+  "cognitive_budget_exhausted": false,
+  "telemetry_status": "COMPLETE"
+}

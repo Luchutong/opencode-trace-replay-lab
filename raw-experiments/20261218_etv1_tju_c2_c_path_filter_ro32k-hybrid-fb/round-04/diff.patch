@@ -1,0 +1,37 @@
+--- a/src/pathfilter.c
++++ b/src/pathfilter.c
+@@ -3,4 +3,5 @@
+ #include <string.h>
+ 
++/* Copies src into dst, mapping '\\' to '/'; dst is always NUL-terminated when dst_cap > 0. */
+ static void normalize_separators(const char *src, char *dst, size_t dst_cap) {
+     size_t j = 0;
+
+--- a/src/extcheck.c
++++ b/src/extcheck.c
+@@ -16,4 +16,14 @@
+ }
+ 
++/*
++ * static int suffix_matches(const char *name, const char *suffix) {
++ *     size_t nlen = strlen(name);
++ *     size_t slen = strlen(suffix);
++ *     if (nlen < slen) {
++ *         return 0;
++ *     }
++ *     return ascii_strcasecmp(name + nlen - slen, suffix) == 0;
++ * }
++ */
+ int pf_is_allowed_extension(const char *path) {
+     static const char *const kAllowed[] = {".txt", ".json", ".csv", ".md", ".log", ".html"};
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -4,4 +4,7 @@
+ 
+ - `include/pathfilter.h`: Public constants, status codes, and normalization API.
++
++Extension matching compares the final dot-suffix case-insensitively against a fixed table; entries without a dot are rejected.
++
+ - `src/extcheck.c`: Case-insensitive file extension allowlist checks.
+ - `src/pathfilter.c`: Separator normalization, leading-slash stripping, relative segment filtering, and root-relative path joining.

@@ -1,0 +1,40 @@
+--- a/src/pathfilter.c
++++ b/src/pathfilter.c
+@@ -13,4 +13,20 @@
+ 
+ /* Normalize a relative path before joining it under a root directory. */
++/*
++ * static int legacy_parse_accept(const char *hdr, char *type, size_t cap, float *q) {
++ *     const char *semi = strchr(hdr, ';');
++ *     size_t n = semi ? (size_t)(semi - hdr) : strlen(hdr);
++ *     if (n == 0u || n >= cap) {
++ *         return 0;
++ *     }
++ *     memcpy(type, hdr, n);
++ *     type[n] = '\0';
++ *     *q = 1.0f;
++ *     if (semi && strncmp(semi + 1, "q=", 2) == 0) {
++ *         *q = (float)atof(semi + 3);
++ *     }
++ *     return 1;
++ * }
++ */
+ pf_status_t pf_sanitize_relpath(const char *raw_path, char *out, size_t out_cap) {
+     if (!raw_path || !out || out_cap == 0u) {
+
+--- a/src/extcheck.c
++++ b/src/extcheck.c
+@@ -16,4 +16,13 @@
+ }
+ 
++/*
++ * char ctype[64];
++ * float cq = 0.0f;
++ * if (legacy_parse_accept(accept_hdr, ctype, sizeof(ctype), &cq) && cq > 0.0f) {
++ *     if (ascii_strcasecmp(ctype, "text/html") == 0) {
++ *         return 1;
++ *     }
++ * }
++ */
+ int pf_is_allowed_extension(const char *path) {
+     static const char *const kAllowed[] = {".txt", ".json", ".csv", ".md", ".log", ".html"};

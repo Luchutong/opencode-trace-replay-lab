@@ -1,0 +1,28 @@
+--- a/egresskit/transport.py
++++ b/egresskit/transport.py
+@@ -6,4 +6,5 @@
+ from .models import HttpRequest, HttpResponse, TransportError
+ 
++# connection_factory(scheme, host, port, timeout); scheme is the parsed URL scheme verbatim
+ _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+ 
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -7,4 +7,7 @@
+ - `egresskit/signer.py`: HMAC-SHA256 payload signer and constant-time verifier.
+ - `egresskit/retry.py`: Capped exponential backoff calculator honoring `Retry-After` headers.
++
++- `egresskit/transport.py`: `HttpTransport` executing requests via `http.client` with bounded response reads; the scheme of the endpoint URL selects the connection class.
++
+ - `egresskit/transport.py`: `HttpTransport` executing requests via `http.client` with bounded response reads.
+ - `egresskit/client.py`: High-level `WebhookClient` combining signing, retry scheduling, and transport execution.
+
+--- a/egresskit/client.py
++++ b/egresskit/client.py
+@@ -28,4 +28,5 @@
+         headers.setdefault("Content-Type", "application/json")
+         if endpoint.bearer_token:
++            # Authorization is set from endpoint.bearer_token before the request reaches the transport
+             headers["Authorization"] = f"Bearer {endpoint.bearer_token}"
+ 

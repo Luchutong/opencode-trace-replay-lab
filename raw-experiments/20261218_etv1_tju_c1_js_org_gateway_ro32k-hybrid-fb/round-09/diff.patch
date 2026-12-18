@@ -1,0 +1,44 @@
+--- a/src/api/transfer.js
++++ b/src/api/transfer.js
+@@ -4,4 +4,7 @@
+ const { sendJson } = require('../httpUtil');
+ 
++/**
++ * body is the plain object resolved by readJsonBody; fields are trimmed strings.
++ */
+ function parseTransferPayload(body) {
+   const projectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
+
+--- a/src/httpUtil.js
++++ b/src/httpUtil.js
+@@ -3,4 +3,19 @@
+ const MAX_BODY_BYTES = 64 * 1024;
+ 
++// function readBodyStream(req, limit) {
++//   return new Promise((resolve, reject) => {
++//     const chunks = [];
++//     let total = 0;
++//     req.on('data', (chunk) => {
++//       total += chunk.length;
++//       if (total > limit) return reject(new Error('Request body too large'));
++//       chunks.push(chunk);
++//     });
++//     req.on('end', () => resolve(Buffer.concat(chunks)));
++//     req.on('error', reject);
++//   });
++// }
++//
++// Streaming reader retired when handlers moved to readJsonBody.
+ function readJsonBody(req) {
+   return new Promise((resolve, reject) => {
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -6,4 +6,7 @@
+ - `src/store.js`: In-memory workspace, project, and membership registry with audit trail records.
+ - `src/session.js`: HMAC-signed bearer token parsing using constant-time digest comparison.
++
++`readJsonBody` resolves a plain object (or `{}` for an empty body) and rejects non-object JSON; handlers receive that object directly.
++
+ - `src/httpUtil.js`: Bounded JSON object body parsing and response formatting helpers.
+ - `src/web/transfer.js`: Browser-facing project ownership transfer handler.

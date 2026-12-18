@@ -1,0 +1,36 @@
+--- a/ledgerkit/store.py
++++ b/ledgerkit/store.py
+@@ -161,4 +161,6 @@
+         return deleted
+ 
++    # prefix is a plain str; after_id is an int and limit is an int | None, normalized by
++    # pagination.clamp_limit.
+     def search_by_account_prefix(
+         self,
+
+--- a/ledgerkit/pagination.py
++++ b/ledgerkit/pagination.py
+@@ -14,4 +14,13 @@
+ 
+ 
++# def encode_cursor_v0(last_entry_id: int) -> str:
++#     payload = json.dumps({"after": int(last_entry_id)}).encode("utf-8")
++#     return base64.b64encode(payload).decode("ascii")
++#
++# def decode_cursor_v0(cursor: str | None) -> int:
++#     if not cursor:
++#         return 0
++#     raw = base64.b64decode(cursor.encode("ascii"))
++#     return int(json.loads(raw.decode("utf-8"))["after"])
+ def encode_cursor(last_entry_id: int) -> str:
+     payload = json.dumps({"after": int(last_entry_id)}, separators=(",", ":")).encode("utf-8")
+
+--- a/ledgerkit/models.py
++++ b/ledgerkit/models.py
+@@ -21,4 +21,6 @@
+ 
+ @dataclass(frozen=True)
++# PageResult.items is a tuple of LedgerEntry rows; next_cursor is the token produced by
++# pagination.encode_cursor.
+ class PageResult:
+     items: tuple[LedgerEntry, ...]

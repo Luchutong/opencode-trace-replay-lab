@@ -1,0 +1,38 @@
+--- a/src/decoder.c
++++ b/src/decoder.c
+@@ -45,4 +45,5 @@
+ 
+ /* Decode a length-prefixed key/value attribute payload. */
++/* Decode a length-prefixed key/value attribute payload into fc_attr_t; out->value is a fixed FC_ATTR_VAL_CAP buffer (see framecodec.h). */
+ fc_status_t fc_decode_attr(const uint8_t *payload, size_t len, fc_attr_t *out) {
+     if (!payload || !out || len < 3u) {
+
+--- a/src/dispatch.c
++++ b/src/dispatch.c
+@@ -2,4 +2,16 @@
+ #include <string.h>
+ 
++/*
++ * static uint16_t read_u16_be(const uint8_t *p) {
++ *     return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
++ * }
++ * 
++ * static uint32_t read_u32_be(const uint8_t *p) {
++ *     return ((uint32_t)p[0] << 24) |
++ *            ((uint32_t)p[1] << 16) |
++ *            ((uint32_t)p[2] << 8)  |
++ *            (uint32_t)p[3];
++ * }
++ */
+ fc_status_t fc_dispatch_frame(const uint8_t *wire, size_t wire_len, fc_decoded_frame_t *out) {
+     if (!wire || !out) {
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -7,3 +7,6 @@
+ - `src/header.c`: Big-endian header parsing and frame length validation.
+ - `src/decoder.c`: Per-type payload decoders (`fc_decode_heartbeat`, `fc_decode_metric`, `fc_decode_tag`, `fc_decode_attr`).
++
++The big-endian field readers live in `src/header.c`; `src/dispatch.c` only routes decoded payloads by frame type.
++
+ - `src/dispatch.c`: Top-level frame dispatch pipeline combining checksum verification and type routing.

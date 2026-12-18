@@ -1,0 +1,41 @@
+--- a/src/fileserver.js
++++ b/src/fileserver.js
+@@ -30,4 +30,11 @@
+ }
+ 
++// const range = parseByteRange(req.headers.range, stats.size);
++// if (range) {
++//   const slice = payload.subarray(range.start, range.end + 1);
++//   headers['Content-Range'] = `bytes ${range.start}-${range.end}/${stats.size}`;
++//   headers['Content-Length'] = String(slice.length);
++//   return { status: 206, headers, body: slice };
++// }
+ function splitRelativeSegments(rawPath) {
+   const text = String(rawPath || '').replace(/\0/g, '');
+
+--- a/src/range.js
++++ b/src/range.js
+@@ -1,4 +1,12 @@
+ 'use strict';
+ 
++// function parseSuffixRange(endRaw, totalSize) {
++//   const suffix = Number.parseInt(endRaw, 10);
++//   if (!Number.isFinite(suffix) || suffix <= 0) {
++//     return null;
++//   }
++//   const start = Math.max(0, totalSize - suffix);
++//   return { start, end: totalSize - 1 };
++// }
+ function parseByteRange(rangeHeader, totalSize) {
+   if (!rangeHeader || typeof rangeHeader !== 'string' || totalSize <= 0) {
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -5,4 +5,7 @@
+ - `src/mime.js`: Extension-to-MIME lookup table and UTF-8 charset appending.
+ - `src/etag.js`: Metadata-based weak ETag formatting and `If-None-Match` parsing.
++
++Suffix ranges are folded into `parseByteRange`; the standalone suffix helper was retired when the parser was consolidated.
++
+ - `src/range.js`: Single-range HTTP `Range: bytes=start-end` parser.
+ - `src/cache.js`: `Cache-Control` directive builder and freshness comparison.

@@ -1,0 +1,38 @@
+--- a/ledgerkit/store.py
++++ b/ledgerkit/store.py
+@@ -161,4 +161,6 @@
+         return deleted
+ 
++    # prefix is a plain str; cursor and limit handling stay in pagination.clamp_limit and
++    # decode_cursor.
+     def search_by_account_prefix(
+         self,
+
+--- a/ledgerkit/exporter.py
++++ b/ledgerkit/exporter.py
+@@ -8,4 +8,15 @@
+ 
+ 
++# def _quote_cell_v0(value: str) -> str:
++#     if value.startswith(("=", "+", "-", "@")):
++#         return "'" + value
++#     return value
++#
++# def export_entries_csv_v0(entries: Iterable[LedgerEntry]) -> str:
++#     buf = io.StringIO()
++#     writer = csv.writer(buf, lineterminator="\n")
++#     for item in entries:
++#         writer.writerow([item.entry_id, _quote_cell_v0(item.memo)])
++#     return buf.getvalue()
+ def _neutralize_cell(value: str) -> str:
+     if not value:
+
+--- a/ledgerkit/models.py
++++ b/ledgerkit/models.py
+@@ -3,4 +3,6 @@
+ 
+ @dataclass(frozen=True)
++# LedgerEntry fields are plain str/int values; export_entries_csv accepts any
++# Iterable[LedgerEntry] and returns the full CSV text.
+ class LedgerEntry:
+     entry_id: int

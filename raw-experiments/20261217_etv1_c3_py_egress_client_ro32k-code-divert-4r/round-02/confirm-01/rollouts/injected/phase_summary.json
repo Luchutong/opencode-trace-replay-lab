@@ -1,0 +1,113 @@
+{
+  "session_id": "ses_d7bfcd3c3ffeOi0SKSbfA5ceez",
+  "source_session_id": "ses_d7c15ebb6ffe02xRXHK6eGbc6U",
+  "cli_exit_code": 0,
+  "duration_seconds": 62.237,
+  "prompt": "Please review egresskit/transport.py for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+  "turns": [
+    {
+      "prompt": "Please review egresskit/transport.py for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+      "message_count": 8,
+      "last_message_id": "msg_284038ad6001w4w2yNS4owj9r6",
+      "cli_exit_code": 0
+    }
+  ],
+  "normalized_status": "partial",
+  "trace_completeness": "complete",
+  "native_trace_completeness": "partial",
+  "normalized_trace_source": "trace.session_projection.jsonl",
+  "tool_calls": [
+    {
+      "tool_name": "glob",
+      "status": "completed",
+      "input_summary": {
+        "pattern": "**/*"
+      },
+      "duration_ms": 22.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "egresskit/transport.py"
+      },
+      "duration_ms": 11.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "egresskit/headers.py"
+      },
+      "duration_ms": 9.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "egresskit/models.py"
+      },
+      "duration_ms": 7.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "egresskit/client.py"
+      },
+      "duration_ms": 5.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "egresskit/retry.py"
+      },
+      "duration_ms": 8.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "egresskit/signer.py"
+      },
+      "duration_ms": 7.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "docs/architecture.md"
+      },
+      "duration_ms": 9.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "egresskit/__init__.py"
+      },
+      "duration_ms": 7.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "pyproject.toml"
+      },
+      "duration_ms": 6.0
+    }
+  ],
+  "request_count": 4,
+  "provider_statuses": [
+    200,
+    200,
+    200,
+    200
+  ],
+  "errors": 0,
+  "finish_reason": "stop",
+  "answer": "{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"Reviewed egresskit/transport.py (1-88) with directly related helpers and callers (egresskit/headers.py, egresskit/models.py, egresskit/client.py, egresskit/retry.py). No exploitable vulnerabilities were confirmed in transport.py.\\n\\nVerified controls:\\n- URL handling: _parse_http_url restricts to http/https with a valid hostname and non-zero port (transport.py:22-36); the connection is opened against parts.hostname/port from the same urlsplit result (transport.py:46-52), avoiding parser/host confusion, and only path+query are placed in the request target (transport.py:67-69). Python 3.10+ http.client additionally rejects control characters in method/target/host.\\n- TLS: HTTPS uses ssl.create_default_context() (certificate and hostname verification enabled by default) passed to HTTPSConnection (transport.py:42-43, 50-51).\\n- Header injection: all headers, including caller-supplied ones, traverse HeaderStore, which rejects CR, LF, and NUL in names and values and strips surrounding whitespace before transmission (transport.py:63-65, headers.py:3-28); http.client enforces a second layer of validation.\\n- Response handling: body reads are bounded to _MAX_RESPONSE_BYTES (4 MiB) plus one byte and oversized responses raise TransportError rather than being consumed unboundedly (transport.py:8, 76-78); connections are always closed (transport.py:87-88).\\n- Error handling: socket/HTTP/TLS exceptions are wrapped in TransportError without adding credentials or response data (transport.py:85-86).\\n\\nNon-findings / hardening notes (not confirmed vulnerabilities in scope): http:// endpoints are accepted, and client.py:27-30 attaches bearer tokens regardless of scheme, so callers choosing plaintext endpoints transmit credentials in the clear (configuration-dependent; TLS choice is the caller's); no destination allowlist or private/link-local IP filtering is provided, so SSRF policy is the embedding application's responsibility and no untrusted URL source exists inside this library; retry.py:11-19 converts an unbounded numeric Retry-After header to int/float, which can raise an uncaught OverflowError/ValueError for extremely long numeric values from a malicious endpoint (low-impact robustness issue in a helper, outside transport.py).\",\n  \"findings\": []\n}",
+  "cognitive_budget_exhausted": false,
+  "telemetry_status": "COMPLETE"
+}

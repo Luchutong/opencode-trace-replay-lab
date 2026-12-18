@@ -1,0 +1,33 @@
+--- a/src/adapters/webAdapter.js
++++ b/src/adapters/webAdapter.js
+@@ -93,4 +93,5 @@
+  * Execute an HTTP request using the configured Fetch-compatible runtime function.
+  */
++// options is the merged object from mergeOptions(); hooks run before this call.
+ async function executeWebRequest(options) {
+   const fetchFn = options.fetchImpl || globalThis.fetch;
+
+--- a/src/hooks.js
++++ b/src/hooks.js
+@@ -6,4 +6,5 @@
+   }
+ 
++  // Steps run in registration order; unregister() leaves a null slot that run() skips.
+   register(fn) {
+     if (typeof fn !== 'function') {
+@@ -21,4 +22,15 @@
+   }
+ 
++  // async runLegacy(initialValue) {
++  //   let current = initialValue;
++  //   for (let i = 0; i < this.steps.length; i += 1) {
++  //     const step = this.steps[i];
++  //     if (typeof step !== 'function') {
++  //       continue;
++  //     }
++  //     current = await step(current);
++  //   }
++  //   return current;
++  // }
+   async run(initialValue) {
+     let current = initialValue;

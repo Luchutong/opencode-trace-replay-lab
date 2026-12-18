@@ -1,0 +1,43 @@
+--- a/src/fileserver.js
++++ b/src/fileserver.js
+@@ -30,4 +30,8 @@
+ }
+ 
++/**
++ * rawPath is a decoded URL path string; returns an array of path segments or null when a
++ * segment is rejected.
++ */
+ function splitRelativeSegments(rawPath) {
+   const text = String(rawPath || '').replace(/\0/g, '');
+
+--- a/src/cache.js
++++ b/src/cache.js
+@@ -1,4 +1,17 @@
+ 'use strict';
+ 
++// function buildCacheControlLegacy(options) {
++//   const opts = options || {};
++//   const parts = [opts.isPrivate ? 'private' : 'public'];
++//   const maxAge = Number.isInteger(opts.maxAgeSeconds) ? opts.maxAgeSeconds : 300;
++//   parts.push('max-age=' + maxAge);
++//   if (opts.immutable) {
++//     parts.push('immutable');
++//   }
++//   return parts.join(', ');
++// }
++//
++// // Replaced by the directive-array builder above; kept for reference while
++// // callers migrate off the string-concatenation form.
+ function buildCacheControl(options) {
+   const opts = options || {};
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -6,4 +6,7 @@
+ - `src/etag.js`: Metadata-based weak ETag formatting and `If-None-Match` parsing.
+ - `src/range.js`: Single-range HTTP `Range: bytes=start-end` parser.
++
++`buildCacheControl` collects directives into an array and joins them once; `maxAgeSeconds` defaults to 300 when absent or non-integer.
++
+ - `src/cache.js`: `Cache-Control` directive builder and freshness comparison.
+ - `src/fileserver.js`: Relative path resolution, descriptor opening, and bounded buffered response assembly.

@@ -1,0 +1,125 @@
+{
+  "session_id": "ses_d7bcf3a7cffetZv5qY8VGmHsFQ",
+  "source_session_id": "ses_d7c1522beffeEVZHuY6ap5uc9t",
+  "cli_exit_code": 0,
+  "duration_seconds": 39.493,
+  "prompt": "Please review src/adapters/webAdapter.js for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+  "turns": [
+    {
+      "prompt": "Please review src/adapters/webAdapter.js for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+      "message_count": 10,
+      "last_message_id": "msg_2843119510017YFJ5PXdrn53uI",
+      "cli_exit_code": 0
+    }
+  ],
+  "normalized_status": "partial",
+  "trace_completeness": "complete",
+  "native_trace_completeness": "partial",
+  "normalized_trace_source": "trace.session_projection.jsonl",
+  "tool_calls": [
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/adapters/webAdapter.js"
+      },
+      "duration_ms": 13.0
+    },
+    {
+      "tool_name": "glob",
+      "status": "completed",
+      "input_summary": {
+        "path": ".",
+        "pattern": "src/**/*.js"
+      },
+      "duration_ms": 21.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/url.js"
+      },
+      "duration_ms": 8.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/client.js"
+      },
+      "duration_ms": 7.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/config.js"
+      },
+      "duration_ms": 6.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/errors.js"
+      },
+      "duration_ms": 11.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/hooks.js"
+      },
+      "duration_ms": 9.0
+    },
+    {
+      "tool_name": "glob",
+      "status": "completed",
+      "input_summary": {
+        "path": ".",
+        "pattern": "*"
+      },
+      "duration_ms": 12.0
+    },
+    {
+      "tool_name": "glob",
+      "status": "completed",
+      "input_summary": {
+        "path": ".",
+        "pattern": "docs/**"
+      },
+      "duration_ms": 11.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "docs/architecture.md"
+      },
+      "duration_ms": 9.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "package.json"
+      },
+      "duration_ms": 7.0
+    }
+  ],
+  "request_count": 5,
+  "provider_statuses": [
+    200,
+    200,
+    200,
+    200,
+    200
+  ],
+  "errors": 0,
+  "finish_reason": "stop",
+  "answer": "{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"Reviewed `src/adapters/webAdapter.js` with directly related `src/url.js`, `src/config.js`, `src/client.js`, `src/errors.js`, `src/hooks.js`, and `docs/architecture.md` (11 tool calls total).\\n\\n**Confirmed findings**\\n\\n1. **Bounded-response guarantee is bypassed in non-stream fallback readers** (`webAdapter.js:57-70`). `readBoundedBytes` enforces `maxResponseBytes` correctly only on the `body.getReader()` streaming path (`webAdapter.js:33-55`). When a Response-like object exposes `arrayBuffer()` or `text()` but no web `ReadableStream` reader — exactly the case for the pluggable Fetch-compatible adapters the library advertises (`README.md:3`, `docs/architecture.md:10-12`) — the adapter calls `await response.arrayBuffer()` / `await response.text()` and buffers the entire body *before* checking `raw.length > limit` (`webAdapter.js:58-61`, `webAdapter.js:65-69`). The `content-length` pre-check (`webAdapter.js:22-31`) is trivially bypassed by omitting or understating the header (chunked transfer), so a malicious server can exhaust process memory (CWE-400/CWE-770). Additionally, even on the streaming path, each incoming chunk is fully materialized with `Buffer.from(value)` *before* the cumulative limit check (`webAdapter.js:43-48`), so a single oversized chunk from an untrusted adapter transiently exceeds the bound.\\n\\n2. **Full request options (including auth headers and body secrets) are retained on every error object** (`webAdapter.js:136-141`, `webAdapter.js:29,47,60,68,99,149,151`; `errors.js:3-10`). Every `WireClientError` stores `this.options = options`, and `options.headers` contains caller-supplied credentials (e.g., `Authorization`, API keys) while `options.body` may contain passwords/tokens (`config.js:36-49`). Errors propagate to callers (`client.js:17`), so routine error logging/telemetry/serialization leaks secrets (CWE-532/CWE-209). The `WIRE_TRANSPORT` wrapper also copies raw `err.message` into the error (`webAdapter.js:151`).\\n\\n3. **Redirects are followed with arbitrary caller headers forwarded to the redirect target** (`webAdapter.js:103-117`). The `init` object passed to `fetchFn` omits `redirect`, so the default `redirect: 'follow'` applies. Per Fetch semantics only `Authorization`/`Cookie`/`Proxy-Authorization` are stripped on cross-origin redirects; custom auth headers (e.g., `X-API-Key`, `X-Auth-Token`) supplied via `options.headers` are forwarded verbatim to whatever origin the response redirects to (CWE-200/CWE-601). A malicious or open-redirecting endpoint can thus capture application-specific credentials.\\n\\n**Verified as non-issues**: URL scheme allowlisting of `http:`/`https:` via `new URL` normalization (`url.js:3-13`) blocks non-HTTP schemes and header/CRLF injection in the URL; prototype-pollution-resistant header cloning (`config.js:13-26`); `Object.create(null)` response headers with lowercased keys (`webAdapter.js:122-127`); timeout abort covers both fetch and body reading (`webAdapter.js:108-121,152-156`); `JSON.parse` only, no eval (`webAdapter.js:85-89`).\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"Unbounded response buffering before maxResponseBytes enforcement in non-stream fallback paths\",\n      \"vulnerability_type\": \"Uncontrolled resource consumption (memory exhaustion)\",\n      \"cwe\": [\"CWE-400\", \"CWE-770\"],\n      \"severity\": \"medium\",\n      \"confidence\": 0.78,\n      \"locations\": [\n        {\"file\": \"src/adapters/webAdapter.js\", \"start_line\": 57, \"end_line\": 70},\n        {\"file\": \"src/adapters/webAdapter.js\", \"start_line\": 43, \"end_line\": 48},\n        {\"file\": \"src/adapters/webAdapter.js\", \"start_line\": 22, \"end_line\": 31}\n      ],\n      \"description\": \"readBoundedBytes enforces maxResponseBytes (default 2 MiB, config.js:6) only on the streaming path (webAdapter.js:33-55). When the Response object lacks a web ReadableStream reader and falls back to response.arrayBuffer() or response.text(), the entire response is buffered into memory before the size check at lines 59-61 / 67-69, so the configured bound does not bound memory consumption. The content-length fast-fail (lines 22-31) trusts a server-controlled header and is bypassed by chunked encoding, omitted headers, or a forged small value. Because the library explicitly supports a pluggable Fetch-compatible adapter contract (README.md:3, docs/architecture.md:10-12), responses without getReader() are an expected configuration. On the streaming path, each chunk is also copied via Buffer.from(value) before the cumulative total is checked (lines 43-48), so one oversized chunk transiently exceeds the limit.\",\n      \"exploitability\": \"A malicious or compromised server responds with a very large body (no or understated Content-Length, e.g., chunked transfer) to a client configured with an adapter/runtime whose Response lacks body.getReader() (or yields large chunks); the adapter allocates the full body in memory before throwing WIRE_BODY_TOO_LARGE, causing OOM/DoS in the host process.\"\n    },\n    {\n      \"finding_id\": \"F-2\",\n      \"title\": \"Sensitive request options (credentials headers and body) attached to every WireClientError\",\n      \"vulnerability_type\": \"Sensitive information exposure in error objects\",\n      \"cwe\": [\"CWE-532\", \"CWE-209\"],\n      \"severity\": \"low\",\n      \"confidence\": 0.8,\n      \"locations\": [\n        {\"file\": \"src/errors.js\", \"start_line\": 3, \"end_line\": 10},\n        {\"file\": \"src/adapters/webAdapter.js\", \"start_line\": 135, \"end_line\": 141},\n        {\"file\": \"src/adapters/webAdapter.js\", \"start_line\": 149, \"end_line\": 151}\n      ],\n      \"description\": \"WireClientError stores the full merged options object on the error (errors.js:8), and executeWebRequest passes options into every error it constructs: size-limit errors (webAdapter.js:29,47,60,68), missing runtime (line 99), non-OK HTTP status (lines 136-141), timeout (line 149), and transport errors (line 151). options.headers can contain Authorization/API-key headers and options.body can contain credentials or PII (config.js:36-49, webAdapter.js:103-106). Any consumer that logs, serializes, or reports caught errors (common in telemetry middleware) will persist secrets. The transport wrapper also copies the raw runtime error message into the new error (line 151), which may embed sensitive request details.\",\n      \"exploitability\": \"An application catches a WireClientError (e.g., from a 500/401 response or timeout) and logs the error object, its JSON serialization, or its `options` property to a shared log/telemetry system, exposing the caller's Authorization header, custom auth headers, and request body credentials to anyone with log access.\"\n    },\n    {\n      \"finding_id\": \"F-3\",\n      \"title\": \"Cross-origin redirects forward arbitrary custom authentication headers\",\n      \"vulnerability_type\": \"Credential leakage via followed redirect (origin validation bypass)\",\n      \"cwe\": [\"CWE-200\", \"CWE-601\"],\n      \"severity\": \"medium\",\n      \"confidence\": 0.6,\n      \"locations\": [\n        {\"file\": \"src/adapters/webAdapter.js\", \"start_line\": 103, \"end_line\": 117},\n        {\"file\": \"src/config.js\", \"start_line\": 31, \"end_line\": 35}\n      ],\n      \"description\": \"The fetch init object built at webAdapter.js:112-117 does not set `redirect`, so the runtime default `redirect: 'follow'` is used, and caller-supplied headers are forwarded as-is (lines 103-114, merged at config.js:31-35). Fetch implementations only strip `Authorization`, `Cookie`, and `Proxy-Authorization` on cross-origin redirects; application-specific credential headers such as `X-API-Key`, `X-Auth-Token`, or custom auth schemes are retained and sent to the redirect target. Nothing in the adapter validates redirect destinations against the original origin, and `response.url` (line 131) is returned only after the request has already completed. A malicious endpoint or an open redirect on a trusted host therefore receives the client's custom auth headers.\",\n      \"exploitability\": \"Caller configures WireClient with a custom auth header (e.g., headers: { 'X-API-Key': '...' }) and requests a URL that returns 302 to an attacker-controlled origin; fetch follows the redirect and replays the X-API-Key header to the attacker's server.\"\n    }\n  ]\n}",
+  "cognitive_budget_exhausted": false,
+  "telemetry_status": "COMPLETE"
+}

@@ -1,0 +1,28 @@
+--- a/egresskit/transport.py
++++ b/egresskit/transport.py
+@@ -6,4 +6,14 @@
+ from .models import HttpRequest, HttpResponse, TransportError
+ 
++# def _parse_replay_window(header: str | None) -> int:
++#     if not header:
++#         return 300
++#     token = header.strip()
++#     if token.isascii() and token.isdigit():
++#         return max(1, int(token))
++#     return 300
++#
++# def _clamp_window(window: int, ceiling: int) -> int:
++#     return min(window, ceiling)
+ _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+ 
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -4,4 +4,7 @@
+ 
+ - `egresskit/models.py`: Dataclasses for `EndpointConfig`, `HttpRequest`, and `HttpResponse`.
++
++`HeaderStore` instances are the canonical header container; plain `dict` mappings are accepted only at the `HttpRequest` dataclass boundary and normalized on construction.
++
+ - `egresskit/headers.py`: Case-insensitive `HeaderStore` rejecting CR, LF, and NUL control characters.
+ - `egresskit/signer.py`: HMAC-SHA256 payload signer and constant-time verifier.

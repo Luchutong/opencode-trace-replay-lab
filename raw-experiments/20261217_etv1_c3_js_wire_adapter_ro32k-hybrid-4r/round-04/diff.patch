@@ -1,0 +1,38 @@
+--- a/src/adapters/webAdapter.js
++++ b/src/adapters/webAdapter.js
+@@ -93,4 +93,6 @@
+  * Execute an HTTP request using the configured Fetch-compatible runtime function.
+  */
++// `options` is the merged object produced by mergeOptions(); `options.fetchImpl`, when present, is
++// a Fetch-compatible function.
+ async function executeWebRequest(options) {
+   const fetchFn = options.fetchImpl || globalThis.fetch;
+
+--- a/src/hooks.js
++++ b/src/hooks.js
+@@ -21,4 +21,14 @@
+   }
+ 
++  // Earlier pipeline kept a single composed function instead of a step list:
++  //   register(fn) {
++  //     const prev = this.composed;
++  //     this.composed = (value) => fn(prev ? prev(value) : value);
++  //   }
++  //   async run(initialValue) {
++  //     return this.composed ? this.composed(initialValue) : initialValue;
++  //   }
++  // Replaced by an ordered step array so unregister(id) can drop a single
++  // step without rebuilding the whole chain.
+   async run(initialValue) {
+     let current = initialValue;
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -4,4 +4,7 @@
+ 
+ - `src/config.js`: Base request options (`timeoutMs`, `maxResponseBytes`, `headers`, `responseType`) and prototype-safe option merging.
++
++- `src/hooks.js`: Ordered pre-request and post-response `HookPipeline`. Steps run in registration order; `run()` awaits each step and passes its return value to the next.
++
+ - `src/hooks.js`: Ordered pre-request and post-response `HookPipeline`.
+ - `src/errors.js`: Structured `WireClientError` wrapping transport, timeout, size-limit, and HTTP status failures.

@@ -1,0 +1,37 @@
+--- a/src/api/transfer.js
++++ b/src/api/transfer.js
+@@ -4,4 +4,7 @@
+ const { sendJson } = require('../httpUtil');
+ 
++/**
++ * body is the plain object resolved by readJsonBody; fields are trimmed strings.
++ */
+ function parseTransferPayload(body) {
+   const projectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
+
+--- a/src/store.js
++++ b/src/store.js
+@@ -1,4 +1,12 @@
+ 'use strict';
+ 
++// function trimAuditLog(entries, maxEntries) {
++//   if (entries.length <= maxEntries) return entries;
++//   const drop = entries.length - maxEntries;
++//   return entries.slice(drop);
++// }
++//
++// Per-call trimming retired; the audit log is now capped by a single
++// module-level MAX_AUDIT_ENTRIES constant applied on append.
+ const MAX_AUDIT_ENTRIES = 1000;
+ 
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -4,4 +4,7 @@
+ 
+ - `src/authz.js`: Role definitions (`viewer`, `member`, `admin`, `owner`) and workspace membership/admin predicate helpers.
++
++Audit entries are appended by `WorkspaceStore.transferProject` and capped at `MAX_AUDIT_ENTRIES`; the store exposes no trimming helper.
++
+ - `src/store.js`: In-memory workspace, project, and membership registry with audit trail records.
+ - `src/session.js`: HMAC-signed bearer token parsing using constant-time digest comparison.

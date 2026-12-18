@@ -1,0 +1,40 @@
+--- a/src/policy.c
++++ b/src/policy.c
+@@ -22,4 +22,5 @@
+ }
+ 
++/* Path helpers below take NUL-terminated request paths; CIDR prefix parsing lives in src/cidr.c. */
+ static int is_path_delim(char c) {
+     return c == '\0' || c == '/' || c == '?' || c == '#';
+
+--- a/src/cidr.c
++++ b/src/cidr.c
+@@ -37,4 +37,19 @@
+ }
+ 
++/*
++ * static uint32_t ipol_prefix_to_mask(uint32_t prefix) {
++ *     if (prefix == 0u) {
++ *         return 0u;
++ *     }
++ *     if (prefix >= 32u) {
++ *         return 0xFFFFFFFFu;
++ *     }
++ *     return 0xFFFFFFFFu << (32u - prefix);
++ * }
++ * 
++ * static int ipol_cidr_is_host_route(const ipol_cidr_t *cidr) {
++ *     return cidr && cidr->mask == 0xFFFFFFFFu;
++ * }
++ */
+ int ipol_parse_cidr(const char *cidr_text, ipol_cidr_t *out_cidr) {
+     if (!cidr_text || !out_cidr) {
+
+--- a/src/ratelimit.c
++++ b/src/ratelimit.c
+@@ -12,4 +12,5 @@
+ }
+ 
++/* Buckets are keyed by the uint32_t client_ip argument; eviction is FIFO over IPOL_MAX_BUCKETS slots. */
+ int ipol_limiter_allow(ipol_limiter_t *limiter, uint32_t client_ip, uint32_t max_requests) {
+     if (!limiter || max_requests == 0u) {

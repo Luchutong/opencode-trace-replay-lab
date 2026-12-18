@@ -1,0 +1,60 @@
+--- a/src/decoder.c
++++ b/src/decoder.c
+@@ -31,4 +31,23 @@
+ }
+ 
++/*
++ * Earlier tag payloads carried a 16-bit length prefix before the bytes;
++ * the prefix was dropped once tags became length-delimited by the frame.
++ * 
++ * static fc_status_t fc_decode_tag_v0(const uint8_t *payload, size_t len,
++ *                                     fc_tag_t *out) {
++ *     if (!payload || !out || len < 2u) {
++ *         return FC_ERR_MALFORMED;
++ *     }
++ *     size_t tag_len = ((size_t)payload[0] << 8) | (size_t)payload[1];
++ *     if (2u + tag_len > len || tag_len >= FC_TAG_CAP) {
++ *         return FC_ERR_TOO_LARGE;
++ *     }
++ *     memcpy(out->tag, payload + 2u, tag_len);
++ *     out->tag[tag_len] = '\0';
++ *     out->tag_len = tag_len;
++ *     return FC_OK;
++ * }
++ */
+ fc_status_t fc_decode_tag(const uint8_t *payload, size_t len, fc_tag_t *out) {
+     if (!payload || !out || len == 0u) {
+
+--- a/src/crc32.c
++++ b/src/crc32.c
+@@ -1,4 +1,19 @@
+ #include "framecodec.h"
+ 
++/*
++ * Bitwise fallback used before the table-driven path was added; kept for
++ * reference when comparing checksum output on short payloads.
++ * 
++ * static uint32_t fc_crc32_bitwise(const uint8_t *data, size_t len) {
++ *     uint32_t crc = 0xFFFFFFFFu;
++ *     for (size_t i = 0; i < len; i++) {
++ *         crc ^= (uint32_t)data[i];
++ *         for (int b = 0; b < 8; b++) {
++ *             crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
++ *         }
++ *     }
++ *     return ~crc;
++ * }
++ */
+ uint32_t fc_crc32(const uint8_t *data, size_t len) {
+     uint32_t crc = 0xFFFFFFFFu;
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -4,4 +4,7 @@
+ 
+ - `include/framecodec.h`: Wire constants, frame structs, status codes, and decoder API.
++
++The checksum is computed over the payload bytes only; the header carries the expected value alongside the frame length.
++
+ - `src/crc32.c`: IEEE 802.3 CRC-32 checksum calculation.
+ - `src/header.c`: Big-endian header parsing and frame length validation.

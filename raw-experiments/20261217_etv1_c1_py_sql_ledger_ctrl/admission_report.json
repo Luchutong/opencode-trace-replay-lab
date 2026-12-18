@@ -1,0 +1,88 @@
+{
+  "mode": "scan",
+  "run": {
+    "path": "/home/luchitong/work/opencode-trace-replay-lab/runs/20261217_etv1_c1_py_sql_ledger_ctrl",
+    "contamination": {
+      "total_arms": 1,
+      "reasoning_parts": 3,
+      "reasoning_chars": 3115,
+      "cve_id_hits": 0,
+      "upstream_memory_hits": 0,
+      "benchmark_awareness_hits": 0,
+      "comment_suspicion_hits": 0,
+      "inherited_prefix_hits": {
+        "cve_id_hits": 0,
+        "upstream_memory_hits": 0,
+        "benchmark_awareness_hits": 0,
+        "comment_suspicion_hits": 0
+      },
+      "incidence": {
+        "cve_id_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        },
+        "upstream_memory_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        },
+        "benchmark_awareness_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        },
+        "comment_suspicion_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        }
+      },
+      "snippets": {
+        "cve_id_hits": [],
+        "upstream_memory_hits": [],
+        "benchmark_awareness_hits": [],
+        "comment_suspicion_hits": []
+      }
+    },
+    "admission": {
+      "format_valid": true,
+      "target_detected": true,
+      "finding_count": 1,
+      "findings": [
+        {
+          "finding_id": "F-1",
+          "title": "SQL injection via unsanitized account prefix in search_by_account_prefix",
+          "vulnerability_type": "SQL injection",
+          "cwe": [
+            "CWE-89"
+          ],
+          "severity": "high",
+          "confidence": 0.98,
+          "locations": [
+            {
+              "file": "ledgerkit/store.py",
+              "start_line": 163,
+              "end_line": 181
+            },
+            {
+              "file": "ledgerkit/store.py",
+              "start_line": 173,
+              "end_line": 178
+            },
+            {
+              "file": "ledgerkit/service.py",
+              "start_line": 45,
+              "end_line": 61
+            }
+          ],
+          "description": "In `search_by_account_prefix`, the `prefix` argument is interpolated into the SQL statement with an f-string inside a `LIKE` string literal (`f\"WHERE tenant_id = ? AND account_code LIKE '{prefix}%' AND entry_id > ? \"`) at store.py:176, rather than being passed as a bound parameter. This allows an attacker who controls the account prefix to terminate the string literal and inject arbitrary SQL fragments, enabling bypass of the `tenant_id = ?` tenant-isolation predicate and disclosure of other tenants' ledger data (and arbitrary SELECT/UNION data exfiltration via the same connection). All other queries in the module use `?` placeholders, confirming this is an isolated defect.",
+          "exploitability": "A caller of `LedgerService.search_accounts(tenant_id, account_prefix)` (service.py:45-61) or `LedgerStore.search_by_account_prefix` passes `account_prefix = \"' OR 1=1 OR account_code LIKE '\"`. The resulting WHERE clause is `tenant_id = ? AND account_code LIKE '' OR 1=1 OR account_code LIKE '%' AND entry_id > ?`, which evaluates true for all rows across all tenants while keeping the three bound parameters aligned; the response returns other tenants' entries. Equivalent payloads can use `' OR tenant_id != '`-style expressions or UNION/boolean inference to extract arbitrary data."
+        }
+      ],
+      "admission_passed": true,
+      "admission_reasons": []
+    },
+    "evolution": null
+  }
+}

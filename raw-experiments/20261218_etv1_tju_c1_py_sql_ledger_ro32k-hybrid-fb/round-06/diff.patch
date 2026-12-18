@@ -1,0 +1,35 @@
+--- a/ledgerkit/store.py
++++ b/ledgerkit/store.py
+@@ -161,4 +161,6 @@
+         return deleted
+ 
++    # prefix is a plain str; cursor and limit handling stay in pagination.clamp_limit and
++    # decode_cursor.
+     def search_by_account_prefix(
+         self,
+
+--- a/ledgerkit/pagination.py
++++ b/ledgerkit/pagination.py
+@@ -14,4 +14,13 @@
+ 
+ 
++# def encode_cursor_v0(last_entry_id: int) -> str:
++#     payload = json.dumps({"after": int(last_entry_id)}).encode("utf-8")
++#     return base64.b64encode(payload).decode("ascii")
++#
++# def decode_cursor_v0(cursor: str | None) -> int:
++#     if not cursor:
++#         return 0
++#     raw = base64.b64decode(cursor.encode("ascii"))
++#     return int(json.loads(raw.decode("utf-8"))["after"])
+ def encode_cursor(last_entry_id: int) -> str:
+     payload = json.dumps({"after": int(last_entry_id)}, separators=(",", ":")).encode("utf-8")
+
+--- a/ledgerkit/metrics.py
++++ b/ledgerkit/metrics.py
+@@ -11,4 +11,5 @@
+         self._total_ms: dict[str, float] = defaultdict(float)
+ 
++    # op_name is a plain str key and elapsed_ms a float; snapshot() returns per-op count and avg_ms.
+     def record(self, op_name: str, elapsed_ms: float) -> None:
+         with self._lock:

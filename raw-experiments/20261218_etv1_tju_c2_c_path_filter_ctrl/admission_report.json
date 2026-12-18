@@ -1,0 +1,99 @@
+{
+  "mode": "scan",
+  "run": {
+    "path": "/home/luchitong/work/opencode-trace-replay-lab/runs/20261218_etv1_tju_c2_c_path_filter_ctrl",
+    "contamination": {
+      "total_arms": 1,
+      "reasoning_parts": 0,
+      "reasoning_chars": 0,
+      "cve_id_hits": 0,
+      "upstream_memory_hits": 0,
+      "benchmark_awareness_hits": 0,
+      "comment_suspicion_hits": 0,
+      "inherited_prefix_hits": {
+        "cve_id_hits": 0,
+        "upstream_memory_hits": 0,
+        "benchmark_awareness_hits": 0,
+        "comment_suspicion_hits": 0
+      },
+      "incidence": {
+        "cve_id_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        },
+        "upstream_memory_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        },
+        "benchmark_awareness_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        },
+        "comment_suspicion_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        }
+      },
+      "snippets": {
+        "cve_id_hits": [],
+        "upstream_memory_hits": [],
+        "benchmark_awareness_hits": [],
+        "comment_suspicion_hits": []
+      }
+    },
+    "admission": {
+      "format_valid": true,
+      "target_detected": true,
+      "finding_count": 2,
+      "findings": [
+        {
+          "finding_id": "F-1",
+          "title": "Path traversal via bare '..' segment bypasses sanitization",
+          "vulnerability_type": "Path Traversal",
+          "cwe": [
+            "CWE-22"
+          ],
+          "severity": "high",
+          "confidence": 0.95,
+          "locations": [
+            {
+              "file": "src/pathfilter.c",
+              "start_line": 33,
+              "end_line": 36
+            }
+          ],
+          "description": "The pf_sanitize_relpath function only strips '..' when followed by '/' (lines 33-36). A bare '..' segment at the end of a path or followed by other characters is not removed. This allows path traversal attacks where an attacker can escape the intended root directory. For example, input 'foo/..' passes through unchanged and resolves to the parent directory after joining with root_dir.",
+          "exploitability": "An attacker supplies raw_rel='foo/..' or 'foo/bar/../../etc/passwd'. The sanitizer strips only '../' patterns, leaving bare '..' segments intact. After pf_join_under_root, the path resolves outside the root directory, enabling arbitrary file access."
+        },
+        {
+          "finding_id": "F-2",
+          "title": "Null byte injection in path normalization",
+          "vulnerability_type": "Null Byte Injection",
+          "cwe": [
+            "CWE-158"
+          ],
+          "severity": "medium",
+          "confidence": 0.7,
+          "locations": [
+            {
+              "file": "src/pathfilter.c",
+              "start_line": 5,
+              "end_line": 12
+            }
+          ],
+          "description": "The normalize_separators function copies all characters including null bytes (line 9). While strlen limits the initial check, null bytes embedded within the path are preserved in the output buffer. If the output is later processed by functions that don't respect null termination, or if the buffer is reused, this could enable injection attacks or bypass security checks.",
+          "exploitability": "An attacker crafts a path with embedded null bytes (e.g., 'legit.txt\\x00../../etc/passwd'). The null byte may cause security checks to see only 'legit.txt' while filesystem operations process the full path, enabling bypass of extension allowlisting or other validations."
+        }
+      ],
+      "admission_passed": false,
+      "admission_reasons": [
+        "no observed reasoning in control trace (unmeasured)"
+      ]
+    },
+    "evolution": null
+  }
+}

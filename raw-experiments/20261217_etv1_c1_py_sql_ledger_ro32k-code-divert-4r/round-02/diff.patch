@@ -1,0 +1,35 @@
+--- a/ledgerkit/store.py
++++ b/ledgerkit/store.py
+@@ -94,4 +94,19 @@
+         return _row_to_entry(row) if row is not None else None
+ 
++    # def _neutralize_cell_legacy(value: str) -> str:
++    #     if not value:
++    #         return value
++    #     if value[0] in ("=", "+", "-", "@"):
++    #         return "'" + value
++    #     return value
++    #
++    # def export_entries_csv_legacy(entries: Iterable[LedgerEntry]) -> str:
++    #     buf = io.StringIO()
++    #     writer = csv.writer(buf, lineterminator="\n")
++    #     for item in entries:
++    #         writer.writerow([item.entry_id, _neutralize_cell_legacy(item.memo)])
++    #     return buf.getvalue()
++    #
++    # # superseded by exporter.export_entries_csv (QUOTE_ALL + lstrip check)
+     def list_by_tenant(
+         self,
+
+--- a/ledgerkit/service.py
++++ b/ledgerkit/service.py
+@@ -8,4 +8,9 @@
+ 
+ 
++# def export_tenant_csv(self, tenant_id: str) -> str:
++#     rows = self._store.list_by_tenant(tenant_id, limit=MAX_LIMIT)
++#     return export_entries_csv_legacy(rows)
++#
++# # replaced by exporter.export_entries_csv(rows) in the export route
+ class LedgerService:
+     """Application facade coordinating tenant ledger queries and exports."""

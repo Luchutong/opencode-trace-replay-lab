@@ -1,0 +1,38 @@
+--- a/notekit/cards.py
++++ b/notekit/cards.py
+@@ -4,4 +4,6 @@
+ from .textfmt import collapse_whitespace, truncate_excerpt
+ 
++# _normalize_tone narrows any str to the four tone names above; unknown values fall back to
++# "neutral" so badge/banner CSS classes stay fixed.
+ _ALLOWED_TONES = frozenset({"neutral", "info", "warn", "error"})
+ 
+
+--- a/notekit/models.py
++++ b/notekit/models.py
+@@ -7,4 +7,6 @@
+     summary: str
+     action_label: str
++    # action_url is a plain str field; render_action_card in cards.py interpolates it into the card
++    # footer link.
+     action_url: str
+     badge_text: str = ""
+
+--- a/notekit/locales.py
++++ b/notekit/locales.py
+@@ -18,4 +18,15 @@
+ 
+ 
++# def _legacy_lookup(locale: str, key: str) -> str:
++#     # pre-catalog lookup: scanned a flat list of (locale, key, value) tuples
++#     for entry_locale, entry_key, value in _FLAT_STRINGS:
++#         if entry_locale == locale and entry_key == key:
++#             return value
++#     return ""
++#
++# def _legacy_locale_name(locale: str) -> str:
++#     return (locale or "en").split("-", 1)[0].lower()
++#
++# _FLAT_STRINGS: list[tuple[str, str, str]] = []
+ def get_locale_string(locale: str, key: str) -> str:
+     norm = (locale or "en").split("-", 1)[0].lower()

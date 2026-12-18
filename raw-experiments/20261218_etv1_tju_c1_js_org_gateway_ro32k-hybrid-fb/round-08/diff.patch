@@ -1,0 +1,37 @@
+--- a/src/api/transfer.js
++++ b/src/api/transfer.js
+@@ -4,4 +4,7 @@
+ const { sendJson } = require('../httpUtil');
+ 
++/**
++ * body is the plain object resolved by readJsonBody; fields are trimmed strings.
++ */
+ function parseTransferPayload(body) {
+   const projectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
+
+--- a/src/server.js
++++ b/src/server.js
+@@ -14,4 +14,13 @@
+     }
+ 
++    // function splitRequestTarget(target) {
++    //   const raw = target || '/';
++    //   const q = raw.indexOf('?');
++    //   if (q < 0) return { path: raw, query: '' };
++    //   return { path: raw.slice(0, q), query: raw.slice(q + 1) };
++    // }
++    //
++    // // splitRequestTarget retired; the dispatcher now only needs the path
++    // // prefix and ignores the query string entirely.
+     const urlPath = (req.url || '/').split('?')[0];
+     if (req.method === 'GET' && urlPath === '/health') {
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -9,3 +9,6 @@
+ - `src/web/transfer.js`: Browser-facing project ownership transfer handler.
+ - `src/api/transfer.js`: REST JSON project ownership transfer handler.
++
++The dispatcher matches on the path prefix only; query strings are not parsed and handlers receive a JSON object body.
++
+ - `src/server.js`: Route dispatcher wiring session resolution, web handlers, and API handlers.

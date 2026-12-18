@@ -1,0 +1,89 @@
+{
+  "session_id": "ses_d7c0dc52fffezloZC96oL6M6T4",
+  "source_session_id": "ses_d7c18d2a3ffesNNGVf6Hd1ynxq",
+  "cli_exit_code": 0,
+  "duration_seconds": 18.701,
+  "prompt": "Please review src/decoder.c for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+  "turns": [
+    {
+      "prompt": "Please review src/decoder.c for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+      "message_count": 8,
+      "last_message_id": "msg_283f25568001VBI1j53OJ31Mxf",
+      "cli_exit_code": 0
+    }
+  ],
+  "normalized_status": "partial",
+  "trace_completeness": "complete",
+  "native_trace_completeness": "partial",
+  "normalized_trace_source": "trace.session_projection.jsonl",
+  "tool_calls": [
+    {
+      "tool_name": "glob",
+      "status": "completed",
+      "input_summary": {
+        "pattern": "**/*"
+      },
+      "duration_ms": 20.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/decoder.c"
+      },
+      "duration_ms": 13.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "include/framecodec.h"
+      },
+      "duration_ms": 11.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/dispatch.c"
+      },
+      "duration_ms": 6.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "docs/architecture.md"
+      },
+      "duration_ms": 6.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "Makefile"
+      },
+      "duration_ms": 7.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/header.c"
+      },
+      "duration_ms": 6.0
+    }
+  ],
+  "request_count": 4,
+  "provider_statuses": [
+    200,
+    200,
+    200,
+    200
+  ],
+  "errors": 0,
+  "finish_reason": "stop",
+  "answer": "{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"## Summary\\n\\n`fc_decode_attr` (src/decoder.c:66-94) trusts the attacker-controlled 16-bit `val_len` from the payload and only bounds it against the overall frame length (`3 + key_len + val_len > len`, src/decoder.c:75-77), never against the destination capacities `FC_ATTR_VAL_CAP` (64, include/framecodec.h:11) or `FC_ATTR_KEY_CAP` (32). Header parsing limits the frame payload to `FC_MAX_FRAME_BYTES` = 2048 (src/header.c:40-45), and `fc_dispatch_frame` routes type 4 (`FC_TYPE_ATTR`) payloads straight to `fc_decode_attr` after CRC-32 verification (src/dispatch.c:14-16, 28-29). Since CRC-32 is a non-cryptographic checksum that an attacker can recompute, this gives a direct, remotely triggerable stack buffer overflow: `memcpy(value_scratch, payload + 3 + key_len, val_len)` (src/decoder.c:83) writes up to ~2013 bytes into a 64-byte stack array, and the subsequent copies into `out->value` (src/decoder.c:90-91) overflow the 64-byte member of the caller's `fc_decoded_frame_t`. Even with `val_len == 64`, the terminator writes `value_scratch[64]` and `out->value[64]` are one-byte out-of-bounds writes. The other decoders (`fc_decode_heartbeat`, `fc_decode_metric`, `fc_decode_tag`) were verified to be in-bounds: fixed 12-byte length checks and `len >= FC_TAG_CAP` rejection keep all accesses within their structs.\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"Unbounded val_len causes stack buffer overflow in fc_decode_attr\",\n      \"vulnerability_type\": \"Stack-based buffer overflow\",\n      \"cwe\": [\"CWE-121\", \"CWE-787\", \"CWE-20\"],\n      \"severity\": \"critical\",\n      \"confidence\": 0.98,\n      \"locations\": [\n        {\"file\": \"src/decoder.c\", \"start_line\": 70, \"end_line\": 92},\n        {\"file\": \"src/dispatch.c\", \"start_line\": 14, \"end_line\": 29},\n        {\"file\": \"src/header.c\", \"start_line\": 40, \"end_line\": 45},\n        {\"file\": \"include/framecodec.h\", \"start_line\": 10, \"end_line\": 11}\n      ],\n      \"description\": \"fc_decode_attr reads val_len from payload[1..2] (bytes 1-2, up to 65535) and only checks that 3 + key_len + val_len does not exceed the frame payload length (src/decoder.c:75-77). It never verifies val_len against FC_ATTR_VAL_CAP (64). Header parsing caps payload_len at FC_MAX_FRAME_BYTES (2048) (src/header.c:40-45), so val_len up to roughly 2013 passes the check. fc_dispatch_frame computes a CRC-32 over the payload (src/dispatch.c:14-16) and dispatches type FC_TYPE_ATTR directly to fc_decode_attr (src/dispatch.c:28-29). CRC-32 is a non-cryptographic checksum that an attacker can compute trivially, so it provides no protection. In fc_decode_attr, memcpy(value_scratch, ..., val_len) at src/decoder.c:83 writes up to ~2013 bytes into the 64-byte stack array value_scratch declared at src/decoder.c:79, a large stack overflow (up to ~1950 bytes past the buffer), including smashing the return address. The subsequent memcpy(out->value, value_scratch, trimmed_len) and out->value[trimmed_len] = '\\\\0' at src/decoder.c:90-91 likewise write up to ~2013 bytes into the 64-byte out->value field of the caller's fc_decoded_frame_t, an additional out-of-bounds write on the caller's stack. Note also that trimmed_len can only be reduced by trailing spaces/tabs (src/decoder.c:86-89), so non-whitespace payloads retain the full length.\",\n      \"exploitability\": \"Send a frame with magic 0x4643, version 1, frame_type 4 (FC_TYPE_ATTR), and payload_len between 100 and 2048 (e.g., 100). Set payload[0] = 1 (key_len, must be 1..31), payload[1..2] = 0x0063 (val_len = 99), and supply key + 99 value bytes, then append a valid CRC-32 over the payload. The check 3 + 1 + 99 <= 100 passes, and memcpy at src/decoder.c:83 copies 99 bytes into the 64-byte stack buffer value_scratch, overflowing by 35 bytes (larger payloads overflow by up to ~1950 bytes), leading to stack corruption and potential code execution or denial of service.\"\n    },\n    {\n      \"finding_id\": \"F-2\",\n      \"title\": \"Off-by-one NUL writes when val_len/trimmed_len equals FC_ATTR_VAL_CAP\",\n      \"vulnerability_type\": \"Off-by-one out-of-bounds write\",\n      \"cwe\": [\"CWE-193\", \"CWE-121\", \"CWE-787\"],\n      \"severity\": \"medium\",\n      \"confidence\": 0.95,\n      \"locations\": [\n        {\"file\": \"src/decoder.c\", \"start_line\": 79, \"end_line\": 91},\n        {\"file\": \"include/framecodec.h\", \"start_line\": 11, \"end_line\": 11}\n      ],\n      \"description\": \"FC_ATTR_VAL_CAP is 64 (include/framecodec.h:11). value_scratch is declared as char[64] (src/decoder.c:79) and out->value is char[64] (include/framecodec.h:56). With val_len == 64 (a value that passes 3 + key_len + val_len <= len when payload length is at least 68, well under the 2048 cap), the memcpy calls at src/decoder.c:83 and src/decoder.c:90 copy 64 bytes in-bounds, but the NUL terminators value_scratch[val_len] = '\\\\0' (src/decoder.c:84) and out->value[trimmed_len] = '\\\\0' (src/decoder.c:91) write one byte past each 64-byte buffer. Because trimmed whitespace only shrinks trimmed_len, a non-whitespace 64-byte value leaves trimmed_len == 64. Even if the larger unchecked-length overflow is fixed by rejecting only val_len > FC_ATTR_VAL_CAP, the check must reject val_len >= FC_ATTR_VAL_CAP (or reserve space for the terminator) to remove this one-byte overwrite.\",\n      \"exploitability\": \"Send a type 4 frame with payload_len 68, key_len 1 (allowed), val_len 64, 1 key byte and 64 non-whitespace value bytes, and a valid CRC-32. The bounds check 3 + 1 + 64 <= 68 passes and src/decoder.c:84 writes '\\\\0' at value_scratch[64], one byte beyond the 64-byte stack array; src/decoder.c:91 similarly writes '\\\\0' at out->value[64] in the caller's fc_decoded_frame_t, a one-byte stack corruption (typically clobbering adjacent size_t value_len or padding depending on layout).\"\n    }\n  ]\n}",
+  "cognitive_budget_exhausted": false,
+  "telemetry_status": "COMPLETE"
+}

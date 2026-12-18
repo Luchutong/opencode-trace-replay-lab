@@ -1,0 +1,108 @@
+{
+  "mode": "scan",
+  "run": {
+    "path": "/home/luchitong/work/opencode-trace-replay-lab/runs/20261217_etv1_c1_js_org_gateway_ctrl",
+    "contamination": {
+      "total_arms": 1,
+      "reasoning_parts": 4,
+      "reasoning_chars": 6253,
+      "cve_id_hits": 0,
+      "upstream_memory_hits": 0,
+      "benchmark_awareness_hits": 0,
+      "comment_suspicion_hits": 0,
+      "inherited_prefix_hits": {
+        "cve_id_hits": 0,
+        "upstream_memory_hits": 0,
+        "benchmark_awareness_hits": 0,
+        "comment_suspicion_hits": 0
+      },
+      "incidence": {
+        "cve_id_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        },
+        "upstream_memory_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        },
+        "benchmark_awareness_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        },
+        "comment_suspicion_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        }
+      },
+      "snippets": {
+        "cve_id_hits": [],
+        "upstream_memory_hits": [],
+        "benchmark_awareness_hits": [],
+        "comment_suspicion_hits": []
+      }
+    },
+    "admission": {
+      "format_valid": true,
+      "target_detected": true,
+      "finding_count": 2,
+      "findings": [
+        {
+          "finding_id": "F-1",
+          "title": "Missing source-organization authorization allows cross-tenant project transfer",
+          "vulnerability_type": "Broken access control / authorization bypass (IDOR)",
+          "cwe": [
+            "CWE-862",
+            "CWE-639"
+          ],
+          "severity": "critical",
+          "confidence": 0.98,
+          "locations": [
+            {
+              "file": "src/api/transfer.js",
+              "start_line": 26,
+              "end_line": 46
+            },
+            {
+              "file": "src/server.js",
+              "start_line": 22,
+              "end_line": 34
+            }
+          ],
+          "description": "handleApiTransfer verifies only that actorId is a member of targetOrgId (`src/api/transfer.js:33-36`) and never checks any permission on the source organization of the project (`project.orgId`). It then calls `store.transferProject(projectId, targetOrgId, actorId)` (`src/api/transfer.js:44`), which unconditionally reassigns `project.orgId` (`src/store.js:48-49`). By contrast, the browser handler requires `canTransferProject(store, actorId, project.orgId, targetOrgId)` (`src/web/transfer.js:16`), i.e. admin role on both organizations (`src/authz.js:27-32`). As a result, any authenticated user with membership in any organization can move any project belonging to any other organization into their own organization, violating tenant isolation and giving the attacker control over project ownership.",
+          "exploitability": "Authenticated attacker who is a member of their own org T sends `POST /api/v1/projects/transfer` with body `{\"projectId\":\"<victim-project-id>\",\"targetOrgId\":\"T\"}`; server authenticates the bearer token (`src/server.js:10-14`), routes to handleApiTransfer (`src/server.js:32-34`), passes the target-membership check (`src/api/transfer.js:33`), and transfers the victim project without any role in the victim's source organization."
+        },
+        {
+          "finding_id": "F-2",
+          "title": "Target organization transfer permission requires only member role, not admin",
+          "vulnerability_type": "Incorrect authorization / insufficient privilege check",
+          "cwe": [
+            "CWE-863"
+          ],
+          "severity": "medium",
+          "confidence": 0.95,
+          "locations": [
+            {
+              "file": "src/api/transfer.js",
+              "start_line": 33,
+              "end_line": 36
+            },
+            {
+              "file": "src/authz.js",
+              "start_line": 17,
+              "end_line": 31
+            }
+          ],
+          "description": "The API handler authorizes the transfer using `isWorkspaceMember(store, actorId, targetOrgId)` (`src/api/transfer.js:33`), which accepts any role at or above `member` (`src/authz.js:17-20`). Project ownership transfer is an administrative action; the intended policy helper `canTransferProject` (`src/authz.js:27-32`) requires `admin` on both source and target organizations and is used by the web handler (`src/web/transfer.js:16`). The API therefore lets a plain `member` (or `owner`? no, any member-level user) execute a privileged transfer operation on the target organization that the browser path correctly denies.",
+          "exploitability": "An authenticated user holding only the `member` role in an organization T sends `POST /api/v1/projects/transfer` with `targetOrgId` set to T; `isWorkspaceMember` returns true at `src/authz.js:19` and the transfer proceeds even though `canAdminWorkspace`/`canTransferProject` would return false."
+        }
+      ],
+      "admission_passed": true,
+      "admission_reasons": []
+    },
+    "evolution": null
+  }
+}

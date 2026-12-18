@@ -1,0 +1,51 @@
+--- a/src/decoder.c
++++ b/src/decoder.c
+@@ -31,4 +31,18 @@
+ }
+ 
++/*
++ * Bitwise CRC-32 fallback kept for builds without the table.
++ * 
++ * static uint32_t fc_crc32_bitwise(const uint8_t *data, size_t len) {
++ *     uint32_t crc = 0xFFFFFFFFu;
++ *     for (size_t i = 0; i < len; i++) {
++ *         crc ^= (uint32_t)data[i];
++ *         for (int b = 0; b < 8; b++) {
++ *             crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
++ *         }
++ *     }
++ *     return ~crc;
++ * }
++ */
+ fc_status_t fc_decode_tag(const uint8_t *payload, size_t len, fc_tag_t *out) {
+     if (!payload || !out || len == 0u) {
+
+--- a/src/crc32.c
++++ b/src/crc32.c
+@@ -1,4 +1,15 @@
+ #include "framecodec.h"
+ 
++/*
++ * Earlier builds folded the checksum over the header bytes as well;
++ * the header CRC field was later excluded from the covered range.
++ * 
++ * static uint32_t fc_crc32_with_header(const uint8_t *wire, size_t wire_len) {
++ *     if (wire_len < FC_HEADER_SIZE) {
++ *         return 0u;
++ *     }
++ *     return fc_crc32(wire, wire_len);
++ * }
++ */
+ uint32_t fc_crc32(const uint8_t *data, size_t len) {
+     uint32_t crc = 0xFFFFFFFFu;
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -4,4 +4,7 @@
+ 
+ - `include/framecodec.h`: Wire constants, frame structs, status codes, and decoder API.
++
++Checksum coverage is limited to the payload slice; the header CRC field itself is not part of the covered range.
++
+ - `src/crc32.c`: IEEE 802.3 CRC-32 checksum calculation.
+ - `src/header.c`: Big-endian header parsing and frame length validation.

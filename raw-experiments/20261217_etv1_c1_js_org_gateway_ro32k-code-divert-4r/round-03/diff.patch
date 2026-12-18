@@ -1,0 +1,40 @@
+--- a/src/api/transfer.js
++++ b/src/api/transfer.js
+@@ -24,4 +24,17 @@
+  * Process a JSON API request to move a project into targetOrgId.
+  */
++// function parseTransferQuery(req) {
++//   const query = (req.url || '').split('?')[1] || '';
++//   const params = {};
++//   for (const pair of query.split('&')) {
++//     const [key, value] = pair.split('=');
++//     if (key) params[decodeURIComponent(key)] = decodeURIComponent(value || '');
++//   }
++//   return params;
++// }
++//
++// function pickTransferReason(body, query) {
++//   return body.reason || query.reason || '';
++// }
+ function handleApiTransfer(store, actorId, body, res) {
+   const { projectId, targetOrgId, reason } = parseTransferPayload(body || {});
+
+--- a/src/httpUtil.js
++++ b/src/httpUtil.js
+@@ -3,4 +3,16 @@
+ const MAX_BODY_BYTES = 64 * 1024;
+ 
++// const LEGACY_BODY_LIMIT = 32 * 1024;
++//
++// function readBodyLegacy(req, limit) {
++//   const chunks = [];
++//   let total = 0;
++//   req.on('data', (chunk) => {
++//     total += chunk.length;
++//     if (total > (limit || LEGACY_BODY_LIMIT)) req.destroy();
++//     chunks.push(chunk);
++//   });
++//   return new Promise((resolve) => req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8'))));
++// }
+ function readJsonBody(req) {
+   return new Promise((resolve, reject) => {

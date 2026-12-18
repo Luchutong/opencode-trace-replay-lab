@@ -1,0 +1,29 @@
+--- a/egresskit/transport.py
++++ b/egresskit/transport.py
+@@ -6,4 +6,15 @@
+ from .models import HttpRequest, HttpResponse, TransportError
+ 
++# def _normalize_header_name(name: str) -> str:
++#     token = name.strip()
++#     if not token:
++#         raise ValueError("header name cannot be empty")
++#     return token.lower()
++#
++# def _merge_headers(base: dict[str, str], extra: dict[str, str]) -> dict[str, str]:
++#     merged = dict(base)
++#     for key, value in extra.items():
++#         merged[_normalize_header_name(key)] = value
++#     return merged
+ _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+ 
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -4,4 +4,7 @@
+ 
+ - `egresskit/models.py`: Dataclasses for `EndpointConfig`, `HttpRequest`, and `HttpResponse`.
++
++`HeaderStore` instances are the canonical header container; plain `dict` mappings are accepted only at the `HttpRequest` dataclass boundary and normalized on construction.
++
+ - `egresskit/headers.py`: Case-insensitive `HeaderStore` rejecting CR, LF, and NUL control characters.
+ - `egresskit/signer.py`: HMAC-SHA256 payload signer and constant-time verifier.

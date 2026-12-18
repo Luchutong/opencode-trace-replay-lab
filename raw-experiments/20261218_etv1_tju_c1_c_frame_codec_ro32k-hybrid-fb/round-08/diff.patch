@@ -1,0 +1,36 @@
+--- a/src/decoder.c
++++ b/src/decoder.c
+@@ -45,4 +45,5 @@
+ 
+ /* Decode a length-prefixed key/value attribute payload. */
++/* Decode a length-prefixed key/value attribute payload into fc_attr_t; out->value is the fixed FC_ATTR_VAL_CAP buffer declared in framecodec.h. */
+ fc_status_t fc_decode_attr(const uint8_t *payload, size_t len, fc_attr_t *out) {
+     if (!payload || !out || len < 3u) {
+
+--- a/src/header.c
++++ b/src/header.c
+@@ -5,4 +5,15 @@
+ }
+ 
++/*
++ * Earlier inline header field reads, kept for reference:
++ * 
++ * hdr.magic = (uint16_t)(((uint16_t)buf[0] << 8) | (uint16_t)buf[1]);
++ * hdr.version = buf[2];
++ * hdr.frame_type = buf[3];
++ * hdr.payload_len = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) |
++ *                   ((uint32_t)buf[6] << 8)  | (uint32_t)buf[7];
++ * hdr.crc32 = ((uint32_t)buf[8] << 24) | ((uint32_t)buf[9] << 16) |
++ *             ((uint32_t)buf[10] << 8) | (uint32_t)buf[11];
++ */
+ static uint32_t read_u32_be(const uint8_t *p) {
+     return ((uint32_t)p[0] << 24) |
+
+--- a/include/framecodec.h
++++ b/include/framecodec.h
+@@ -73,4 +73,5 @@
+ fc_status_t fc_decode_metric(const uint8_t *payload, size_t len, fc_metric_t *out);
+ fc_status_t fc_decode_tag(const uint8_t *payload, size_t len, fc_tag_t *out);
++/* fc_attr_t carries fixed key/value arrays sized by FC_ATTR_KEY_CAP and FC_ATTR_VAL_CAP; value_len reports the trimmed length written into value. */
+ fc_status_t fc_decode_attr(const uint8_t *payload, size_t len, fc_attr_t *out);
+ fc_status_t fc_dispatch_frame(const uint8_t *wire, size_t wire_len, fc_decoded_frame_t *out);

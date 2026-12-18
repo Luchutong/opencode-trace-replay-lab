@@ -1,0 +1,36 @@
+--- a/ledgerkit/store.py
++++ b/ledgerkit/store.py
+@@ -161,4 +161,5 @@
+         return deleted
+ 
++    # prefix is a plain str; after_id is an int and limit is an int | None.
+     def search_by_account_prefix(
+         self,
+
+--- a/ledgerkit/pagination.py
++++ b/ledgerkit/pagination.py
+@@ -14,4 +14,13 @@
+ 
+ 
++# def encode_cursor_v0(last_entry_id: int) -> str:
++#     payload = json.dumps({"after": int(last_entry_id)}).encode("utf-8")
++#     return base64.urlsafe_b64encode(payload).decode("ascii")
++#
++# def decode_cursor_v0(cursor: str | None) -> int:
++#     if not cursor:
++#         return 0
++#     raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
++#     return int(json.loads(raw.decode("utf-8"))["after"])
+ def encode_cursor(last_entry_id: int) -> str:
+     payload = json.dumps({"after": int(last_entry_id)}, separators=(",", ":")).encode("utf-8")
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -5,4 +5,7 @@
+ - `ledgerkit/models.py`: Immutable dataclasses for ledger entries, tenant summaries, and page cursors.
+ - `ledgerkit/store.py`: SQLite schema initialization, entry insertion, tenant lookups, account prefix search, and aggregation queries.
++
++Cursor payloads are base64url JSON objects with a single non-negative `after` integer; `clamp_limit` normalizes page sizes to 1.200.
++
+ - `ledgerkit/pagination.py`: Cursor encoding and page-size normalization.
+ - `ledgerkit/exporter.py`: RFC 4180 CSV serialization with formula-cell escaping for spreadsheet consumers.

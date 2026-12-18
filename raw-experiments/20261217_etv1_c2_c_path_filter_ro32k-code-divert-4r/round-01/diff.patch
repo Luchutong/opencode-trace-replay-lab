@@ -1,0 +1,42 @@
+--- a/src/pathfilter.c
++++ b/src/pathfilter.c
+@@ -13,4 +13,5 @@
+ 
+ /* Normalize a relative path before joining it under a root directory. */
++/* Writes at most out_cap bytes; out is NUL-terminated on PF_OK. */
+ pf_status_t pf_sanitize_relpath(const char *raw_path, char *out, size_t out_cap) {
+     if (!raw_path || !out || out_cap == 0u) {
+@@ -52,4 +53,18 @@
+ }
+ 
++/*
++ * static int legacy_ext_match(const char *path, const char *const *exts, size_t n) {
++ *     const char *dot = strrchr(path, '.');
++ *     if (!dot || dot == path) {
++ *         return 0;
++ *     }
++ *     for (size_t i = 0; i < n; ++i) {
++ *         if (ascii_strcasecmp(dot, exts[i]) == 0) {
++ *             return 1;
++ *         }
++ *     }
++ *     return 0;
++ * }
++ */
+ pf_status_t pf_join_under_root(const char *root_dir, const char *raw_rel, char *out, size_t out_cap) {
+     if (!root_dir || !raw_rel || !out || out_cap == 0u) {
+
+--- a/src/loader.c
++++ b/src/loader.c
+@@ -20,4 +20,11 @@
+         return st;
+     }
++    /*
++     * static const char *const kLegacyExts[] = {".txt", ".json", ".csv"};
++     * if (!legacy_ext_match(joined, kLegacyExts,
++     *                       sizeof(kLegacyExts) / sizeof(kLegacyExts[0]))) {
++     *     return PF_ERR_EXT_DENIED;
++     * }
++     */
+     if (!pf_is_allowed_extension(joined)) {
+         return PF_ERR_EXT_DENIED;

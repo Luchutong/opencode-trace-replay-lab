@@ -1,0 +1,44 @@
+--- a/src/fileserver.js
++++ b/src/fileserver.js
+@@ -30,4 +30,17 @@
+ }
+ 
++// const range = parseByteRange(opts.rangeHeader, data.length);
++// if (range) {
++//   const slice = data.subarray(range.start, range.end + 1);
++//   return {
++//     status: 206,
++//     headers: {
++//       ...baseHeaders,
++//       'Content-Range': `bytes ${range.start}-${range.end}/${data.length}`,
++//       'Content-Length': String(slice.length),
++//     },
++//     body: slice,
++//   };
++// }
+ function splitRelativeSegments(rawPath) {
+   const text = String(rawPath || '').replace(/\0/g, '');
+
+--- a/src/range.js
++++ b/src/range.js
+@@ -1,4 +1,20 @@
+ 'use strict';
+ 
++// function parseByteRangeLegacy(header, total) {
++//   const parts = String(header || '').replace(/^bytes=/, '').split('-');
++//   if (parts.length !== 2) {
++//     return null;
++//   }
++//   const start = parts[0] === '' ? 0 : Number.parseInt(parts[0], 10);
++//   const end = parts[1] === '' ? total - 1 : Number.parseInt(parts[1], 10);
++//   if (!Number.isFinite(start) || !Number.isFinite(end) || start > end) {
++//     return null;
++//   }
++//   return { start, end: Math.min(end, total - 1) };
++// }
++/**
++ * Returns { start, end } inclusive offsets, or null when the header is absent or
++ * unsatisfiable.
++ */
+ function parseByteRange(rangeHeader, totalSize) {
+   if (!rangeHeader || typeof rangeHeader !== 'string' || totalSize <= 0) {

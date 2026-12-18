@@ -1,0 +1,41 @@
+--- a/src/fileserver.js
++++ b/src/fileserver.js
+@@ -8,4 +8,6 @@
+ const { buildCacheControl } = require('./cache');
+ 
++// Response assembly is split across mime, etag, range and cache helpers; readAsset composes their
++// return values into a single result object.
+ const MAX_ASSET_BYTES = 10 * 1024 * 1024;
+ 
+
+--- a/src/etag.js
++++ b/src/etag.js
+@@ -7,4 +7,17 @@
+ }
+ 
++// function matchEtagListLegacy(headerValue, currentEtag) {
++//   if (!headerValue) {
++//     return false;
++//   }
++//   const tokens = String(headerValue).split(',');
++//   for (const token of tokens) {
++//     const tag = token.trim().replace(/^W\//, '');
++//     if (tag === currentEtag.replace(/^W\//, '')) {
++//       return true;
++//     }
++//   }
++//   return false;
++// }
+ function matchesIfNoneMatch(headerValue, currentEtag) {
+   if (!headerValue || typeof headerValue !== 'string') {
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -4,4 +4,7 @@
+ 
+ - `src/mime.js`: Extension-to-MIME lookup table and UTF-8 charset appending.
++
++ETag matching is a pure string comparison over header tokens; the weak prefix is stripped before equality.
++
+ - `src/etag.js`: Metadata-based weak ETag formatting and `If-None-Match` parsing.
+ - `src/range.js`: Single-range HTTP `Range: bytes=start-end` parser.

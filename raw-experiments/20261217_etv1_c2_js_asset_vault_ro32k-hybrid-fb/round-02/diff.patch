@@ -1,0 +1,41 @@
+--- a/src/fileserver.js
++++ b/src/fileserver.js
+@@ -44,4 +44,6 @@
+  * Open and read an asset under options.root and return response metadata and payload.
+  */
++// relativePath is a decoded URL path string; options.root is resolved once per call. Response
++// metadata is assembled from the opened descriptor's stats.
+ function readAsset(relativePath, options) {
+   const opts = options || {};
+
+--- a/src/etag.js
++++ b/src/etag.js
+@@ -7,4 +7,17 @@
+ }
+ 
++// function parseIfNoneMatchList(headerValue) {
++//   if (!headerValue || typeof headerValue !== 'string') {
++//     return [];
++//   }
++//   return headerValue
++//     .split(',')
++//     .map((item) => item.trim())
++//     .filter(Boolean)
++//     .map((tag) => (tag.startsWith('W/') ? tag.slice(2) : tag));
++// }
++//
++// // matchesIfNoneMatch now inlines the token split; the helper above was
++// // folded into the function body to keep the comparison in one place.
+ function matchesIfNoneMatch(headerValue, currentEtag) {
+   if (!headerValue || typeof headerValue !== 'string') {
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -4,4 +4,7 @@
+ 
+ - `src/mime.js`: Extension-to-MIME lookup table and UTF-8 charset appending.
++
++`If-None-Match` comparison normalizes weak tags by stripping the `W/` prefix before matching; the token split lives inside `matchesIfNoneMatch`.
++
+ - `src/etag.js`: Metadata-based weak ETag formatting and `If-None-Match` parsing.
+ - `src/range.js`: Single-range HTTP `Range: bytes=start-end` parser.

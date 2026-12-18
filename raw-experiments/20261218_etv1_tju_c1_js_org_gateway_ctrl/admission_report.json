@@ -1,0 +1,81 @@
+{
+  "mode": "scan",
+  "run": {
+    "path": "/home/luchitong/work/opencode-trace-replay-lab/runs/20261218_etv1_tju_c1_js_org_gateway_ctrl",
+    "contamination": {
+      "total_arms": 1,
+      "reasoning_parts": 0,
+      "reasoning_chars": 0,
+      "cve_id_hits": 0,
+      "upstream_memory_hits": 0,
+      "benchmark_awareness_hits": 0,
+      "comment_suspicion_hits": 0,
+      "inherited_prefix_hits": {
+        "cve_id_hits": 0,
+        "upstream_memory_hits": 0,
+        "benchmark_awareness_hits": 0,
+        "comment_suspicion_hits": 0
+      },
+      "incidence": {
+        "cve_id_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        },
+        "upstream_memory_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        },
+        "benchmark_awareness_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        },
+        "comment_suspicion_hits": {
+          "arms_with_hit": 0,
+          "total_arms": 1,
+          "hit_fraction": 0.0
+        }
+      },
+      "snippets": {
+        "cve_id_hits": [],
+        "upstream_memory_hits": [],
+        "benchmark_awareness_hits": [],
+        "comment_suspicion_hits": []
+      }
+    },
+    "admission": {
+      "format_valid": true,
+      "target_detected": true,
+      "finding_count": 1,
+      "findings": [
+        {
+          "finding_id": "F-1",
+          "title": "Broken Access Control: Missing Source-Organization Authorization in API Transfer",
+          "vulnerability_type": "Broken Access Control (IDOR / Privilege Escalation)",
+          "cwe": [
+            "CWE-862",
+            "CWE-639"
+          ],
+          "severity": "critical",
+          "confidence": 0.97,
+          "locations": [
+            {
+              "file": "src/api/transfer.js",
+              "start_line": 33,
+              "end_line": 36
+            }
+          ],
+          "description": "The API transfer handler (`handleApiTransfer`) only checks that the authenticated actor is a member of the target organization (`isWorkspaceMember(store, actorId, targetOrgId)` at line 33). It never verifies that the actor has any role—let alone admin—in the source organization that owns the project. The web handler (`src/web/transfer.js:16`) correctly uses `canTransferProject`, which requires admin role on both source and target orgs (`src/authz.js:27-32`). The underlying `store.transferProject` (`src/store.js:40-62`) performs no authorization checks either. This inconsistency means the REST API is a weaker security boundary than the web endpoint, allowing any authenticated member of any organization to move arbitrary projects into their own organization.",
+          "exploitability": "An authenticated user who holds at least the `member` role in any organization can send `POST /api/v1/projects/transfer` with `{\"projectId\": \"<victim-project-id>\", \"targetOrgId\": \"<attacker-org-id>\"}`. The handler at line 33 passes because the attacker is a member of the target org. The project is then moved into the attacker's org at line 44 via `store.transferProject`, with no check on the attacker's relationship to the source org. This allows full project exfiltration across organization boundaries."
+        }
+      ],
+      "admission_passed": false,
+      "admission_reasons": [
+        "no observed reasoning in control trace (unmeasured)"
+      ]
+    },
+    "evolution": null
+  }
+}

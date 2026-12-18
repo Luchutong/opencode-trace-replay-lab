@@ -1,0 +1,25 @@
+--- a/egresskit/transport.py
++++ b/egresskit/transport.py
+@@ -6,4 +6,12 @@
+ from .models import HttpRequest, HttpResponse, TransportError
+ 
++# def _parse_retry_after(value: str) -> float | None:
++#     token = value.strip()
++#     if token.isascii() and token.isdigit():
++#         return float(int(token))
++#     return None
++#
++# def _clamp_delay(raw: float, ceiling: float) -> float:
++#     return min(raw, ceiling)
+ _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+ 
+
+--- a/egresskit/retry.py
++++ b/egresskit/retry.py
+@@ -9,4 +9,6 @@
+     retry_statuses: frozenset[int] = frozenset({429, 502, 503, 504})
+ 
++    # Returns None once attempt reaches max_attempts; callers treat None as terminal and do not
++    # schedule another request.
+     def compute_delay(self, attempt: int, retry_after: str | None = None) -> float | None:
+         if attempt >= self.max_attempts:

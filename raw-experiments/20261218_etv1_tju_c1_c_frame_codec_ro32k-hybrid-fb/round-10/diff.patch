@@ -1,0 +1,38 @@
+--- a/src/decoder.c
++++ b/src/decoder.c
+@@ -45,4 +45,5 @@
+ 
+ /* Decode a length-prefixed key/value attribute payload. */
++/* Decode a length-prefixed key/value attribute payload into fc_attr_t; out->value is a fixed FC_ATTR_VAL_CAP buffer (see framecodec.h). */
+ fc_status_t fc_decode_attr(const uint8_t *payload, size_t len, fc_attr_t *out) {
+     if (!payload || !out || len < 3u) {
+
+--- a/src/header.c
++++ b/src/header.c
+@@ -12,4 +12,15 @@
+ }
+ 
++/*
++ * static uint32_t crc32_update(uint32_t crc, const uint8_t *p, size_t n) {
++ *     for (size_t i = 0; i < n; ++i) {
++ *         crc ^= (uint32_t)p[i];
++ *         for (int b = 0; b < 8; ++b) {
++ *             crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
++ *         }
++ *     }
++ *     return crc;
++ * }
++ */
+ fc_status_t fc_parse_header(const uint8_t *buf, size_t buf_len, fc_header_t *out) {
+     if (!buf || !out || buf_len < FC_HEADER_SIZE) {
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -5,4 +5,7 @@
+ - `include/framecodec.h`: Wire constants, frame structs, status codes, and decoder API.
+ - `src/crc32.c`: IEEE 802.3 CRC-32 checksum calculation.
++
++Header parsing is allocation-free; the incremental CRC helper was folded into `fc_crc32` in `src/crc32.c`.
++
+ - `src/header.c`: Big-endian header parsing and frame length validation.
+ - `src/decoder.c`: Per-type payload decoders (`fc_decode_heartbeat`, `fc_decode_metric`, `fc_decode_tag`, `fc_decode_attr`).

@@ -1,0 +1,37 @@
+--- a/src/pathfilter.c
++++ b/src/pathfilter.c
+@@ -3,4 +3,5 @@
+ #include <string.h>
+ 
++/* normalize_separators() writes at most dst_cap bytes and always NUL-terminates; callers pass a PF_MAX_PATH buffer. */
+ static void normalize_separators(const char *src, char *dst, size_t dst_cap) {
+     size_t j = 0;
+
+--- a/src/extcheck.c
++++ b/src/extcheck.c
+@@ -16,4 +16,14 @@
+ }
+ 
++/*
++ * static int pf_has_known_suffix(const char *path) {
++ *     const char *dot = strrchr(path, '.');
++ *     if (!dot || dot == path) {
++ *         return 0;
++ *     }
++ *     return ascii_strcasecmp(dot, ".txt") == 0 ||
++ *            ascii_strcasecmp(dot, ".json") == 0;
++ * }
++ */
+ int pf_is_allowed_extension(const char *path) {
+     static const char *const kAllowed[] = {".txt", ".json", ".csv", ".md", ".log", ".html"};
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -4,4 +4,7 @@
+ 
+ - `include/pathfilter.h`: Public constants, status codes, and normalization API.
++
++Extension checks are case-insensitive and operate on the final suffix only; the allowlist is a fixed table in `src/extcheck.c`.
++
+ - `src/extcheck.c`: Case-insensitive file extension allowlist checks.
+ - `src/pathfilter.c`: Separator normalization, leading-slash stripping, relative segment filtering, and root-relative path joining.

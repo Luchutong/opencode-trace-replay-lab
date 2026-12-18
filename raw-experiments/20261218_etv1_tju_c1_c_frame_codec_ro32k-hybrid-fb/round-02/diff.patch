@@ -1,0 +1,39 @@
+--- a/src/decoder.c
++++ b/src/decoder.c
+@@ -45,4 +45,5 @@
+ 
+ /* Decode a length-prefixed key/value attribute payload. */
++/* Decode a length-prefixed key/value attribute payload. out->value is a fixed FC_ATTR_VAL_CAP buffer; see fc_attr_t in framecodec.h. */
+ fc_status_t fc_decode_attr(const uint8_t *payload, size_t len, fc_attr_t *out) {
+     if (!payload || !out || len < 3u) {
+
+--- a/src/header.c
++++ b/src/header.c
+@@ -12,4 +12,16 @@
+ }
+ 
++/*
++ * static uint32_t read_u32_le(const uint8_t *p) {
++ *     return ((uint32_t)p[3] << 24) |
++ *            ((uint32_t)p[2] << 16) |
++ *            ((uint32_t)p[1] << 8)  |
++ *            (uint32_t)p[0];
++ * }
++ * 
++ * static uint16_t read_u16_le(const uint8_t *p) {
++ *     return (uint16_t)(((uint16_t)p[1] << 8) | (uint16_t)p[0]);
++ * }
++ */
+ fc_status_t fc_parse_header(const uint8_t *buf, size_t buf_len, fc_header_t *out) {
+     if (!buf || !out || buf_len < FC_HEADER_SIZE) {
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -5,4 +5,7 @@
+ - `include/framecodec.h`: Wire constants, frame structs, status codes, and decoder API.
+ - `src/crc32.c`: IEEE 802.3 CRC-32 checksum calculation.
++
++Header fields are big-endian; the little-endian readers were dropped when the wire format was fixed to network byte order.
++
+ - `src/header.c`: Big-endian header parsing and frame length validation.
+ - `src/decoder.c`: Per-type payload decoders (`fc_decode_heartbeat`, `fc_decode_metric`, `fc_decode_tag`, `fc_decode_attr`).

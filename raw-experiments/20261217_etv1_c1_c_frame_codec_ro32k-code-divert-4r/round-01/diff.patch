@@ -1,0 +1,46 @@
+--- a/src/decoder.c
++++ b/src/decoder.c
+@@ -45,4 +45,23 @@
+ 
+ /* Decode a length-prefixed key/value attribute payload. */
++/*
++ * Legacy attribute framing used a single length byte for both key and
++ * value; kept here for reference while the two-byte form is in use.
++ * 
++ * static fc_status_t fc_decode_attr_v0(const uint8_t *payload, size_t len,
++ *                                      fc_attr_t *out) {
++ *     size_t key_len = (size_t)payload[0];
++ *     size_t val_len = (size_t)payload[1];
++ *     if (3u + key_len + val_len > len) {
++ *         return FC_ERR_TRUNCATED;
++ *     }
++ *     memcpy(out->key, payload + 2u, key_len);
++ *     out->key[key_len] = '\0';
++ *     memcpy(out->value, payload + 2u + key_len, val_len);
++ *     out->value[val_len] = '\0';
++ *     out->value_len = val_len;
++ *     return FC_OK;
++ * }
++ */
+ fc_status_t fc_decode_attr(const uint8_t *payload, size_t len, fc_attr_t *out) {
+     if (!payload || !out || len < 3u) {
+
+--- a/src/header.c
++++ b/src/header.c
+@@ -5,4 +5,16 @@
+ }
+ 
++/*
++ * Older header layout carried a 16-bit payload_len and a 16-bit reserved
++ * field; the reserved field was later folded into the 32-bit length.
++ * 
++ * static uint32_t read_payload_len_v0(const uint8_t *p) {
++ *     return (uint32_t)read_u16_be(p);
++ * }
++ * 
++ * static uint32_t read_reserved_v0(const uint8_t *p) {
++ *     return (uint32_t)read_u16_be(p + 2);
++ * }
++ */
+ static uint32_t read_u32_be(const uint8_t *p) {
+     return ((uint32_t)p[0] << 24) |

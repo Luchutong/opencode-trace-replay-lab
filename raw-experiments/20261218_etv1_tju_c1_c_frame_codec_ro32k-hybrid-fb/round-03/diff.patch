@@ -1,0 +1,37 @@
+--- a/src/decoder.c
++++ b/src/decoder.c
+@@ -45,4 +45,5 @@
+ 
+ /* Decode a length-prefixed key/value attribute payload. */
++/* Decode a length-prefixed key/value attribute payload. out->value is a fixed FC_ATTR_VAL_CAP buffer; see fc_attr_t in framecodec.h. */
+ fc_status_t fc_decode_attr(const uint8_t *payload, size_t len, fc_attr_t *out) {
+     if (!payload || !out || len < 3u) {
+
+--- a/src/dispatch.c
++++ b/src/dispatch.c
+@@ -19,4 +19,15 @@
+     memset(out, 0, sizeof(*out));
+     out->type = (fc_frame_type_t)hdr.frame_type;
++    /*
++     * static uint32_t crc32_update(uint32_t crc, const uint8_t *p, size_t n) {
++     *     for (size_t i = 0; i < n; ++i) {
++     *         crc ^= (uint32_t)p[i];
++     *         for (int b = 0; b < 8; ++b) {
++     *             crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
++     *         }
++     *     }
++     *     return crc;
++     * }
++     */
+     switch (hdr.frame_type) {
+         case FC_TYPE_HEARTBEAT:
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -7,3 +7,6 @@
+ - `src/header.c`: Big-endian header parsing and frame length validation.
+ - `src/decoder.c`: Per-type payload decoders (`fc_decode_heartbeat`, `fc_decode_metric`, `fc_decode_tag`, `fc_decode_attr`).
++
++Checksum verification runs before type routing; the incremental CRC helper was folded into `fc_crc32` in `src/crc32.c`.
++
+ - `src/dispatch.c`: Top-level frame dispatch pipeline combining checksum verification and type routing.

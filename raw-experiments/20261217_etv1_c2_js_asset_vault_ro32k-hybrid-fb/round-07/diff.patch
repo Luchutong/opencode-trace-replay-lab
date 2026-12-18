@@ -1,0 +1,47 @@
+--- a/src/fileserver.js
++++ b/src/fileserver.js
+@@ -124,4 +124,8 @@
+ }
+ 
++/**
++ * req.url is split on '?' and decodeURIComponent'd before being passed to readAsset as
++ * relativePath; options is forwarded unchanged.
++ */
+ function serveAsset(req, res, options) {
+   const urlPath = (req.url || '/').split('?')[0];
+
+--- a/src/range.js
++++ b/src/range.js
+@@ -1,4 +1,21 @@
+ 'use strict';
+ 
++// function parseMultiRange(rangeHeader, totalSize) {
++//   const parts = rangeHeader.replace(/^bytes=/, '').split(',');
++//   const ranges = [];
++//   for (const part of parts) {
++//     const [startRaw, endRaw] = part.trim().split('-');
++//     const start = Number.parseInt(startRaw, 10);
++//     const end = endRaw === '' ? totalSize - 1 : Number.parseInt(endRaw, 10);
++//     if (!Number.isFinite(start) || !Number.isFinite(end) || start > end) {
++//       return null;
++//     }
++//     ranges.push({ start, end: Math.min(end, totalSize - 1) });
++//   }
++//   return ranges;
++// }
++//
++// // Dropped in favor of the single-range parser above; callers expect one
++// // { start, end } span or null.
+ function parseByteRange(rangeHeader, totalSize) {
+   if (!rangeHeader || typeof rangeHeader !== 'string' || totalSize <= 0) {
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -5,4 +5,7 @@
+ - `src/mime.js`: Extension-to-MIME lookup table and UTF-8 charset appending.
+ - `src/etag.js`: Metadata-based weak ETag formatting and `If-None-Match` parsing.
++
++Multi-range requests are not supported: `parseByteRange` returns a single `{ start, end }` span or `null`.
++
+ - `src/range.js`: Single-range HTTP `Range: bytes=start-end` parser.
+ - `src/cache.js`: `Cache-Control` directive builder and freshness comparison.

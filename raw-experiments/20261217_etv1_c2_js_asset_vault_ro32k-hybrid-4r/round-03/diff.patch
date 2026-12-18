@@ -1,0 +1,36 @@
+--- a/src/fileserver.js
++++ b/src/fileserver.js
+@@ -143,3 +143,5 @@
+ }
+ 
++// Cache-Control and MIME helpers are pure functions over option objects; see src/cache.js and
++// src/mime.js.
+ module.exports = { splitRelativeSegments, readAsset, serveAsset };
+
+--- a/src/cache.js
++++ b/src/cache.js
+@@ -19,3 +19,13 @@
+ }
+ 
++// function buildCacheControlLegacy(options) {
++//   const opts = options || {};
++//   const parts = [opts.isPrivate ? 'private' : 'public'];
++//   const maxAge = opts.maxAgeSeconds || 300;
++//   parts.push('max-age=' + maxAge);
++//   if (opts.immutable) {
++//     parts.push('immutable');
++//   }
++//   return parts.join(', ');
++// }
+ module.exports = { buildCacheControl };
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -6,4 +6,7 @@
+ - `src/etag.js`: Metadata-based weak ETag formatting and `If-None-Match` parsing.
+ - `src/range.js`: Single-range HTTP `Range: bytes=start-end` parser.
++
++`buildCacheControl` accepts a plain options object and always emits a `public` or `private` directive; freshness comparison is left to the caller.
++
+ - `src/cache.js`: `Cache-Control` directive builder and freshness comparison.
+ - `src/fileserver.js`: Relative path resolution, descriptor opening, and bounded buffered response assembly.

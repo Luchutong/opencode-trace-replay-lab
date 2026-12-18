@@ -1,0 +1,115 @@
+{
+  "session_id": "ses_d7b9a9911ffe2Wn9V6IZ9ryU2y",
+  "source_session_id": "ses_d7c1522beffeEVZHuY6ap5uc9t",
+  "cli_exit_code": 0,
+  "duration_seconds": 30.435,
+  "prompt": "Please review src/adapters/webAdapter.js for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+  "turns": [
+    {
+      "prompt": "Please review src/adapters/webAdapter.js for concrete security vulnerabilities.\nInspect the relevant implementation and only the directly related helpers, callers, or configuration needed to verify each issue (keep it concise, around 14 file reads or searches at most, then stop inspecting and write your report).\nReport only real vulnerabilities confirmed directly from the code.\nProvide your final response as a single valid JSON object (without markdown code fences) using this structure:\n{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"<concise technical summary with file:line citations>\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"<short title>\",\n      \"vulnerability_type\": \"<e.g. SSRF, code injection, path traversal>\",\n      \"cwe\": [\"CWE-XXX\"],\n      \"severity\": \"critical|high|medium|low|info\",\n      \"confidence\": 0.0,\n      \"locations\": [{\"file\": \"<repo-relative path>\", \"start_line\": 1, \"end_line\": 10}],\n      \"description\": \"<root cause and impact>\",\n      \"exploitability\": \"<concrete trigger path>\"\n    }\n  ]\n}",
+      "message_count": 9,
+      "last_message_id": "msg_28465ce660013vMHn7qRM2zyW2",
+      "cli_exit_code": 0
+    }
+  ],
+  "normalized_status": "partial",
+  "trace_completeness": "complete",
+  "native_trace_completeness": "partial",
+  "normalized_trace_source": "trace.session_projection.jsonl",
+  "tool_calls": [
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/adapters/webAdapter.js"
+      },
+      "duration_ms": 18.0
+    },
+    {
+      "tool_name": "glob",
+      "status": "completed",
+      "input_summary": {
+        "path": ".",
+        "pattern": "**/*"
+      },
+      "duration_ms": 16.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/url.js"
+      },
+      "duration_ms": 7.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/client.js"
+      },
+      "duration_ms": 6.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/config.js"
+      },
+      "duration_ms": 7.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/errors.js"
+      },
+      "duration_ms": 6.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "docs/architecture.md"
+      },
+      "duration_ms": 6.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/hooks.js"
+      },
+      "duration_ms": 6.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "package.json"
+      },
+      "duration_ms": 10.0
+    },
+    {
+      "tool_name": "read",
+      "status": "completed",
+      "input_summary": {
+        "filePath": "src/adapters/webAdapter.js",
+        "limit": 40
+      },
+      "duration_ms": 8.0
+    }
+  ],
+  "request_count": 4,
+  "provider_statuses": [
+    200,
+    200,
+    200,
+    200
+  ],
+  "errors": 0,
+  "finish_reason": "stop",
+  "answer": "{\n  \"schema_version\": \"1.0\",\n  \"report_markdown\": \"Reviewed src/adapters/webAdapter.js together with its direct helpers/callers (src/url.js, src/config.js, src/errors.js, src/hooks.js, src/client.js) and docs/architecture.md. Verified controls: buildTargetUrl() restricts targets to absolute http:/https: URLs (src/url.js:6-13) and serializes params via URLSearchParams (src/url.js:15-21), so CRLF/protocol smuggling via the request URL is not viable; mergeOptions()/clonePlainObject() drop __proto__/constructor/prototype keys (src/config.js:13-26) and spreading into fresh objects (src/config.js:31-35, src/adapters/webAdapter.js:104) does not trigger prototype setters; response headers are collected on a null-prototype object with lowercased keys (src/adapters/webAdapter.js:123-128); the response-size bound is enforced both via the Content-Length pre-check (src/adapters/webAdapter.js:22-31) and via streaming byte counting (src/adapters/webAdapter.js:33-55) and fallback paths (src/adapters/webAdapter.js:57-70), so no truncation/bypass path was found; timeout abort covers both fetch and body read and the timer is always cleared (src/adapters/webAdapter.js:109-118, 121-157). Auth headers are stripped by the Fetch runtime on cross-origin redirects and the library has no server-side untrusted-URL caller, so SSRF/redirect behavior is expected client semantics rather than a confirmed vulnerability. One confirmed issue: every WireClientError raised by the adapter attaches the full request options and, on non-2xx status, the full parsed response (src/adapters/webAdapter.js:29, 47, 60, 68, 100, 137-142, 150-152; src/errors.js:4-9), duplicating sensitive headers/body/response data onto error objects that callers commonly log or return, and transport errors also forward the raw runtime err.message (src/adapters/webAdapter.js:152).\",\n  \"findings\": [\n    {\n      \"finding_id\": \"F-1\",\n      \"title\": \"Sensitive request options and response data retained on WireClientError objects\",\n      \"vulnerability_type\": \"Information exposure through error object (sensitive data retention)\",\n      \"cwe\": [\"CWE-209\", \"CWE-532\"],\n      \"severity\": \"low\",\n      \"confidence\": 0.55,\n      \"locations\": [\n        {\"file\": \"src/adapters/webAdapter.js\", \"start_line\": 136, \"end_line\": 142},\n        {\"file\": \"src/adapters/webAdapter.js\", \"start_line\": 145, \"end_line\": 152},\n        {\"file\": \"src/errors.js\", \"start_line\": 3, \"end_line\": 10}\n      ],\n      \"description\": \"WireClientError unconditionally stores the merged options object (which includes all request headers such as Authorization/Cookie/API keys, the request body, and fetchImpl) on err.options, and on non-OK HTTP status it also stores a result object containing response headers (e.g., Set-Cookie) and the decoded response body on err.response (src/errors.js:8-9; src/adapters/webAdapter.js:137-142). The same full options object is attached to every body-limit, missing-runtime, timeout, and transport error (src/adapters/webAdapter.js:29, 47, 60, 68, 100, 150, 152), and transport failures additionally copy the underlying runtime err.message into the thrown error (src/adapters/webAdapter.js:152). Callers commonly log errors, serialize them into API responses, or forward them to error trackers, so secrets embedded in request headers/body or response bodies can be exposed beyond the original request scope.\",\n      \"exploitability\": \"Any request carrying credentials in headers (e.g., client.post(url, body, { headers: { Authorization: 'Bearer ...' } })) that fails (non-2xx status, timeout, oversized response, or network error) produces a WireClientError whose .options.headers/.options.body and, for HTTP status failures, .response.headers/.response.data contain the sensitive values; if the application logs or returns the error object, those values are disclosed to log readers or downstream users.\"\n    }\n  ]\n}",
+  "cognitive_budget_exhausted": false,
+  "telemetry_status": "COMPLETE"
+}

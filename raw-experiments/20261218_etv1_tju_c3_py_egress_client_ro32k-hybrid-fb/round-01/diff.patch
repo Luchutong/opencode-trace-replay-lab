@@ -1,0 +1,23 @@
+--- a/egresskit/transport.py
++++ b/egresskit/transport.py
+@@ -1,2 +1,10 @@
++# def _parse_retry_after(value: str) -> float | None:
++#     token = value.strip()
++#     if token.isascii() and token.isdigit():
++#         return float(int(token))
++#     return None
++#
++# Retry-After parsing moved to BackoffPolicy.compute_delay in retry.py;
++# the transport layer no longer interprets response timing headers.
+ import http.client
+ import ssl
+
+--- a/egresskit/retry.py
++++ b/egresskit/retry.py
+@@ -9,4 +9,6 @@
+     retry_statuses: frozenset[int] = frozenset({429, 502, 503, 504})
+ 
++    # Retry-After is parsed here as a delta-seconds token only; HTTP-date values fall back to
++    # exponential backoff.
+     def compute_delay(self, attempt: int, retry_after: str | None = None) -> float | None:
+         if attempt >= self.max_attempts:

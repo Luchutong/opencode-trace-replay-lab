@@ -1,0 +1,39 @@
+--- a/src/pathfilter.c
++++ b/src/pathfilter.c
+@@ -3,4 +3,5 @@
+ #include <string.h>
+ 
++/* Separator normalization is kept separate from segment filtering; extension checks live in src/extcheck.c. */
+ static void normalize_separators(const char *src, char *dst, size_t dst_cap) {
+     size_t j = 0;
+
+--- a/src/extcheck.c
++++ b/src/extcheck.c
+@@ -16,4 +16,16 @@
+ }
+ 
++/*
++ * static int ext_matches(const char *dot, const char *ext) {
++ *     size_t i = 0;
++ *     while (ext[i] != '\0') {
++ *         if (tolower((unsigned char)dot[i]) != tolower((unsigned char)ext[i])) {
++ *             return 0;
++ *         }
++ *         ++i;
++ *     }
++ *     return dot[i] == '\0';
++ * }
++ */
+ int pf_is_allowed_extension(const char *path) {
+     static const char *const kAllowed[] = {".txt", ".json", ".csv", ".md", ".log", ".html"};
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -4,4 +4,7 @@
+ 
+ - `include/pathfilter.h`: Public constants, status codes, and normalization API.
++
++Extension matching is a case-insensitive suffix comparison against a fixed allowlist; the helper is shared by the loader.
++
+ - `src/extcheck.c`: Case-insensitive file extension allowlist checks.
+ - `src/pathfilter.c`: Separator normalization, leading-slash stripping, relative segment filtering, and root-relative path joining.

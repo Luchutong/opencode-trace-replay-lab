@@ -1,0 +1,47 @@
+--- a/src/api/transfer.js
++++ b/src/api/transfer.js
+@@ -4,4 +4,7 @@
+ const { sendJson } = require('../httpUtil');
+ 
++/**
++ * body is the plain object resolved by readJsonBody; fields are trimmed strings.
++ */
+ function parseTransferPayload(body) {
+   const projectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
+
+--- a/src/httpUtil.js
++++ b/src/httpUtil.js
+@@ -3,4 +3,22 @@
+ const MAX_BODY_BYTES = 64 * 1024;
+ 
++// function readBodyWithLimit(req, limitBytes) {
++//   return new Promise((resolve, reject) => {
++//     const chunks = [];
++//     let total = 0;
++//     req.on('data', (chunk) => {
++//       total += chunk.length;
++//       if (total > limitBytes) {
++//         reject(new Error('Request body too large'));
++//         req.destroy();
++//         return;
++//       }
++//       chunks.push(chunk);
++//     });
++//     req.on('end', () => resolve(Buffer.concat(chunks)));
++//     req.on('error', reject);
++//   });
++// }
++// Per-call byte limit retired when the module moved to a single MAX_BODY_BYTES constant.
+ function readJsonBody(req) {
+   return new Promise((resolve, reject) => {
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -6,4 +6,7 @@
+ - `src/store.js`: In-memory workspace, project, and membership registry with audit trail records.
+ - `src/session.js`: HMAC-signed bearer token parsing using constant-time digest comparison.
++
++Body size is bounded by a single module-level `MAX_BODY_BYTES`; `readJsonBody` resolves a plain object that handlers receive as `body`.
++
+ - `src/httpUtil.js`: Bounded JSON object body parsing and response formatting helpers.
+ - `src/web/transfer.js`: Browser-facing project ownership transfer handler.

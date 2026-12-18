@@ -1,0 +1,43 @@
+--- a/src/api/transfer.js
++++ b/src/api/transfer.js
+@@ -4,4 +4,8 @@
+ const { sendJson } = require('../httpUtil');
+ 
++/**
++ * body is the plain object resolved by readJsonBody; each field is narrowed to a trimmed
++ * string.
++ */
+ function parseTransferPayload(body) {
+   const projectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
+
+--- a/src/session.js
++++ b/src/session.js
+@@ -18,4 +18,17 @@
+   }
+ 
++  // function parseBearerHeader(authHeader) {
++  //   if (typeof authHeader !== 'string') {
++  //     return null;
++  //   }
++  //   const prefix = 'Bearer ';
++  //   if (!authHeader.startsWith(prefix)) {
++  //     return null;
++  //   }
++  //   const raw = authHeader.slice(prefix.length).trim();
++  //   const parts = raw.split('.');
++  //   return parts.length === 2 ? parts : null;
++  // }
++  // Header splitting moved inline into verify() when the token format was fixed at two segments.
+   verify(authHeader) {
+     if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
+
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -5,4 +5,7 @@
+ - `src/authz.js`: Role definitions (`viewer`, `member`, `admin`, `owner`) and workspace membership/admin predicate helpers.
+ - `src/store.js`: In-memory workspace, project, and membership registry with audit trail records.
++
++`TokenAuthenticator.verify` returns the subject string or null; callers pass the raw Authorization header value.
++
+ - `src/session.js`: HMAC-signed bearer token parsing using constant-time digest comparison.
+ - `src/httpUtil.js`: Bounded JSON object body parsing and response formatting helpers.
