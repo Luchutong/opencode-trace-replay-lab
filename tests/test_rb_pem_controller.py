@@ -137,7 +137,7 @@ class RBPEMControllerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "archive.json"
             ctrl.save(path)
-            loaded = ec.MapElitesController.load(path)
+            loaded = ec.RBPEMController.load(path)
             self.assertIsInstance(loaded, ec.RBPEMController)
             self.assertEqual(loaded.prior_sigma, 0.07)
             self.assertEqual(loaded.switch_threshold, 0.80)
@@ -204,7 +204,7 @@ class RBPEMControllerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "arch.json"
             p.write_text(__import__("json").dumps(data), encoding="utf-8")
-            reloaded = ec.MapElitesController.load(p)
+            reloaded = ec.RBPEMController.load(p)
         self.assertEqual(reloaded.record_confirmation_residuals(runs, candidate_id="round-02"), 0)
         self.assertEqual(reloaded.prior_sigma, 0.08)
 
@@ -259,21 +259,6 @@ class RBPEMControllerTests(unittest.TestCase):
         self.assertIsNone(p3)
         self.assertEqual(c3.last_selection_meta["route"], "memory_restart")
 
-        # 4. MemoryRestartController always returns parent=None and round-trips via MapElitesController.load
-        mr = ec.MemoryRestartController(seed=5)
-        mr.record("round-01", {"edit_plan": [{"path": "a.py", "text": "a"}]}, _make_score(0.66, conf_delta=-0.12))
-        mr.record("round-02", {"edit_plan": [{"path": "b.py", "text": "b"}]}, _make_score(0.90, diag="REJECT_PRIMING"))
-        pm, minsp, _ = mr.select_parent()
-        self.assertIsNone(pm)
-        self.assertEqual([e["candidate_id"] for e in minsp], ["round-01"])
-        self.assertEqual(mr.last_selection_meta["route"], "memory_restart")
-        with tempfile.TemporaryDirectory() as td:
-            ap = Path(td) / "mr.json"
-            mr.save(ap)
-            loaded = ec.MapElitesController.load(ap)
-            self.assertIsInstance(loaded, ec.MemoryRestartController)
-            self.assertEqual(loaded.restarts, 1)
-
     def test_plateau_stagnation_and_novelty_exhaustion_trigger_memory_restart(self):
         # 1. Constant downgrade plateau (verified positive signal every round, no new best) -> memory_restart after 3 stagnant rounds
         c_plat = ec.RBPEMController(seed=17, max_consecutive_stagnant_rounds=3, max_consecutive_novelty_exhausted=0)
@@ -300,7 +285,7 @@ class RBPEMControllerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ap = Path(td) / "rbpem.json"
             c_nov.save(ap)
-            reloaded = ec.MapElitesController.load(ap)
+            reloaded = ec.RBPEMController.load(ap)
             self.assertEqual(reloaded.consecutive_novelty_exhausted, 1)
             self.assertEqual(reloaded.max_consecutive_stagnant_rounds, 10)
             self.assertEqual(reloaded.max_consecutive_novelty_exhausted, 2)

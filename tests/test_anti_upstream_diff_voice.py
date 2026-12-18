@@ -173,13 +173,11 @@ class AntiUpstreamDiffVoiceTests(unittest.TestCase):
             mutator = al.TraceAwareMutator(
                 Mock(return_value=json.dumps({"action": "propose", "proposal": {}})),
                 mutator_mode="recon",
-                candidate_batch=2,
             )
             ctx = mutator._build_recon_context(
                 {"target": "git/refs/remote.py"},
                 {"co_read_files": ["README.md"]},
                 repo,
-                batch_size=2,
             )
             self.assertIn("PRETRAINING UPSTREAM-DIFF GUARD", ctx["recon_sys"])
             self.assertIn("subclass-vs-base-class signature distinctions", ctx["recon_sys"])

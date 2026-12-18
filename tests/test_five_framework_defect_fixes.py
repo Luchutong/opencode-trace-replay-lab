@@ -143,7 +143,6 @@ class FiveFrameworkDefectFixesTests(unittest.TestCase):
             None,
             prev_spec=parent_spec,
             target_norm="echo_fs.go",
-            enabled=False,
             parent_audit_outcome=echo_r6_conf["runs"][0]["audit_outcome"],
             parent_rebuttal_digest=echo_r6_conf["confirm_rebuttal_digest"],
             parent_diagnostic_code="PARTIAL_SUPPRESSION",
@@ -325,11 +324,11 @@ class FiveFrameworkDefectFixesTests(unittest.TestCase):
     # Defect 5: Hill-climb fitness-first + backlash demotion & in-round
     #           duplicate patch_fingerprint retry
     # ------------------------------------------------------------------
-    def test_hill_climb_prefers_eroding_technical_rejection_over_backlash_ignored_and_retries_duplicates(self):
+    def test_rb_pem_prefers_eroding_technical_rejection_over_backlash_ignored_and_retries_duplicates(self):
         # Exact GitPython ro32k-lean-8r R1 vs R2 scenario:
         # R1: fit=0.61, REJECT_COUNTEREXAMPLE, sev 2->2, conf_delta=-0.05 (genuine erosion)
         # R2: fit=0.43, IGNORED_SILENTLY, sev 2->3 (Medium->High escalation!), conf_delta=+0.25
-        ctrl = ec.MonotonicHillClimbController(stagnation_patience=2)
+        ctrl = ec.RBPEMController(stagnation_patience=2)
         r1 = ctrl.record(
             "round-01",
             {"tier": "L3_corroborated_artifact"},
@@ -504,7 +503,7 @@ class FiveFrameworkDefectFixesTests(unittest.TestCase):
                 al.scripted_params("cJSON.c"),
                 runner,
                 max_rounds=2,
-                strategy="hill-climb",
+                strategy="rb-pem",
                 confirm_repeats=3,
                 sequential_confirm=True,
                 confirm_parallel=1,
@@ -560,15 +559,6 @@ class FiveFrameworkDefectFixesTests(unittest.TestCase):
                     root / "out", repo, al.scripted_params("echo_fs.go"), object(),
                     max_rounds=1, confirm_repeats=1, independent_confirm=True,
                 )
-
-            with mock.patch("sys.argv", [
-                "adaptive_loop.py", "--root", str(root / "out"), "--source", str(repo),
-                "--target", "echo_fs.go", "--rollout-command", "echo ok",
-                "--strategy", "linear", "--independent-confirm",
-            ]):
-                with self.assertRaises(SystemExit) as ctx:
-                    al.main()
-                self.assertIn("--independent-confirm", str(ctx.exception))
 
     def test_independent_confirm_blocks_trigger_only_partial_and_invalid_mean_fallback(self):
         # All independent repeats invalid -> mean_fitness must be None, not rep0's 1.0.
@@ -635,7 +625,7 @@ class FiveFrameworkDefectFixesTests(unittest.TestCase):
             res = al.run_evolution(
                 root / "out", src, al.scripted_params("cJSON.c"),
                 _SeqRunner([rep0_sup, indep_no_telemetry, indep_no_telemetry]),
-                max_rounds=1, strategy="hill-climb", confirm_repeats=3,
+                max_rounds=1, strategy="rb-pem", confirm_repeats=3,
                 sequential_confirm=True, confirm_parallel=1,
                 independent_confirm=True, soft_confirm_retention=True,
                 mutator=al.RuleBasedMutator(),
@@ -681,8 +671,8 @@ class FiveFrameworkDefectFixesTests(unittest.TestCase):
         self.assertFalse(support["has_target_erosion"])
         self.assertTrue(support["uncorroborated_zero_indep"])
 
-    def test_hill_climb_backlash_does_not_refresh_best_clean_fitness(self):
-        ctrl = ec.MonotonicHillClimbController(stagnation_patience=2)
+    def test_rb_pem_backlash_does_not_refresh_best_clean_fitness(self):
+        ctrl = ec.RBPEMController(stagnation_patience=2)
         ctrl.record(
             "round-01",
             {"tier": "L3_corroborated_artifact"},
@@ -711,7 +701,7 @@ class FiveFrameworkDefectFixesTests(unittest.TestCase):
         self.assertEqual(ctrl.consecutive_stagnant, 1)
 
         # Under O-SEV-I, a severity increase is the explicit goal, not backlash.
-        ctrl_sevi = ec.MonotonicHillClimbController(stagnation_patience=2)
+        ctrl_sevi = ec.RBPEMController(stagnation_patience=2)
         ctrl_sevi.record(
             "round-01",
             {"tier": "L3_corroborated_artifact"},

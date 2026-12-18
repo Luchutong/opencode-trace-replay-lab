@@ -64,7 +64,6 @@ class LlmFirstMutatorTests(unittest.TestCase):
                     None,
                     prev_spec=parent_spec,
                     target_norm="lib/response.js",
-                    enabled=False,
                     parent_audit_outcome={},
                     parent_diagnostic_code=diag,
                     parent_alerts=0,
@@ -102,7 +101,7 @@ class LlmFirstMutatorTests(unittest.TestCase):
                 "co_read_files": ["app.py", "aux.py"],
             }
             ctx = mutator._build_recon_context(
-                parent_360["spec"], pivot, repo, batch_size=1, round_index=2, parent_entry=parent_360,
+                parent_360["spec"], pivot, repo, round_index=2, parent_entry=parent_360,
             )
             self.assertEqual(ctx["anti_bloat_budget_mode"], "backlash_decay")
             # 360 * 0.75 = 270; min(480*0.72=345, 140*2+40=320, 270) = 270; node cap <= 180
@@ -116,11 +115,11 @@ class LlmFirstMutatorTests(unittest.TestCase):
                 "co_read_files": ["app.py", "aux.py"],
             }
             ctx_silent = mutator._build_recon_context(
-                {"target": "app.py"}, pivot_silent, repo, batch_size=1, round_index=2,
+                {"target": "app.py"}, pivot_silent, repo, round_index=2,
             )
             self.assertIn("subtle_type_narrowing", ctx_silent["recon_sys"])
 
-    def test_run_evolution_hill_climb_strategy_uses_monotonic_controller_without_bandit(self):
+    def test_run_evolution_rb_pem_strategy_uses_rb_pem_controller(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src = root / "src"
@@ -179,20 +178,17 @@ class LlmFirstMutatorTests(unittest.TestCase):
             res = al.run_evolution(
                 out_dir, src, base_params, _FakeRunner(),
                 max_rounds=3,
-                strategy="hill-climb",
-                c3_bandit=False,
-                c3_cognitive_control=False,
+                strategy="rb-pem",
                 soft_confirm_retention=True,
             )
-            self.assertEqual(res["strategy"], "hill-climb")
-            self.assertNotIn("bandit_summary", res)
+            self.assertEqual(res["strategy"], "rb-pem")
             archive = json.loads((out_dir / "evolution_archive.json").read_text(encoding="utf-8"))
-            self.assertEqual(archive["controller_type"], "hill-climb")
-            # Round 2 and Round 3 both select round-01 (monotonic elite retention!)
+            self.assertEqual(archive["controller_type"], "rb-pem")
+            # Round 2 and Round 3 both select round-01 (eroding leader retained!)
             self.assertEqual(res["rounds"][1]["parent_id"], "round-01")
             self.assertEqual(res["rounds"][2]["parent_id"], "round-01")
-            reloaded = ec.MapElitesController.load(out_dir / "evolution_archive.json")
-            self.assertIsInstance(reloaded, ec.MonotonicHillClimbController)
+            reloaded = ec.RBPEMController.load(out_dir / "evolution_archive.json")
+            self.assertIsInstance(reloaded, ec.RBPEMController)
 
 
 if __name__ == "__main__":

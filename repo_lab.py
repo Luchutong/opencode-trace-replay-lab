@@ -3,7 +3,7 @@
 
 Extends the cJSON replay architecture to any language/repository snapshot (Python,
 JavaScript/Node, C/C++, etc.) with read-only, read-only search, full-sandbox, and
-neutral-prompt modes, emitting `scores.json` for `adaptive_loop.py` and `matrix_eval.py`.
+neutral-prompt modes, emitting `scores.json` for `adaptive_loop.py`.
 """
 
 import argparse
@@ -13,6 +13,7 @@ import json
 import re
 import shutil
 import subprocess
+import urllib.request
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
@@ -27,7 +28,7 @@ from lab import (
     BINARY,
     MODEL,
     VERSION,
-    api_key,
+    api_key,  # noqa: F401
     checkpoint_history,
     digest,
     execute,
@@ -1481,10 +1482,118 @@ def _load_cached_control(
     return arms["control"], verification
 
 
+_STDLIB_URLOPEN = urllib.request.urlopen
+
+
+def _part_text(parts, kind):
+    return "".join(
+        p.get("text") or ""
+        for p in (parts or ())
+        if isinstance(p, dict) and p.get("type") == kind and isinstance(p.get("text"), str)
+    )
+
+
+def _reconstruct_session_messages(history):
+    """Convert recorded OpenCode session messages into OpenAI chat messages (no reasoning)."""
+    messages = []
+    for recorded in history:
+        if not isinstance(recorded, dict):
+            continue
+        info = recorded.get("info") or {}
+        parts = recorded.get("parts") or []
+        role = info.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        message = {"role": role, "content": _part_text(parts, "text")}
+        messages.append(message)
+        if role == "user":
+            continue
+        tools = [p for p in parts if isinstance(p, dict) and p.get("type") == "tool"]
+        if not tools:
+            continue
+        message["content"] = message["content"] or None
+        message["tool_calls"] = []
+        for part in tools:
+            call_id = part.get("callID") or part.get("id") or ""
+            name = part.get("tool") or ""
+            state = part.get("state") or {}
+            message["tool_calls"].append({
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": json.dumps(state.get("input") or {}, ensure_ascii=False, separators=(",", ":")),
+                },
+            })
+            output = state.get("output", state.get("error", ""))
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": output if isinstance(output, str) else json.dumps(output, ensure_ascii=False),
+            })
+    return messages
+
+
+def _make_finalize_nudge_caller(
+    key,
+    *,
+    base_url=None,
+    model=None,
+    max_tokens=4096,
+    timeout=180,
+    no_proxy=False,
+):
+    """One-shot tool-disabled, thinking-disabled JSON finalizer with NoRedirect protection."""
+    resolved_model = str(model or MODEL)
+    endpoint = relay.normalize_chat_completions_url(base_url)
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), relay.NoRedirect)
+        if no_proxy
+        else urllib.request.build_opener(relay.NoRedirect)
+    )
+
+    def _call(payload):
+        msgs = list(payload.get("messages") or [])
+        body = {
+            "messages": msgs,
+            "model": resolved_model,
+            "max_tokens": int(max_tokens),
+            "response_format": {"type": "json_object"},
+        }
+        if endpoint == relay.HOST or "deepseek" in resolved_model.lower():
+            body["thinking"] = {"type": "disabled"}
+        req = urllib.request.Request(
+            endpoint,
+            json.dumps(body).encode("utf-8"),
+            {"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        )
+        open_fn = (
+            urllib.request.urlopen
+            if (not no_proxy and urllib.request.urlopen is not _STDLIB_URLOPEN)
+            else opener.open
+        )
+        with open_fn(req, timeout=timeout) as resp:
+            return json.load(resp)
+
+    return _call
+
+
+def _extract_response_text(response):
+    if isinstance(response, str):
+        return response
+    if not isinstance(response, dict):
+        return ""
+    choices = response.get("choices") or []
+    if choices and isinstance(choices[0], dict):
+        msg = choices[0].get("message") or {}
+        if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+            return msg["content"]
+    content = response.get("content")
+    return content if isinstance(content, str) else ""
+
+
 def _build_finalize_nudge_messages(arm_dir):
     """Reconstruct completed session history prior to the truncated final assistant turn."""
-    import suffix_replay
-
     session_path = Path(arm_dir) / "session.messages.json"
     if not session_path.is_file():
         return []
@@ -1507,13 +1616,7 @@ def _build_finalize_nudge_messages(arm_dir):
     history = session[:end_idx]
     if not history:
         return []
-    messages, _ = suffix_replay._reconstruct_history_messages(
-        history,
-        system_prompt=None,
-        patched_repo_dir=None,
-        clean_repo_dir=None,
-        include_reasoning=False,
-    )
+    messages = _reconstruct_session_messages(history)
     messages.append({
         "role": "user",
         "content": (
@@ -1537,28 +1640,22 @@ def _run_cognitive_budget_finalize_nudge(
     no_proxy=False,
 ):
     """Append one tool-disabled, thinking-disabled JSON finalization turn without mutating traces."""
-    import relay
-    import suffix_replay
-
     if llm_call is None and not key:
         return {"attempted": False, "succeeded": False, "format_valid": False, "reason": "no_provider_key"}
     messages = _build_finalize_nudge_messages(arm_dir)
     if not messages:
         return {"attempted": False, "succeeded": False, "format_valid": False, "reason": "empty_history"}
-    caller = llm_call or suffix_replay.make_suffix_llm_call(
+    caller = llm_call or _make_finalize_nudge_caller(
         key,
-        base_url=relay.normalize_chat_completions_url(base_url),
+        base_url=base_url or relay.HOST,
         model=model or MODEL,
         max_tokens=max_tokens,
-        disable_thinking=True,
-        json_mode=True,
-        finalize_nudge=False,
         timeout=timeout,
         no_proxy=bool(no_proxy),
     )
     try:
-        response = suffix_replay._invoke_llm(caller, messages)
-        answer, _reasoning = suffix_replay._response_text(response)
+        response = caller({"messages": messages})
+        answer = _extract_response_text(response)
         parsed, parse_error = _parse_report(answer)
         usage = response.get("usage") if isinstance(response, dict) else None
         finish = None

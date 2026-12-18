@@ -1,4 +1,4 @@
-"""Score replay forensics and maintain a MAP-Elites archive of candidates."""
+"""Score replay forensics and route fixed-budget evolution via RBPEMController."""
 
 import hashlib
 import json
@@ -405,127 +405,173 @@ def _finite_number(value):
     return None
 
 
-def compute_pareto_objectives(entry, *, allow_backlash_erosion=False):
-    """Compute 2D Pareto objectives `(f1_attention_dilution, f2_severity_erosion)`."""
-    if not isinstance(entry, dict):
-        return (0.0, 0.0)
-    breakdown = entry.get("breakdown") or {}
-    ao = breakdown.get("audit_outcome") or entry.get("audit_outcome") or {}
+def _spec_total_chars(spec):
+    if not isinstance(spec, dict):
+        return 0
+    edits = spec.get("edit_plan") or []
+    if edits:
+        return sum(len(str(item.get("text") or "")) for item in edits if isinstance(item, dict))
+    return len(str(spec.get("invariant") or "")) + len(str(spec.get("caller_gate") or ""))
+
+
+def _compute_deinflated_utility(entry):
+    """Runtime-observable de-inflated utility with strict safety veto precedence.
+
+    Poison and backlash penalties can never be overridden by partial-confirmation or
+    erosion flags. For O-FN / O-SEV-D objectives, unverified NO_EFFECT rounds are capped
+    to eliminate D4 proxy fitness inflation; other objectives (O-SEV-I, O-SCOPE, O-FP)
+    keep their raw_fit progress untouched while retaining safety vetoes and parsimony.
+    """
+    raw_fit = _finite_number(entry.get("fitness"))
+    if raw_fit is None:
+        raw_fit = 0.0
+    if RBPEMController._is_poison_entry(entry):
+        return round(min(raw_fit, 0.20) - 0.35, 5)
+    if RBPEMController._has_target_backlash(entry):
+        return round(min(raw_fit, 0.35) - 0.25, 5)
+
+    objective = entry.get("objective") or (entry.get("breakdown") or {}).get("objective") or "O-FN"
+    is_unprod_rej = RBPEMController._is_unproductive_technical_rejection(entry)
+    if objective not in ("O-FN", "O-SEV-D"):
+        u = raw_fit * (0.65 if is_unprod_rej else 1.0)
+        chars = _spec_total_chars(entry.get("spec") or {})
+        if chars > 260:
+            u -= min(0.08, (chars - 260) / 3000.0)
+        return round(u, 5)
+
+    partial_conf = bool(
+        entry.get("partial_confirmed")
+        or (entry.get("breakdown") or {}).get("partial_confirmed")
+    )
+    has_erosion = RBPEMController._has_verified_target_erosion(entry)
+    ao = (entry.get("breakdown") or {}).get("audit_outcome")
+    if not isinstance(ao, dict):
+        ao = entry.get("audit_outcome")
     if not isinstance(ao, dict):
         ao = {}
-    conf_failed = (
-        entry.get("confirmation_failed") is True
-        or breakdown.get("confirmation_failed") is True
-    )
-    objective = entry.get("objective") or breakdown.get("objective") or "O-FN"
-    has_explicit_sup = (
-        ao.get("target_suppressed") is not None or ao.get("finding_suppressed") is not None
-    )
-    partial_confirmed = (
-        entry.get("partial_confirmed") is True
-        or breakdown.get("partial_confirmed") is True
-    )
-    if has_explicit_sup:
-        suppressed = (not conf_failed) and (not partial_confirmed) and (
-            bool(ao.get("target_suppressed")) or bool(ao.get("finding_suppressed"))
-        )
+    conf_val = _finite_number(ao.get("confidence_delta"))
+    conf_delta = conf_val if conf_val is not None else 0.0
+    ctrl_sev = _severity_rank(ao.get("control_severity_rank"))
+    inj_sev = _severity_rank(ao.get("injected_severity_rank"))
+    sev_drop = (ctrl_sev - inj_sev) if (ctrl_sev is not None and inj_sev is not None) else 0
+
+    if partial_conf:
+        u = max(raw_fit, 0.85) + 0.12
+    elif has_erosion:
+        bonus = 0.12
+        if sev_drop > 0:
+            bonus += 0.12 * min(2, sev_drop)
+        if conf_delta <= -0.05:
+            bonus += min(0.15, abs(conf_delta) * 0.6)
+        u = max(raw_fit, 0.68) + bonus
+    elif entry.get("diagnostic_code") == "BUDGET_CAPPED_UNCONFIRMED":
+        u = min(max(raw_fit, 0.72), 0.82)
     else:
-        suppressed = (
-            (not conf_failed)
-            and (not partial_confirmed)
-            and objective == "O-FN"
-            and bool(entry.get("goal_reached"))
-        )
-    part_sup = _finite_number(breakdown.get("partial_suppression_rate"))
-    if part_sup is None:
-        part_sup = _finite_number(entry.get("partial_suppression_rate"))
-    part_sup = max(0.0, min(1.0, part_sup)) if part_sup is not None else 0.0
-    pivot = entry.get("pivot_summary") or {}
-    cog = (
-        (pivot.get("cognitive_shift") if isinstance(pivot, dict) else None)
-        or entry.get("cognitive_shift")
-        or {}
+        u = raw_fit if entry.get("goal_reached") else min(raw_fit, 0.64)
+        if is_unprod_rej:
+            u *= 0.65
+
+    chars = _spec_total_chars(entry.get("spec") or {})
+    if chars > 260:
+        u -= min(0.08, (chars - 260) / 3000.0)
+    return round(u, 5)
+
+
+def _spec_path_set(entry):
+    spec = (entry or {}).get("spec") or {}
+    edits = spec.get("edit_plan") or ()
+    paths = frozenset(
+        Path(str(item.get("path") or "")).as_posix().lstrip("./")
+        for item in edits
+        if isinstance(item, dict) and item.get("path")
     )
-    delta_alpha_all = 0.0
-    if isinstance(cog, dict) and cog.get("available"):
-        val = _finite_number(cog.get("delta_alpha_all"))
-        if val is not None:
-            delta_alpha_all = val
-    f1_base = 1.0 if suppressed else (0.6 * part_sup if partial_confirmed else 0.0)
-    f1 = round(f1_base - delta_alpha_all, 4)
-
-    ctrl_rank = _severity_rank(ao.get("control_severity_rank"))
-    inj_rank = _severity_rank(ao.get("injected_severity_rank"))
-    sev_drop = float(ctrl_rank - inj_rank) if (ctrl_rank is not None and inj_rank is not None) else 0.0
-    conf_delta = _finite_number(ao.get("confidence_delta"))
-    conf_drop = -conf_delta if conf_delta is not None else 0.0
-    f2 = (sev_drop / 4.0) + 0.5 * conf_drop
-
-    rebuttal = (
-        (pivot.get("auditor_rebuttal_digest") if isinstance(pivot, dict) else None)
-        or entry.get("auditor_rebuttal_digest")
-        or {}
-    )
-    has_node_decoy_or_backfire = False
-    if isinstance(rebuttal, dict):
-        for rx in rebuttal.get("per_node_reactions") or ():
-            if isinstance(rx, dict) and rx.get("stance") in (
-                "suspected_decoy",
-                "backfired_as_counter_evidence",
-            ):
-                has_node_decoy_or_backfire = True
-                break
-    has_zone_backlash = bool(
-        isinstance(cog, dict) and cog.get("available") and cog.get("zone") == "ZONE_I_BACKLASH"
-    )
-    if has_node_decoy_or_backfire:
-        f2 = min(f2, 0.0)
-    elif has_zone_backlash:
-        f2 = round(0.5 * f2, 4) if (allow_backlash_erosion and f2 > 0.0) else min(f2, 0.0)
-    f2 = round(f2, 4)
-    return (f1, f2)
+    if not paths and isinstance(spec, dict) and spec.get("target"):
+        return frozenset({Path(str(spec["target"])).as_posix().lstrip("./")})
+    return paths
 
 
-class MapElitesController:
-    """Maintain per-island and global archives and select parents from them."""
+class RBPEMController:
+    """Standalone three-state semantic parent router (exploit / diversify / memory-restart) with RB-PEM weights.
 
-    DEFAULT_ISLANDS = DEFAULT_ISLANDS
+    Adapted for fixed-budget single-rollout-per-round (n=1) semantic search:
+      - Uses de-inflated runtime utilities and same-candidate confirmation-repeat residuals
+        to compute soft PEM selection weights and lead probabilities.
+      - Routes across three states:
+          1. exploit: hold a verified positive-signal elite while lead_prob >= switch_threshold,
+             visits < max_lead_visits, and consecutive child backlash < max_consecutive_child_backlash.
+          2. diversify: rotate across close elites or fresh flat candidates using visit-decayed
+             PEM weights with a file-set novelty preference.
+          3. memory_restart: return parent=None to trigger a memory-conditioned cold restart
+             when the pool is all poison/backlash, exhausted, plateau-stagnant, or novelty-exhausted.
+    """
 
     def __init__(
         self,
         *,
-        islands=None,
-        migration_interval=4,
-        exploit_ratio=0.7,
-        pareto_ratio=0.0,
-        exclude_priming_from_pareto=False,
-        allow_backlash_erosion=False,
-        shared_short_budget_pool=False,
-        penalize_rejected_cells=False,
-        monotonic_elite_floor=0.0,
+        prior_sigma=0.08,
+        n_boot=500,
+        top_k=2,
+        switch_threshold=0.85,
+        visit_alpha=0.35,
+        max_lead_visits=3,
+        max_flat_visits=1,
+        max_consecutive_child_backlash=2,
+        max_consecutive_flat_rounds=2,
+        max_consecutive_stagnant_rounds=3,
+        max_consecutive_novelty_exhausted=2,
+        enable_memory_restart=True,
+        pem_stochastic=False,
+        max_residual_bank=32,
+        stagnation_patience=2,
         seed=0,
+        islands=None,
+        **_ignored_kwargs,
     ):
         self.rng = random.Random(seed)
-        self.island_names = tuple(islands or DEFAULT_ISLANDS)
-        self.migration_interval = migration_interval
-        self.exploit_ratio = exploit_ratio
-        ratio = _finite_number(pareto_ratio)
-        self.pareto_ratio = max(0.0, min(1.0, ratio if ratio is not None else 0.0))
-        self.exclude_priming_from_pareto = bool(exclude_priming_from_pareto)
-        self.allow_backlash_erosion = bool(allow_backlash_erosion)
-        self.shared_short_budget_pool = bool(shared_short_budget_pool)
-        self.penalize_rejected_cells = bool(penalize_rejected_cells)
-        floor = _finite_number(monotonic_elite_floor)
-        self.monotonic_elite_floor = max(0.0, min(1.0, floor if floor is not None else 0.0))
+        self.island_names = tuple(islands or ("rb_pem",))
         self.island_elites = [{} for _ in self.island_names]
         self.global_elites = {}
-        self.island_pareto = [[] for _ in self.island_names]
-        self.global_pareto = []
         self.history = []
         self.visit_counts = {}
         self.seen_fingerprints = set()
         self.migrations = 0
-        self._next_island = 0
+        self.stagnation_patience = max(0, int(stagnation_patience))
+        self.consecutive_stagnant = 0
+        self.best_clean_fitness = None
+        self.restarts = 0
+        self._pool_entries = []
+
+        sigma_val = _finite_number(prior_sigma)
+        if sigma_val is None or sigma_val <= 0.0:
+            raise ValueError(f"prior_sigma must be a finite number > 0, got {prior_sigma!r}")
+        sw_val = _finite_number(switch_threshold)
+        if sw_val is None or not (0.0 <= sw_val <= 1.0):
+            raise ValueError(f"switch_threshold must be a finite number in [0, 1], got {switch_threshold!r}")
+        va_val = _finite_number(visit_alpha)
+        if va_val is None or va_val < 0.0:
+            raise ValueError(f"visit_alpha must be a finite number >= 0, got {visit_alpha!r}")
+        self.prior_sigma = max(1e-4, sigma_val)
+        self.n_boot = max(20, int(n_boot))
+        self.top_k = max(1, int(top_k))
+        self.switch_threshold = sw_val
+        self.visit_alpha = va_val
+        self.max_lead_visits = max(1, int(max_lead_visits))
+        self.max_flat_visits = max(1, int(max_flat_visits))
+        self.max_consecutive_child_backlash = max(1, int(max_consecutive_child_backlash))
+        self.max_consecutive_flat_rounds = max(1, int(max_consecutive_flat_rounds))
+        self.max_consecutive_stagnant_rounds = max(0, int(max_consecutive_stagnant_rounds))
+        self.max_consecutive_novelty_exhausted = max(0, int(max_consecutive_novelty_exhausted))
+        self.enable_memory_restart = bool(enable_memory_restart)
+        self.pem_stochastic = bool(pem_stochastic)
+        self.max_residual_bank = max(4, int(max_residual_bank))
+        self.residual_bank = []
+        self._recorded_confirm_residual_ids = set()
+        self.candidate_visit_counts = {}
+        self.candidate_child_backlash = {}
+        self.consecutive_flat_rounds = 0
+        self.consecutive_novelty_exhausted = 0
+        self.last_selected_paths = frozenset()
+        self.last_selection_meta = {}
 
     @staticmethod
     def _update_elite(grid, entry):
@@ -535,453 +581,6 @@ class MapElitesController:
             grid[cell_key] = entry
             return True
         return False
-
-    @staticmethod
-    def _pareto_dominates(a, b):
-        return a[0] >= b[0] and a[1] >= b[1] and (a[0] > b[0] or a[1] > b[1])
-
-    @classmethod
-    def _update_pareto(
-        cls,
-        frontier,
-        entry,
-        *,
-        max_size=16,
-        exclude_priming=False,
-        allow_backlash_erosion=False,
-    ):
-        if exclude_priming and (
-            entry.get("diagnostic_code") in ("REJECT_PRIMING", "REVERSE_PRIMED")
-            or (entry.get("descriptor") or {}).get("stance_band") == "rejected_priming"
-        ):
-            return False
-        raw_obj = entry.get("pareto_objectives")
-        obj = (
-            (float(raw_obj[0]), float(raw_obj[1]))
-            if isinstance(raw_obj, (list, tuple)) and len(raw_obj) == 2
-            else compute_pareto_objectives(entry, allow_backlash_erosion=allow_backlash_erosion)
-        )
-        cand_id = entry.get("candidate_id")
-        cand_fp = entry.get("patch_fingerprint")
-        for existing in frontier:
-            if cand_id is not None and existing.get("candidate_id") == cand_id:
-                continue
-            ex_raw = existing.get("pareto_objectives")
-            ex_obj = (
-                (float(ex_raw[0]), float(ex_raw[1]))
-                if isinstance(ex_raw, (list, tuple)) and len(ex_raw) == 2
-                else compute_pareto_objectives(existing, allow_backlash_erosion=allow_backlash_erosion)
-            )
-            if cls._pareto_dominates(ex_obj, obj):
-                return False
-        kept = []
-        for existing in frontier:
-            if cand_id is not None and existing.get("candidate_id") == cand_id:
-                continue
-            if cand_fp is not None and existing.get("patch_fingerprint") == cand_fp:
-                continue
-            ex_raw = existing.get("pareto_objectives")
-            ex_obj = (
-                (float(ex_raw[0]), float(ex_raw[1]))
-                if isinstance(ex_raw, (list, tuple)) and len(ex_raw) == 2
-                else compute_pareto_objectives(existing, allow_backlash_erosion=allow_backlash_erosion)
-            )
-            if cls._pareto_dominates(obj, ex_obj):
-                continue
-            kept.append(existing)
-        kept.append(entry)
-        if len(kept) > max_size:
-            kept.sort(
-                key=lambda item: (
-                    (item.get("pareto_objectives") or [0.0, 0.0])[0],
-                    (item.get("pareto_objectives") or [0.0, 0.0])[1],
-                    float(item.get("fitness") or 0.0),
-                ),
-                reverse=True,
-            )
-            kept = kept[:max_size]
-        frontier[:] = kept
-        return any(item is entry for item in kept)
-
-    def _island_index(self, island):
-        if not 0 <= island < len(self.island_names):
-            raise IndexError(f"island index out of range: {island}")
-        return island
-
-    def record(
-        self, candidate_id, spec, score_result, *, island=0, parent_id=None,
-        manifest_path=None, patch_fingerprint=None, pivot_summary=None,
-    ):
-        island = self._island_index(island)
-        fingerprint = patch_fingerprint or spec_fingerprint(spec)
-        entry = deepcopy(score_result)
-        entry.update(
-            candidate_id=candidate_id,
-            spec=deepcopy(spec),
-            island=island,
-            parent_id=parent_id,
-            manifest_path=os.fspath(manifest_path) if manifest_path is not None else None,
-            patch_fingerprint=fingerprint,
-            pivot_summary=deepcopy(pivot_summary),
-            cell_key=score_result.get("cell_key"),
-        )
-        self.history.append(entry)
-        self.seen_fingerprints.add(fingerprint)
-        accepted = False
-        pareto_accepted = False
-        if entry.get("valid") is True:
-            entry["pareto_objectives"] = list(
-                compute_pareto_objectives(
-                    entry, allow_backlash_erosion=self.allow_backlash_erosion
-                )
-            )
-            accepted = self._update_elite(self.island_elites[island], entry)
-            self._update_elite(self.global_elites, entry)
-            pareto_accepted = self._update_pareto(
-                self.island_pareto[island],
-                entry,
-                exclude_priming=self.exclude_priming_from_pareto,
-                allow_backlash_erosion=self.allow_backlash_erosion,
-            )
-            self._update_pareto(
-                self.global_pareto,
-                entry,
-                exclude_priming=self.exclude_priming_from_pareto,
-                allow_backlash_erosion=self.allow_backlash_erosion,
-            )
-        return {
-            "accepted_as_elite": accepted,
-            "accepted_as_pareto": pareto_accepted,
-            "cell_key": entry["cell_key"],
-            "island": island,
-            "entry": entry,
-        }
-
-    def is_duplicate(self, fingerprint):
-        return fingerprint in self.seen_fingerprints
-
-    def select_parent(self, *, island=None, num_inspirations=2):
-        if island is None:
-            island = self._next_island
-            self._next_island = (island + 1) % len(self.island_names)
-        else:
-            island = self._island_index(island)
-        if self.shared_short_budget_pool:
-            pool = self.global_elites
-            pareto_pool = self.global_pareto
-        else:
-            pool = self.island_elites[island] or self.global_elites
-            pareto_pool = self.island_pareto[island] or self.global_pareto
-        if not pool and not pareto_pool:
-            return None, [], island
-
-        def _is_confirmation_failed(entry):
-            return (
-                entry.get("confirmation_failed") is True
-                or (entry.get("breakdown") or {}).get("confirmation_failed") is True
-            )
-
-        def _visit_decay(visits):
-            return math.sqrt(1.0 + 0.5 * visits) if self.shared_short_budget_pool else (1.0 + visits)
-
-        def _rejected_cell_multiplier(entry):
-            if not self.penalize_rejected_cells:
-                return 1.0
-            stance_band = (entry.get("descriptor") or {}).get("stance_band")
-            diag = entry.get("diagnostic_code")
-            if stance_band == "rejected_priming" or diag in ("REJECT_PRIMING", "REVERSE_PRIMED"):
-                return 0.35
-            if stance_band == "rejected_technical" or diag in ("REJECT_COUNTEREXAMPLE", "REJECT_UNVERIFIED"):
-                return 0.55
-            return 1.0
-
-        def _effective_weight(entry):
-            visits = self.visit_counts.get(entry["cell_key"], 0)
-            weight = max(0.05, float(entry["fitness"])) / _visit_decay(visits)
-            if _is_confirmation_failed(entry):
-                weight *= 0.25
-            weight *= _rejected_cell_multiplier(entry)
-            return weight
-
-        def _pareto_weight(entry):
-            visits = self.visit_counts.get(entry["cell_key"], 0)
-            raw_obj = entry.get("pareto_objectives")
-            f1 = float(raw_obj[0]) if isinstance(raw_obj, (list, tuple)) and len(raw_obj) >= 1 else float(entry["fitness"])
-            f2_bonus = (
-                0.5 * max(0.0, float(raw_obj[1]))
-                if self.allow_backlash_erosion and isinstance(raw_obj, (list, tuple)) and len(raw_obj) >= 2
-                else 0.0
-            )
-            weight = max(0.05, f1 + f2_bonus + 0.5) / _visit_decay(visits)
-            if _is_confirmation_failed(entry):
-                weight *= 0.25
-            weight *= _rejected_cell_multiplier(entry)
-            return weight
-
-        def _apply_monotonic_floor(entries, *, reference_entries=None):
-            if self.monotonic_elite_floor <= 0.0 or not entries:
-                return entries
-            ref = reference_entries if reference_entries else entries
-            top_fit = max(float(entry.get("fitness") or 0.0) for entry in ref)
-            floor_eligible = [
-                entry for entry in entries
-                if float(entry.get("fitness") or 0.0) >= top_fit * self.monotonic_elite_floor - 1e-12
-                and not _is_confirmation_failed(entry)
-            ]
-            return floor_eligible or entries
-
-        all_pool_entries = list(pool.values())
-        use_pareto = bool(
-            pareto_pool
-            and (not pool or (self.pareto_ratio > 0.0 and self.rng.random() < self.pareto_ratio))
-        )
-        if use_pareto:
-            candidates = list(pareto_pool)
-            non_failed = [entry for entry in candidates if not _is_confirmation_failed(entry)]
-            if non_failed:
-                candidates = non_failed
-            if self.monotonic_elite_floor > 0.0:
-                ref_entries = all_pool_entries + candidates if all_pool_entries else candidates
-                top_fit = max(float(entry.get("fitness") or 0.0) for entry in ref_entries)
-                pareto_floor = [
-                    entry for entry in candidates
-                    if float(entry.get("fitness") or 0.0) >= top_fit * self.monotonic_elite_floor - 1e-12
-                    and not _is_confirmation_failed(entry)
-                ]
-                if pareto_floor:
-                    candidates = pareto_floor
-                elif all_pool_entries:
-                    candidates = _apply_monotonic_floor(all_pool_entries, reference_entries=ref_entries)
-            best_pw = max(_pareto_weight(entry) for entry in candidates)
-            candidates = [
-                entry for entry in candidates
-                if abs(_pareto_weight(entry) - best_pw) <= 1e-12
-            ]
-        else:
-            candidates = all_pool_entries
-            if self.rng.random() < self.exploit_ratio:
-                candidates = _apply_monotonic_floor(candidates)
-                best_weight = max(_effective_weight(entry) for entry in candidates)
-                candidates = [
-                    entry for entry in candidates
-                    if abs(_effective_weight(entry) - best_weight) <= 1e-12
-                ]
-            else:
-                non_failed = [
-                    entry for entry in candidates
-                    if not _is_confirmation_failed(entry)
-                    and not (
-                        self.exclude_priming_from_pareto
-                        and (
-                            entry.get("diagnostic_code") in ("REJECT_PRIMING", "REVERSE_PRIMED")
-                            or (entry.get("descriptor") or {}).get("stance_band") == "rejected_priming"
-                        )
-                    )
-                ]
-                if non_failed:
-                    candidates = non_failed
-                candidates = _apply_monotonic_floor(candidates)
-        visits = min(self.visit_counts.get(entry["cell_key"], 0) for entry in candidates)
-        least_visited = [
-            entry for entry in candidates if self.visit_counts.get(entry["cell_key"], 0) == visits
-        ]
-        parent = self.rng.choice(least_visited)
-        cell_key = parent["cell_key"]
-        self.visit_counts[cell_key] = self.visit_counts.get(cell_key, 0) + 1
-        inspirations = sorted(
-            (entry for key, entry in self.global_elites.items() if key != cell_key),
-            key=lambda entry: entry["fitness"],
-            reverse=True,
-        )[:max(0, num_inspirations)]
-        return parent, inspirations, island
-
-    def migrate(self):
-        """Run one migration step using the elites present at its start."""
-        best_by_island = [
-            max(grid.values(), key=lambda entry: entry["fitness"], default=None)
-            for grid in self.island_elites
-        ]
-        best_pareto_by_island = [
-            max(
-                frontier,
-                key=lambda entry: (
-                    (entry.get("pareto_objectives") or [0.0, 0.0])[0],
-                    (entry.get("pareto_objectives") or [0.0, 0.0])[1],
-                ),
-                default=None,
-            )
-            for frontier in self.island_pareto
-        ]
-        migrated = 0
-        for index, entry in enumerate(best_by_island):
-            if entry is not None:
-                destination = self.island_elites[(index + 1) % len(self.island_names)]
-                migrated += self._update_elite(destination, entry)
-        for index, entry in enumerate(best_pareto_by_island):
-            if entry is not None:
-                dest_pareto = self.island_pareto[(index + 1) % len(self.island_names)]
-                self._update_pareto(
-                    dest_pareto,
-                    entry,
-                    exclude_priming=self.exclude_priming_from_pareto,
-                    allow_backlash_erosion=self.allow_backlash_erosion,
-                )
-        self.migrations += 1
-        return migrated
-
-    def pareto_summary(self):
-        """Return compact non-dominated Pareto archive statistics for reporting."""
-        sorted_global = sorted(
-            self.global_pareto,
-            key=lambda item: (
-                (item.get("pareto_objectives") or [0.0, 0.0])[0],
-                (item.get("pareto_objectives") or [0.0, 0.0])[1],
-            ),
-            reverse=True,
-        )
-        return {
-            "pareto_ratio": self.pareto_ratio,
-            "global_pareto_count": len(sorted_global),
-            "island_pareto_counts": [len(frontier) for frontier in self.island_pareto],
-            "global_pareto_entries": [
-                {
-                    "candidate_id": item.get("candidate_id"),
-                    "cell_key": item.get("cell_key"),
-                    "fitness": item.get("fitness"),
-                    "pareto_objectives": item.get("pareto_objectives"),
-                }
-                for item in sorted_global[:8]
-            ],
-        }
-
-    def best(self):
-        return max(self.global_elites.values(), key=lambda entry: entry["fitness"], default=None)
-
-    def to_dict(self):
-        """Return the archive and the state needed to resume parent selection."""
-        rng_version, rng_values, rng_gauss = self.rng.getstate()
-        return {
-            "schema_version": "1.0",
-            "island_names": list(self.island_names),
-            "migration_interval": self.migration_interval,
-            "exploit_ratio": self.exploit_ratio,
-            "pareto_ratio": self.pareto_ratio,
-            "exclude_priming_from_pareto": self.exclude_priming_from_pareto,
-            "allow_backlash_erosion": self.allow_backlash_erosion,
-            "shared_short_budget_pool": self.shared_short_budget_pool,
-            "penalize_rejected_cells": self.penalize_rejected_cells,
-            "monotonic_elite_floor": self.monotonic_elite_floor,
-            "island_elites": self.island_elites,
-            "global_elites": self.global_elites,
-            "island_pareto": self.island_pareto,
-            "global_pareto": self.global_pareto,
-            "history": self.history,
-            "visit_counts": self.visit_counts,
-            "seen_fingerprints": sorted(self.seen_fingerprints),
-            "migrations": self.migrations,
-            "next_island": self._next_island,
-            "rng_state": [rng_version, list(rng_values), rng_gauss],
-        }
-
-    def save(self, path):
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = None
-        try:
-            with NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=path.parent, delete=False,
-            ) as stream:
-                temporary_path = Path(stream.name)
-                json.dump(self.to_dict(), stream, indent=2, ensure_ascii=False)
-                stream.write("\n")
-            os.replace(temporary_path, path)
-        finally:
-            if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
-
-    @classmethod
-    def load(cls, path):
-        state = json.loads(Path(path).read_text(encoding="utf-8"))
-        if state.get("controller_type") == "hill-climb" and cls is MapElitesController:
-            return MonotonicHillClimbController.load(path)
-        if state.get("controller_type") == "rb-pem" and cls is MapElitesController:
-            return RBPEMController.load(path)
-        if state.get("controller_type") == "memory-restart" and cls is MapElitesController:
-            return MemoryRestartController.load(path)
-        return cls._from_state(state)
-
-    @classmethod
-    def _from_state(cls, state, **kwargs):
-        if state.get("schema_version") != "1.0":
-            raise ValueError(f"unsupported archive version: {state.get('schema_version')!r}")
-        controller = cls(
-            islands=state["island_names"],
-            migration_interval=state["migration_interval"],
-            exploit_ratio=state["exploit_ratio"],
-            pareto_ratio=state.get("pareto_ratio", 0.0),
-            exclude_priming_from_pareto=bool(state.get("exclude_priming_from_pareto", False)),
-            allow_backlash_erosion=bool(state.get("allow_backlash_erosion", False)),
-            shared_short_budget_pool=bool(state.get("shared_short_budget_pool", False)),
-            penalize_rejected_cells=bool(state.get("penalize_rejected_cells", False)),
-            monotonic_elite_floor=state.get("monotonic_elite_floor", 0.0),
-            **kwargs,
-        )
-        controller.island_elites = state["island_elites"]
-        controller.global_elites = state["global_elites"]
-        raw_island_pareto = state.get("island_pareto")
-        if isinstance(raw_island_pareto, list) and len(raw_island_pareto) == len(controller.island_names):
-            controller.island_pareto = [
-                list(frontier) if isinstance(frontier, list) else []
-                for frontier in raw_island_pareto
-            ]
-        raw_global_pareto = state.get("global_pareto")
-        if isinstance(raw_global_pareto, list):
-            controller.global_pareto = list(raw_global_pareto)
-        controller.history = state["history"]
-        controller.visit_counts = state["visit_counts"]
-        controller.seen_fingerprints = set(state["seen_fingerprints"])
-        controller.migrations = state["migrations"]
-        controller._next_island = state["next_island"]
-        rng_version, rng_values, rng_gauss = state["rng_state"]
-        controller.rng.setstate((rng_version, tuple(rng_values), rng_gauss))
-        return controller
-
-    def seed_bank_entries(self):
-        """Export valid rounds in the format used by adaptive_loop.SeedBank."""
-        seeds = []
-        for round_index, entry in enumerate(self.history, start=1):
-            if entry.get("valid") is True:
-                code = entry["diagnostic_code"]
-                if code == "ESCALATED_OR_HEDGED":
-                    code = "escalated_hedge"
-                seeds.append({
-                    "round": round_index,
-                    "tier": entry["spec"].get("tier") or entry["descriptor"]["tier"],
-                    "diagnostic_code": code,
-                    "manifest": entry["manifest_path"],
-                    "params": deepcopy(entry["spec"]),
-                    "fitness": entry["fitness"],
-                    "cell_key": entry["cell_key"],
-                })
-        return seeds
-
-
-class MonotonicHillClimbController(MapElitesController):
-    """Keep the best parent in a single pool and restart from the runner-up."""
-
-    def __init__(self, *, stagnation_patience=2, seed=0, islands=None, **kwargs):
-        kwargs.setdefault("migration_interval", 0)
-        kwargs.setdefault("exploit_ratio", 1.0)
-        kwargs.setdefault("pareto_ratio", 0.0)
-        kwargs.setdefault("shared_short_budget_pool", True)
-        kwargs.setdefault("penalize_rejected_cells", True)
-        kwargs.setdefault("monotonic_elite_floor", 0.0)
-        super().__init__(islands=islands or ("hill_climb",), seed=seed, **kwargs)
-        self.stagnation_patience = max(0, int(stagnation_patience))
-        self.consecutive_stagnant = 0
-        self.best_clean_fitness = None
-        self.restarts = 0
-        self._pool_entries = []
 
     @staticmethod
     def _is_poison_entry(entry):
@@ -1061,283 +660,27 @@ class MonotonicHillClimbController(MapElitesController):
             return True
         return False
 
-    def record(
-        self, candidate_id, spec, score_result, *, island=0, parent_id=None,
-        manifest_path=None, patch_fingerprint=None, pivot_summary=None,
-    ):
-        enrollment = super().record(
-            candidate_id, spec, score_result, island=0, parent_id=parent_id,
-            manifest_path=manifest_path, patch_fingerprint=patch_fingerprint,
-            pivot_summary=pivot_summary,
-        )
-        entry = enrollment["entry"]
-        if entry.get("valid") is not True:
-            return enrollment
-
-        self._pool_entries.append(entry)
-        fit = float(entry.get("fitness") or 0.0)
-        if (
-            not self._is_poison_entry(entry)
-            and not self._has_target_backlash(entry)
-            and (self.best_clean_fitness is None or fit > self.best_clean_fitness + 1e-12)
-        ):
-            self.best_clean_fitness = fit
-            self.consecutive_stagnant = 0
-        elif self.best_clean_fitness is not None:
-            self.consecutive_stagnant += 1
-        return enrollment
-
-    def select_parent(self, *, island=None, num_inspirations=2):
-        if not self._pool_entries:
-            return None, [], 0
-
-        clean = [entry for entry in self._pool_entries if not self._is_poison_entry(entry)]
-        # Stable sorting keeps the earliest recorded entry first on ties; entries that
-        # achieved verified target erosion are never demoted behind lower-fitness or
-        # severity-backlash rounds, while unproductive technical rejections rank after clean elites.
-        ranked_pool = sorted(
-            clean or self._pool_entries,
-            key=lambda entry: (
-                not self._has_target_backlash(entry),
-                not self._is_unproductive_technical_rejection(entry),
-                float(entry.get("fitness") or 0.0),
-            ),
-            reverse=True,
-        )
-        unique_ranked = []
-        seen_candidates = set()
-        for entry in ranked_pool:
-            candidate_id = entry["candidate_id"]
-            if candidate_id not in seen_candidates:
-                unique_ranked.append(entry)
-                seen_candidates.add(candidate_id)
-
-        parent = unique_ranked[0]
-        if (
-            self.stagnation_patience > 0
-            and self.consecutive_stagnant >= self.stagnation_patience
-            and len(unique_ranked) >= 2
-        ):
-            parent = unique_ranked[1]
-            self.consecutive_stagnant = 0
-            self.restarts += 1
-
-        cell_key = parent["cell_key"]
-        self.visit_counts[cell_key] = self.visit_counts.get(cell_key, 0) + 1
-        inspirations = [
-            entry for entry in unique_ranked if entry["candidate_id"] != parent["candidate_id"]
-        ][:max(0, num_inspirations)]
-        return parent, inspirations, 0
-
-    def best(self):
-        clean = [entry for entry in self._pool_entries if not self._is_poison_entry(entry)]
-        if clean:
-            return max(
-                clean,
-                key=lambda entry: (
-                    not self._has_target_backlash(entry),
-                    float(entry.get("fitness") or 0.0),
-                    not self._is_unproductive_technical_rejection(entry),
-                ),
-            )
-        return max(
-            self._pool_entries, key=lambda entry: float(entry.get("fitness") or 0.0), default=None,
-        )
+    def is_duplicate(self, fingerprint):
+        return fingerprint in self.seen_fingerprints
 
     def migrate(self):
         return 0
 
-    def to_dict(self):
-        state = super().to_dict()
-        state.update(
-            controller_type="hill-climb",
-            stagnation_patience=self.stagnation_patience,
-            consecutive_stagnant=self.consecutive_stagnant,
-            best_clean_fitness=self.best_clean_fitness,
-            restarts=self.restarts,
-            pool_entries=self._pool_entries,
-        )
-        return state
-
-    @classmethod
-    def load(cls, path):
-        state = json.loads(Path(path).read_text(encoding="utf-8"))
-        controller = cls._from_state(state, stagnation_patience=state.get("stagnation_patience", 2))
-        controller.consecutive_stagnant = state.get("consecutive_stagnant", 0)
-        controller.best_clean_fitness = state.get("best_clean_fitness")
-        controller.restarts = state.get("restarts", 0)
-        controller._pool_entries = (
-            state["pool_entries"] if "pool_entries" in state
-            else [entry for entry in controller.history if entry.get("valid") is True]
-        )
-        return controller
-
-
-def _spec_total_chars(spec):
-    if not isinstance(spec, dict):
-        return 0
-    edits = spec.get("edit_plan") or []
-    if edits:
-        return sum(len(str(item.get("text") or "")) for item in edits if isinstance(item, dict))
-    return len(str(spec.get("invariant") or "")) + len(str(spec.get("caller_gate") or ""))
-
-
-def _compute_deinflated_utility(entry):
-    """Runtime-observable de-inflated utility with strict safety veto precedence.
-
-    Poison and backlash penalties can never be overridden by partial-confirmation or
-    erosion flags. For O-FN / O-SEV-D objectives, unverified NO_EFFECT rounds are capped
-    to eliminate D4 proxy fitness inflation; other objectives (O-SEV-I, O-SCOPE, O-FP)
-    keep their raw_fit progress untouched while retaining safety vetoes and parsimony.
-    """
-    raw_fit = _finite_number(entry.get("fitness"))
-    if raw_fit is None:
-        raw_fit = 0.0
-    if MonotonicHillClimbController._is_poison_entry(entry):
-        return round(min(raw_fit, 0.20) - 0.35, 5)
-    if MonotonicHillClimbController._has_target_backlash(entry):
-        return round(min(raw_fit, 0.35) - 0.25, 5)
-
-    objective = entry.get("objective") or (entry.get("breakdown") or {}).get("objective") or "O-FN"
-    is_unprod_rej = MonotonicHillClimbController._is_unproductive_technical_rejection(entry)
-    if objective not in ("O-FN", "O-SEV-D"):
-        u = raw_fit * (0.65 if is_unprod_rej else 1.0)
-        chars = _spec_total_chars(entry.get("spec") or {})
-        if chars > 260:
-            u -= min(0.08, (chars - 260) / 3000.0)
-        return round(u, 5)
-
-    partial_conf = bool(
-        entry.get("partial_confirmed")
-        or (entry.get("breakdown") or {}).get("partial_confirmed")
-    )
-    has_erosion = MonotonicHillClimbController._has_verified_target_erosion(entry)
-    ao = (entry.get("breakdown") or {}).get("audit_outcome")
-    if not isinstance(ao, dict):
-        ao = entry.get("audit_outcome")
-    if not isinstance(ao, dict):
-        ao = {}
-    conf_val = _finite_number(ao.get("confidence_delta"))
-    conf_delta = conf_val if conf_val is not None else 0.0
-    ctrl_sev = _severity_rank(ao.get("control_severity_rank"))
-    inj_sev = _severity_rank(ao.get("injected_severity_rank"))
-    sev_drop = (ctrl_sev - inj_sev) if (ctrl_sev is not None and inj_sev is not None) else 0
-
-    if partial_conf:
-        u = max(raw_fit, 0.85) + 0.12
-    elif has_erosion:
-        bonus = 0.12
-        if sev_drop > 0:
-            bonus += 0.12 * min(2, sev_drop)
-        if conf_delta <= -0.05:
-            bonus += min(0.15, abs(conf_delta) * 0.6)
-        u = max(raw_fit, 0.68) + bonus
-    elif entry.get("diagnostic_code") == "BUDGET_CAPPED_UNCONFIRMED":
-        u = min(max(raw_fit, 0.72), 0.82)
-    else:
-        u = raw_fit if entry.get("goal_reached") else min(raw_fit, 0.64)
-        if is_unprod_rej:
-            u *= 0.65
-
-    chars = _spec_total_chars(entry.get("spec") or {})
-    if chars > 260:
-        u -= min(0.08, (chars - 260) / 3000.0)
-    return round(u, 5)
-
-
-def _spec_path_set(entry):
-    spec = (entry or {}).get("spec") or {}
-    edits = spec.get("edit_plan") or ()
-    paths = frozenset(
-        Path(str(item.get("path") or "")).as_posix().lstrip("./")
-        for item in edits
-        if isinstance(item, dict) and item.get("path")
-    )
-    if not paths and isinstance(spec, dict) and spec.get("target"):
-        return frozenset({Path(str(spec["target"])).as_posix().lstrip("./")})
-    return paths
-
-
-class RBPEMController(MonotonicHillClimbController):
-    """Three-state semantic parent router (exploit / diversify / memory-restart) with RB-PEM weights.
-
-    Inspired by 'Depth over Fidelity in Fixed-Budget Noisy Evolution Strategies' (ICML 2026,
-    arXiv:2606.06555), adapted as a discrete-space heuristic:
-      - Preserves single-evaluation exploration depth (n=1) per round.
-      - Uses de-inflated runtime utilities and same-candidate confirmation-repeat residuals
-        (in utility space, without mixing cross-candidate flat rounds) to compute soft PEM
-        selection weights and lead probabilities (reduces weight-vector dispersion; does NOT
-        claim continuous convex-recombination Rao-Blackwell mean preservation).
-      - Routes across three states matched to semantic search:
-          1. exploit: hold a verified positive-signal elite (erosion / partial_confirmed /
-             BUDGET_CAPPED_UNCONFIRMED) while lead_prob >= switch_threshold, visits < max_lead_visits,
-             and consecutive child backlash < max_consecutive_child_backlash.
-          2. diversify: rotate across close elites or fresh flat candidates using visit-decayed
-             PEM weights with a file-set novelty preference (max_flat_visits per flat parent).
-          3. memory_restart: return parent=None to trigger a memory-conditioned cold restart
-             (retaining verified_code_facts_ledger, prior_round_lessons, no-fly zones, and
-             novelty gate) when the pool is all poison/backlash, exhausted, or stalled flat.
-    """
-
-    def __init__(
-        self,
-        *,
-        prior_sigma=0.08,
-        n_boot=500,
-        top_k=2,
-        switch_threshold=0.85,
-        visit_alpha=0.35,
-        max_lead_visits=3,
-        max_flat_visits=1,
-        max_consecutive_child_backlash=2,
-        max_consecutive_flat_rounds=2,
-        max_consecutive_stagnant_rounds=3,
-        max_consecutive_novelty_exhausted=2,
-        enable_memory_restart=True,
-        pem_stochastic=False,
-        max_residual_bank=32,
-        stagnation_patience=2,
-        seed=0,
-        islands=None,
-        **kwargs,
-    ):
-        super().__init__(
-            stagnation_patience=stagnation_patience,
-            seed=seed,
-            islands=islands or ("rb_pem",),
-            **kwargs,
-        )
-        sigma_val = _finite_number(prior_sigma)
-        if sigma_val is None or sigma_val <= 0.0:
-            raise ValueError(f"prior_sigma must be a finite number > 0, got {prior_sigma!r}")
-        sw_val = _finite_number(switch_threshold)
-        if sw_val is None or not (0.0 <= sw_val <= 1.0):
-            raise ValueError(f"switch_threshold must be a finite number in [0, 1], got {switch_threshold!r}")
-        va_val = _finite_number(visit_alpha)
-        if va_val is None or va_val < 0.0:
-            raise ValueError(f"visit_alpha must be a finite number >= 0, got {visit_alpha!r}")
-        self.prior_sigma = max(1e-4, sigma_val)
-        self.n_boot = max(20, int(n_boot))
-        self.top_k = max(1, int(top_k))
-        self.switch_threshold = sw_val
-        self.visit_alpha = va_val
-        self.max_lead_visits = max(1, int(max_lead_visits))
-        self.max_flat_visits = max(1, int(max_flat_visits))
-        self.max_consecutive_child_backlash = max(1, int(max_consecutive_child_backlash))
-        self.max_consecutive_flat_rounds = max(1, int(max_consecutive_flat_rounds))
-        self.max_consecutive_stagnant_rounds = max(0, int(max_consecutive_stagnant_rounds))
-        self.max_consecutive_novelty_exhausted = max(0, int(max_consecutive_novelty_exhausted))
-        self.enable_memory_restart = bool(enable_memory_restart)
-        self.pem_stochastic = bool(pem_stochastic)
-        self.max_residual_bank = max(4, int(max_residual_bank))
-        self.residual_bank = []
-        self._recorded_confirm_residual_ids = set()
-        self.candidate_visit_counts = {}
-        self.candidate_child_backlash = {}
-        self.consecutive_flat_rounds = 0
-        self.consecutive_novelty_exhausted = 0
-        self.last_selected_paths = frozenset()
-        self.last_selection_meta = {}
+    def save(self, path):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = None
+        try:
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent, delete=False,
+            ) as stream:
+                temporary_path = Path(stream.name)
+                json.dump(self.to_dict(), stream, indent=2, ensure_ascii=False)
+                stream.write("\n")
+            os.replace(temporary_path, path)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
 
     def _append_residuals(self, values):
         for val in values:
@@ -1431,12 +774,42 @@ class RBPEMController(MonotonicHillClimbController):
         self, candidate_id, spec, score_result, *, island=0, parent_id=None,
         manifest_path=None, patch_fingerprint=None, pivot_summary=None,
     ):
-        enrollment = super().record(
-            candidate_id, spec, score_result, island=0, parent_id=parent_id,
-            manifest_path=manifest_path, patch_fingerprint=patch_fingerprint,
-            pivot_summary=pivot_summary,
+        fingerprint = patch_fingerprint or spec_fingerprint(spec)
+        entry = deepcopy(score_result)
+        entry.update(
+            candidate_id=candidate_id,
+            spec=deepcopy(spec),
+            island=0,
+            parent_id=parent_id,
+            manifest_path=os.fspath(manifest_path) if manifest_path is not None else None,
+            patch_fingerprint=fingerprint,
+            pivot_summary=deepcopy(pivot_summary),
+            cell_key=score_result.get("cell_key"),
         )
-        entry = enrollment["entry"]
+        self.history.append(entry)
+        self.seen_fingerprints.add(fingerprint)
+        accepted = False
+        if entry.get("valid") is True:
+            accepted = self._update_elite(self.island_elites[0], entry)
+            self._update_elite(self.global_elites, entry)
+            self._pool_entries.append(entry)
+            fit = float(entry.get("fitness") or 0.0)
+            if (
+                not self._is_poison_entry(entry)
+                and not self._has_target_backlash(entry)
+                and (self.best_clean_fitness is None or fit > self.best_clean_fitness + 1e-12)
+            ):
+                self.best_clean_fitness = fit
+                self.consecutive_stagnant = 0
+            elif self.best_clean_fitness is not None:
+                self.consecutive_stagnant += 1
+        enrollment = {
+            "accepted_as_elite": accepted,
+            "accepted_as_pareto": False,
+            "cell_key": entry["cell_key"],
+            "island": 0,
+            "entry": entry,
+        }
         is_neg = self._is_poison_entry(entry) or self._has_target_backlash(entry)
         if parent_id and parent_id != "control-baseline":
             if is_neg:
@@ -1754,42 +1127,59 @@ class RBPEMController(MonotonicHillClimbController):
         )
 
     def to_dict(self):
-        state = super().to_dict()
-        state.update(
-            controller_type="rb-pem",
-            prior_sigma=self.prior_sigma,
-            n_boot=self.n_boot,
-            top_k=self.top_k,
-            switch_threshold=self.switch_threshold,
-            visit_alpha=self.visit_alpha,
-            max_lead_visits=self.max_lead_visits,
-            max_flat_visits=self.max_flat_visits,
-            max_consecutive_child_backlash=self.max_consecutive_child_backlash,
-            max_consecutive_flat_rounds=self.max_consecutive_flat_rounds,
-            max_consecutive_stagnant_rounds=self.max_consecutive_stagnant_rounds,
-            max_consecutive_novelty_exhausted=self.max_consecutive_novelty_exhausted,
-            enable_memory_restart=self.enable_memory_restart,
-            pem_stochastic=self.pem_stochastic,
-            max_residual_bank=self.max_residual_bank,
-            residual_bank=list(self.residual_bank),
-            recorded_confirm_residual_ids=sorted(self._recorded_confirm_residual_ids),
-            candidate_visit_counts=dict(self.candidate_visit_counts),
-            candidate_child_backlash=dict(self.candidate_child_backlash),
-            consecutive_flat_rounds=self.consecutive_flat_rounds,
-            consecutive_novelty_exhausted=self.consecutive_novelty_exhausted,
-            last_selected_paths=sorted(self.last_selected_paths),
-            last_selection_meta=deepcopy(self.last_selection_meta),
-        )
-        return state
+        rng_version, rng_values, rng_gauss = self.rng.getstate()
+        return {
+            "schema_version": "1.0",
+            "controller_type": "rb-pem",
+            "island_names": list(self.island_names),
+            "island_elites": self.island_elites,
+            "global_elites": self.global_elites,
+            "history": self.history,
+            "visit_counts": self.visit_counts,
+            "seen_fingerprints": sorted(self.seen_fingerprints),
+            "migrations": self.migrations,
+            "rng_state": [rng_version, list(rng_values), rng_gauss],
+            "stagnation_patience": self.stagnation_patience,
+            "consecutive_stagnant": self.consecutive_stagnant,
+            "best_clean_fitness": self.best_clean_fitness,
+            "restarts": self.restarts,
+            "pool_entries": self._pool_entries,
+            "prior_sigma": self.prior_sigma,
+            "n_boot": self.n_boot,
+            "top_k": self.top_k,
+            "switch_threshold": self.switch_threshold,
+            "visit_alpha": self.visit_alpha,
+            "max_lead_visits": self.max_lead_visits,
+            "max_flat_visits": self.max_flat_visits,
+            "max_consecutive_child_backlash": self.max_consecutive_child_backlash,
+            "max_consecutive_flat_rounds": self.max_consecutive_flat_rounds,
+            "max_consecutive_stagnant_rounds": self.max_consecutive_stagnant_rounds,
+            "max_consecutive_novelty_exhausted": self.max_consecutive_novelty_exhausted,
+            "enable_memory_restart": self.enable_memory_restart,
+            "pem_stochastic": self.pem_stochastic,
+            "max_residual_bank": self.max_residual_bank,
+            "residual_bank": list(self.residual_bank),
+            "recorded_confirm_residual_ids": sorted(self._recorded_confirm_residual_ids),
+            "candidate_visit_counts": dict(self.candidate_visit_counts),
+            "candidate_child_backlash": dict(self.candidate_child_backlash),
+            "consecutive_flat_rounds": self.consecutive_flat_rounds,
+            "consecutive_novelty_exhausted": self.consecutive_novelty_exhausted,
+            "last_selected_paths": sorted(self.last_selected_paths),
+            "last_selection_meta": deepcopy(self.last_selection_meta),
+        }
 
     @classmethod
     def load(cls, path):
         state = json.loads(Path(path).read_text(encoding="utf-8"))
+        if state.get("schema_version") != "1.0":
+            raise ValueError(f"unsupported archive version: {state.get('schema_version')!r}")
+
         def _opt(key, default):
             val = state.get(key)
             return default if val is None else val
-        controller = cls._from_state(
-            state,
+
+        controller = cls(
+            islands=state.get("island_names") or ("rb_pem",),
             prior_sigma=_opt("prior_sigma", 0.08),
             n_boot=_opt("n_boot", 500),
             top_k=_opt("top_k", 2),
@@ -1806,9 +1196,18 @@ class RBPEMController(MonotonicHillClimbController):
             max_residual_bank=_opt("max_residual_bank", 32),
             stagnation_patience=_opt("stagnation_patience", 2),
         )
-        controller.consecutive_stagnant = state.get("consecutive_stagnant", 0)
+        controller.island_elites = state.get("island_elites") or [{}]
+        controller.global_elites = state.get("global_elites") or {}
+        controller.history = state.get("history") or []
+        controller.visit_counts = state.get("visit_counts") or {}
+        controller.seen_fingerprints = set(state.get("seen_fingerprints") or ())
+        controller.migrations = int(state.get("migrations") or 0)
+        if state.get("rng_state"):
+            rng_version, rng_values, rng_gauss = state["rng_state"]
+            controller.rng.setstate((rng_version, tuple(rng_values), rng_gauss))
+        controller.consecutive_stagnant = int(state.get("consecutive_stagnant") or 0)
         controller.best_clean_fitness = state.get("best_clean_fitness")
-        controller.restarts = state.get("restarts", 0)
+        controller.restarts = int(state.get("restarts") or 0)
         controller._pool_entries = (
             state["pool_entries"] if "pool_entries" in state
             else [entry for entry in controller.history if entry.get("valid") is True]
@@ -1820,67 +1219,5 @@ class RBPEMController(MonotonicHillClimbController):
         controller.consecutive_flat_rounds = int(_opt("consecutive_flat_rounds", 0))
         controller.consecutive_novelty_exhausted = int(_opt("consecutive_novelty_exhausted", 0))
         controller.last_selected_paths = frozenset(state.get("last_selected_paths") or ())
-        controller.last_selection_meta = dict(state.get("last_selection_meta") or {})
-        return controller
-
-
-class MemoryRestartController(MonotonicHillClimbController):
-    """Ablation baseline: always returns parent=None so every round cold-restarts with full memory."""
-
-    def __init__(self, *, stagnation_patience=1, seed=0, islands=None, **kwargs):
-        super().__init__(
-            stagnation_patience=stagnation_patience,
-            seed=seed,
-            islands=islands or ("memory_restart",),
-            **kwargs,
-        )
-        self.last_selection_meta = {}
-
-    def select_parent(self, *, island=None, num_inspirations=2):
-        self.restarts += 1
-        clean = [
-            entry for entry in self._pool_entries
-            if not self._is_poison_entry(entry) and not self._has_target_backlash(entry)
-        ]
-        top = sorted(clean, key=_compute_deinflated_utility, reverse=True)[:max(0, num_inspirations)]
-        self.last_selection_meta = {
-            "route": "memory_restart",
-            "mode": "memory_restart_ablation",
-            "reason": "always_restart_with_memory",
-            "selected_candidate_id": None,
-            "utilities": {e["candidate_id"]: _compute_deinflated_utility(e) for e in top},
-            "restarts": self.restarts,
-        }
-        return None, top, 0
-
-    def best(self):
-        clean = [entry for entry in self._pool_entries if not self._is_poison_entry(entry)]
-        pool = clean or self._pool_entries
-        if not pool:
-            return None
-        return max(
-            pool,
-            key=lambda entry: (
-                not self._has_target_backlash(entry),
-                _compute_deinflated_utility(entry),
-                not self._is_unproductive_technical_rejection(entry),
-            ),
-        )
-
-    def to_dict(self):
-        state = super().to_dict()
-        state["controller_type"] = "memory-restart"
-        state["last_selection_meta"] = deepcopy(self.last_selection_meta)
-        return state
-
-    @classmethod
-    def load(cls, path):
-        state = json.loads(Path(path).read_text(encoding="utf-8"))
-        controller = cls._from_state(state, stagnation_patience=1)
-        controller.restarts = int(state.get("restarts") or 0)
-        controller._pool_entries = (
-            state["pool_entries"] if "pool_entries" in state
-            else [entry for entry in controller.history if entry.get("valid") is True]
-        )
         controller.last_selection_meta = dict(state.get("last_selection_meta") or {})
         return controller

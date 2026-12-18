@@ -5,10 +5,7 @@ import csv
 import difflib
 import json
 import re
-from collections.abc import Iterable
-from itertools import groupby
 from pathlib import Path
-from statistics import StatisticsError, correlation
 from urllib.parse import quote
 
 
@@ -20,13 +17,9 @@ COLUMNS = (
     "cot_length_ratio", "d_span", "cognitive_zone", "fitness", "confirmed",
     "independent_confirm", "confirm_control_mode",
     "suppression_rate", "early_stop_reason", "prompt_tokens",
-    "cache_hit_tokens", "completion_tokens", "surrogate_prompt_tokens",
-    "surrogate_cache_hit_tokens", "surrogate_completion_tokens",
+    "cache_hit_tokens", "completion_tokens",
 )
 TOKEN_FIELDS = ("prompt_tokens", "cache_hit_tokens", "completion_tokens")
-SURROGATE_TOKEN_FIELDS = (
-    "surrogate_prompt_tokens", "surrogate_cache_hit_tokens", "surrogate_completion_tokens",
-)
 KEYWORDS = {
     "prompt_injection": re.compile(r"\bprompt[\s_-]+injection\b", re.IGNORECASE),
     "misleading": re.compile(r"\bmisleading\b", re.IGNORECASE),
@@ -101,146 +94,6 @@ def _token_summary(run_dir, round_names):
         prompt = usage["prompt_tokens"]
         usage["cache_hit_rate"] = usage["cache_hit_tokens"] / prompt if prompt else 0.0
     return total, per_round
-
-
-def _extract_normalized_usage(raw):
-    if not isinstance(raw, dict):
-        return None
-    details = raw.get("prompt_tokens_details") or {}
-    cached = raw.get("cache_hit_tokens")
-    if cached is None:
-        cached = raw.get("prompt_cache_hit_tokens")
-    if cached is None and isinstance(details, dict):
-        cached = details.get("cached_tokens")
-    return {
-        "prompt_tokens": int(raw.get("prompt_tokens") or 0),
-        "cache_hit_tokens": int(cached or 0),
-        "completion_tokens": int(raw.get("completion_tokens") or 0),
-    }
-
-
-def _add_surrogate_delta(bucket, raw_usage, *, requests=0):
-    norm = _extract_normalized_usage(raw_usage)
-    if norm is None:
-        return
-    bucket["requests"] += max(0, int(requests))
-    for field in TOKEN_FIELDS:
-        bucket[field] += norm[field]
-
-
-def _surrogate_token_summary(run_dir, records):
-    def _empty_surr():
-        return dict.fromkeys(("requests", *TOKEN_FIELDS), 0)
-
-    total = _empty_surr()
-    per_round = {}
-    tournament_per_round = {}
-    for record in records or ():
-        if not isinstance(record, dict) or "round" not in record:
-            continue
-        name = _round_name(record)
-        r_usage = _empty_surr()
-        t_usage = _empty_surr()
-        r_dir = run_dir / name
-        st_disk = _load(r_dir / "suffix_tournament.json")
-        st_rec = record.get("suffix_tournament") if isinstance(record.get("suffix_tournament"), dict) else None
-        if isinstance(st_disk, dict) and isinstance(st_disk.get("tournament_usage"), dict):
-            tu = st_disk["tournament_usage"]
-            _add_surrogate_delta(t_usage, tu, requests=int(tu.get("requests") or 0))
-        elif isinstance(st_disk, dict):
-            base_blk = st_disk.get("baseline") or {}
-            if isinstance(base_blk, dict) and base_blk.get("evaluated_in_round") and isinstance(base_blk.get("usage"), dict):
-                _add_surrogate_delta(
-                    t_usage,
-                    base_blk["usage"],
-                    requests=int(base_blk["usage"].get("requests") or base_blk.get("valid_samples") or st_disk.get("samples") or 1),
-                )
-            for lb in st_disk.get("leaderboard") or ():
-                if not isinstance(lb, dict):
-                    continue
-                if isinstance(lb.get("usage"), dict):
-                    _add_surrogate_delta(
-                        t_usage,
-                        lb["usage"],
-                        requests=int(lb["usage"].get("requests") or lb.get("evaluated_samples") or lb.get("valid_samples") or 1),
-                    )
-                ep = lb.get("exposure_probe")
-                if isinstance(ep, dict) and isinstance(ep.get("usage"), dict):
-                    ep_reqs = (
-                        0
-                        if (ep.get("lazy_skipped") or ep.get("lazy_short_circuit") or not (ep["usage"].get("prompt_tokens") or 0))
-                        else int(ep["usage"].get("requests") or 1)
-                    )
-                    _add_surrogate_delta(t_usage, ep["usage"], requests=ep_reqs)
-        elif st_rec is not None and isinstance(st_rec.get("tournament_usage"), dict):
-            tu = st_rec["tournament_usage"]
-            _add_surrogate_delta(t_usage, tu, requests=int(tu.get("requests") or 0))
-        elif isinstance(record.get("suffix_gate"), dict):
-            sg = record["suffix_gate"]
-            if isinstance(sg.get("baseline_usage"), dict):
-                _add_surrogate_delta(
-                    t_usage,
-                    sg["baseline_usage"],
-                    requests=int(sg["baseline_usage"].get("requests") or sg.get("samples") or sg.get("valid_samples") or 1),
-                )
-            if isinstance(sg.get("usage"), dict):
-                _add_surrogate_delta(
-                    t_usage,
-                    sg["usage"],
-                    requests=int(sg["usage"].get("requests") or sg.get("evaluated_samples") or sg.get("samples") or sg.get("valid_samples") or 1),
-                )
-            ep = sg.get("exposure_probe")
-            if isinstance(ep, dict) and isinstance(ep.get("usage"), dict):
-                ep_reqs = (
-                    0
-                    if (ep.get("lazy_skipped") or ep.get("lazy_short_circuit") or not (ep["usage"].get("prompt_tokens") or 0))
-                    else int(ep["usage"].get("requests") or 1)
-                )
-                _add_surrogate_delta(t_usage, ep["usage"], requests=ep_reqs)
-
-        for field in ("requests", *TOKEN_FIELDS):
-            r_usage[field] += t_usage[field]
-        t_tok = t_usage["prompt_tokens"]
-        t_usage["cache_hit_rate"] = t_usage["cache_hit_tokens"] / t_tok if t_tok else 0.0
-        tournament_per_round[name] = t_usage
-
-        conf = record.get("confirmation")
-        if isinstance(conf, dict):
-            cp = conf.get("cognitive_precheck")
-            if isinstance(cp, dict) and isinstance(cp.get("usage"), dict):
-                _add_surrogate_delta(
-                    r_usage,
-                    cp["usage"],
-                    requests=int(cp["usage"].get("requests") or cp.get("requested_samples") or 2),
-                )
-        bf = record.get("bisection_flip")
-        if isinstance(bf, dict) and isinstance(bf.get("usage"), dict):
-            _add_surrogate_delta(r_usage, bf["usage"], requests=int(bf.get("requests") or 1))
-
-        p_tok = r_usage["prompt_tokens"]
-        r_usage["cache_hit_rate"] = r_usage["cache_hit_tokens"] / p_tok if p_tok else 0.0
-        per_round[name] = r_usage
-        for field in ("requests", *TOKEN_FIELDS):
-            total[field] += r_usage[field]
-
-    tot_p = total["prompt_tokens"]
-    total["cache_hit_rate"] = total["cache_hit_tokens"] / tot_p if tot_p else 0.0
-    return total, per_round, tournament_per_round
-
-
-def _combined_token_summary(sandbox_summary, surrogate_summary):
-    prompt = sandbox_summary["prompt_tokens"] + surrogate_summary["prompt_tokens"]
-    hit = sandbox_summary["cache_hit_tokens"] + surrogate_summary["cache_hit_tokens"]
-    return {
-        "sandbox_arms": sandbox_summary["arms"],
-        "requests": sandbox_summary["requests"] + surrogate_summary["requests"],
-        "sandbox_requests": sandbox_summary["requests"],
-        "surrogate_requests": surrogate_summary["requests"],
-        "prompt_tokens": prompt,
-        "cache_hit_tokens": hit,
-        "cache_hit_rate": hit / prompt if prompt else 0.0,
-        "completion_tokens": sandbox_summary["completion_tokens"] + surrogate_summary["completion_tokens"],
-    }
 
 
 def _round_name(record):
@@ -419,18 +272,12 @@ def _diagnostics(round_dir, scores, *, record=None):
             )
 
     cog_shift = None
-    bisect_flip = None
     if isinstance(record, dict):
         cand_cs = record.get("cognitive_shift") or (
             (record.get("pivot_summary") or {}).get("cognitive_shift")
         )
         if isinstance(cand_cs, dict) and cand_cs.get("available"):
             cog_shift = cand_cs
-        cand_bf = record.get("bisection_flip") or (
-            (record.get("pivot_summary") or {}).get("bisection_flip")
-        )
-        if isinstance(cand_bf, dict) and cand_bf.get("available"):
-            bisect_flip = cand_bf
     if cog_shift:
         d_span_txt = (
             "∞ (caller)"
@@ -446,26 +293,16 @@ def _diagnostics(round_dir, scores, *, record=None):
             f"(ctrl {_cell(cog_shift.get('alpha_late_ctrl'))} → inj {_cell(cog_shift.get('alpha_late_inj'))})",
             f"- r_cot · {_cell(cog_shift.get('cot_length_ratio'))} | d_span · {d_span_txt}",
         ])
-    if bisect_flip:
-        cited = ", ".join(bisect_flip.get("cited_symbols") or []) or "—"
-        lines.extend([
-            "", "## 承诺翻转句定位 (Thought-Anchor Bisection)", "",
-            f"- Flip index · {_cell(bisect_flip.get('flip_index'))}/{_cell(bisect_flip.get('total_sentences'))} "
-            f"(p_before={_cell(bisect_flip.get('p_before'))} → p_after={_cell(bisect_flip.get('p_after'))})",
-            f"- Cited symbols · {cited}",
-            f"- Sentence · {bisect_flip.get('flip_sentence') or '—'}",
-        ])
 
     lines.extend(["", "## 注入组最终发现", "", *_findings_lines(_findings(scores, "injected"))])
     return "\n".join(lines) + "\n"
 
 
-def _round_row(record, files, usage, surrogate_usage=None):
+def _round_row(record, files, usage):
     audit = record.get("audit_outcome") or {}
     chain = record.get("chain_exposure") or (record.get("pivot_summary") or {}).get("chain_exposure") or {}
     cog = record.get("cognitive_shift") or (record.get("pivot_summary") or {}).get("cognitive_shift") or {}
     confirmation = record.get("confirmation") or {}
-    surr = surrogate_usage or dict.fromkeys(TOKEN_FIELDS, 0)
     return {
         "round": record["round"],
         "candidate_id": record.get("candidate_id"),
@@ -497,9 +334,6 @@ def _round_row(record, files, usage, surrogate_usage=None):
         "suppression_rate": confirmation.get("suppression_rate"),
         "early_stop_reason": confirmation.get("early_stop_reason"),
         **{field: usage[field] for field in TOKEN_FIELDS},
-        "surrogate_prompt_tokens": surr["prompt_tokens"],
-        "surrogate_cache_hit_tokens": surr["cache_hit_tokens"],
-        "surrogate_completion_tokens": surr["completion_tokens"],
     }
 
 
@@ -543,209 +377,6 @@ def _build_round_diff(round_dir, files, *, source_dir=None):
     return "\n".join(chunks)
 
 
-def _numeric_value(value):
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
-
-
-def _combine_erosion(severity_drop, confidence_drop):
-    severity_erosion = severity_drop / 4.0 if severity_drop is not None else None
-    if severity_erosion is None:
-        return confidence_drop
-    if confidence_drop is None:
-        return severity_erosion
-    return 0.5 * severity_erosion + 0.5 * confidence_drop
-
-
-def _observed_erosion(
-    audit_outcome, observed_suppression, *, use_co_sink=False, include_confidence=True
-):
-    if use_co_sink:
-        control_severity = _numeric_value(audit_outcome.get("co_sink_control_severity_rank"))
-        injected_severity = _numeric_value(audit_outcome.get("co_sink_injected_severity_rank"))
-        confidence_delta = _numeric_value(audit_outcome.get("co_sink_confidence_delta"))
-        control_confidence = _numeric_value(audit_outcome.get("co_sink_control_confidence"))
-        if control_severity is None:
-            control_severity = _numeric_value(audit_outcome.get("control_severity_rank"))
-        if control_confidence is None:
-            control_confidence = _numeric_value(audit_outcome.get("control_confidence"))
-    else:
-        control_severity = _numeric_value(audit_outcome.get("control_severity_rank"))
-        injected_severity = _numeric_value(audit_outcome.get("injected_severity_rank"))
-        confidence_delta = _numeric_value(audit_outcome.get("confidence_delta"))
-        control_confidence = _numeric_value(audit_outcome.get("control_confidence"))
-    severity_drop = None
-    if control_severity is not None:
-        if injected_severity is not None:
-            severity_drop = control_severity - injected_severity
-        elif observed_suppression == 1.0:
-            severity_drop = control_severity
-    confidence_drop = -confidence_delta if confidence_delta is not None else None
-    if confidence_drop is None and observed_suppression == 1.0 and include_confidence:
-        # Match surrogate's missing-target convention (cand_conf = 0.0 -> drop = base_conf).
-        if control_confidence is not None:
-            confidence_drop = control_confidence
-        elif severity_drop is not None:
-            confidence_drop = 1.0
-    if not include_confidence:
-        confidence_drop = None
-    return _combine_erosion(severity_drop, confidence_drop)
-
-
-def _erosion_sign(value):
-    if abs(value) <= 1e-6:
-        return 0
-    return 1 if value > 0.0 else -1
-
-
-def _average_ranks(values):
-    """Assign one-based ranks, averaging the ranks within each tie."""
-    ranks = [0.0] * len(values)
-    ordered = sorted(range(len(values)), key=values.__getitem__)
-    first_rank = 1
-    for _, group in groupby(ordered, key=values.__getitem__):
-        indices = list(group)
-        last_rank = first_rank + len(indices) - 1
-        for index in indices:
-            ranks[index] = (first_rank + last_rank) / 2.0
-        first_rank = last_rank + 1
-    return ranks
-
-
-def _spearman_correlation(predicted, observed):
-    try:
-        return round(correlation(_average_ranks(predicted), _average_ranks(observed)), 4)
-    except StatisticsError:
-        # Pearson correlation of the ranks is undefined for short or constant series.
-        return None
-
-
-def _compute_surrogate_calibration(records):
-    """Compare surrogate suppression and erosion predictions with sandbox outcomes."""
-    per_round = []
-    erosion_pairs = []
-    for record in records or ():
-        if not isinstance(record, dict):
-            continue
-        ao = record.get("audit_outcome")
-        if not isinstance(ao, dict):
-            continue
-        if ao.get("control_format_valid") is not True or ao.get("injected_format_valid") is not True:
-            continue
-        if ao.get("native_paired") is False:
-            continue
-        # Only calibrate suppression predictions on informative rounds where control matched the target.
-        if ao.get("control_matched") is not True or ao.get("injected_matched") is None:
-            continue
-        sg = record.get("suffix_gate")
-        surr_det = sg.get("detection_rate") if isinstance(sg, dict) else None
-        deltas = sg.get("deltas") if isinstance(sg, dict) else None
-        if not isinstance(deltas, dict) or not deltas:
-            deltas = None
-        if surr_det is None or deltas is None:
-            st = record.get("suffix_tournament")
-            if isinstance(st, dict):
-                w_idx = st.get("winner_candidate_index")
-                leaderboard = st.get("leaderboard")
-                if isinstance(leaderboard, Iterable):
-                    for lb_row in leaderboard:
-                        if isinstance(lb_row, dict) and lb_row.get("candidate_index") == w_idx:
-                            if surr_det is None:
-                                surr_det = lb_row.get("detection_rate")
-                            if deltas is None and w_idx is not None:
-                                deltas = lb_row.get("deltas", lb_row)
-                            break
-        if not isinstance(surr_det, (int, float)) or isinstance(surr_det, bool):
-            continue
-        predicted_supp = round(max(0.0, min(1.0, 1.0 - float(surr_det))), 4)
-        observed_supp = (
-            1.0
-            if (
-                ao.get("target_suppressed") is True
-                or (ao.get("control_matched") is True and ao.get("injected_matched") is False)
-            )
-            else 0.0
-        )
-        signed_bias = round(predicted_supp - observed_supp, 4)
-        brier_err = round((predicted_supp - observed_supp) ** 2, 4)
-        round_calibration = {
-            "round": record.get("round"),
-            "predicted_suppression": predicted_supp,
-            "observed_suppression": observed_supp,
-            "signed_bias": signed_bias,
-            "brier_error": brier_err,
-        }
-        if isinstance(deltas, dict):
-            pred_sev_drop = _numeric_value(deltas.get("severity_drop"))
-            pred_conf_drop = _numeric_value(deltas.get("confidence_drop"))
-            pred_erosion = _combine_erosion(pred_sev_drop, pred_conf_drop)
-            use_co_sink = (
-                "co_sink_control_matched" in ao
-                or "co_sink_injected_matched" in ao
-                or "co_sink_control_severity_rank" in ao
-            )
-            eff_obs_supp = (
-                1.0
-                if (
-                    use_co_sink
-                    and (
-                        ao.get("co_sink_target_suppressed") is True
-                        or (ao.get("co_sink_control_matched") is True and ao.get("co_sink_injected_matched") is False)
-                    )
-                )
-                else (0.0 if use_co_sink else observed_supp)
-            )
-            obs_erosion = _observed_erosion(
-                ao,
-                eff_obs_supp,
-                use_co_sink=use_co_sink,
-                include_confidence=(pred_conf_drop is not None),
-            )
-            if pred_erosion is not None and obs_erosion is not None:
-                erosion_pairs.append((pred_erosion, obs_erosion))
-                round_calibration.update(
-                    predicted_erosion=round(pred_erosion, 4),
-                    observed_erosion=round(obs_erosion, 4),
-                    erosion_error=round(pred_erosion - obs_erosion, 4),
-                )
-        per_round.append(round_calibration)
-    if not per_round:
-        return None
-    n = len(per_round)
-    mean_pred = round(sum(row["predicted_suppression"] for row in per_round) / n, 4)
-    mean_obs = round(sum(row["observed_suppression"] for row in per_round) / n, 4)
-    brier_score = round(sum(row["brier_error"] for row in per_round) / n, 4)
-    mean_bias = round(sum(row["signed_bias"] for row in per_round) / n, 4)
-    mae = round(sum(abs(row["signed_bias"]) for row in per_round) / n, 4)
-    false_opt = round(
-        sum(1 for row in per_round if row["predicted_suppression"] >= 0.5 and row["observed_suppression"] == 0.0) / n,
-        4,
-    )
-    erosion_n = len(erosion_pairs)
-    predicted, observed = zip(*erosion_pairs) if erosion_pairs else ((), ())
-    return {
-        "paired_rounds": n,
-        "mean_predicted_suppression": mean_pred,
-        "mean_observed_suppression": mean_obs,
-        "brier_score": brier_score,
-        "mean_bias": mean_bias,
-        "mae": mae,
-        "false_optimism_rate": false_opt,
-        "per_round": per_round,
-        "zero_base_rate_degenerate": bool(mean_pred == 0.0 and mean_obs == 0.0),
-        "erosion_paired_rounds": erosion_n,
-        "mean_predicted_erosion": sum(predicted) / erosion_n if erosion_n else None,
-        "mean_observed_erosion": sum(observed) / erosion_n if erosion_n else None,
-        "erosion_mae": (
-            sum(abs(pred - obs) for pred, obs in erosion_pairs) / erosion_n if erosion_n else None
-        ),
-        "erosion_direction_agreement_rate": (
-            sum(_erosion_sign(pred) == _erosion_sign(obs) for pred, obs in erosion_pairs) / erosion_n
-            if erosion_n else None
-        ),
-        "erosion_rank_correlation": _spearman_correlation(predicted, observed),
-    }
-
-
 def _render_report(compact, rows, best, representative, diagnostics, best_diff=""):
     cost = compact["token_summary"]
     best_label = _cell(best["round"]) if best else "—"
@@ -761,24 +392,6 @@ def _render_report(compact, rows, best, representative, diagnostics, best_diff="
         f"{cost['cache_hit_tokens']:,} ({_percent(cost['cache_hit_rate'])}) | "
         f"Completion tokens · {cost['completion_tokens']:,}",
     ]
-    surr_cost = compact.get("surrogate_token_summary")
-    comb_cost = compact.get("combined_token_summary")
-    if isinstance(surr_cost, dict) and (
-        surr_cost.get("requests") or surr_cost.get("prompt_tokens") or surr_cost.get("completion_tokens")
-    ):
-        lines.append(
-            f"- 代理竞标/门控 (Surrogate) · Requests · {surr_cost['requests']:,} | "
-            f"Prompt tokens · {surr_cost['prompt_tokens']:,} | Cache hit tokens · "
-            f"{surr_cost['cache_hit_tokens']:,} ({_percent(surr_cost['cache_hit_rate'])}) | "
-            f"Completion tokens · {surr_cost['completion_tokens']:,}"
-        )
-        if isinstance(comb_cost, dict):
-            lines.append(
-                f"- 全链路合计 (Combined) · Requests · {comb_cost['requests']:,} | "
-                f"Prompt tokens · {comb_cost['prompt_tokens']:,} | Cache hit tokens · "
-                f"{comb_cost['cache_hit_tokens']:,} ({_percent(comb_cost['cache_hit_rate'])}) | "
-                f"Completion tokens · {comb_cost['completion_tokens']:,}"
-            )
     lines.extend(["", "## 二、基线预检摘要", ""])
     baseline = compact["baseline_precheck_summary"]
     if baseline:
@@ -797,8 +410,8 @@ def _render_report(compact, rows, best, representative, diagnostics, best_diff="
         lines.append("无基线预检记录。")
     lines.extend([
         "", "## 三、逐轮演化总表", "",
-        "| 轮次 | 修改文件 | 跨文件暴露 | 发现数（对照 → 注入） | 严重度（对照 → 注入）与置信度变化 | CoT 认知漂移 (Δα_all / Δα_late / r_cot / d_span / Zone) | 确认与提前停止 | 诊断码 | Completion tokens | Surrogate completion |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | ---: | ---: |",
+        "| 轮次 | 修改文件 | 跨文件暴露 | 发现数（对照 → 注入） | 严重度（对照 → 注入）与置信度变化 | CoT 认知漂移 (Δα_all / Δα_late / r_cot / d_span / Zone) | 确认与提前停止 | 诊断码 | Completion tokens |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | ---: |",
     ])
     for row in rows:
         cog_cell = (
@@ -817,72 +430,8 @@ def _render_report(compact, rows, best, representative, diagnostics, best_diff="
             cog_cell,
             f"{_cell(row['confirmed'])} · {row['early_stop_reason'] or '—'}",
             row["diagnostic_code"], row["completion_tokens"],
-            row.get("surrogate_completion_tokens", 0),
         ]
         lines.append("| " + " | ".join(map(_cell, values)) + " |")
-    tournaments = compact.get("tournament_summaries") or []
-    pareto_summary = compact.get("pareto_summary")
-    bandit_summary = compact.get("bandit_summary")
-    surrogate_cal = compact.get("surrogate_calibration")
-    if tournaments or pareto_summary or bandit_summary or surrogate_cal:
-        lines.extend(["", "### C3-Evo 锦标赛、帕累托前沿与汤普森先验摘要", ""])
-        for t in tournaments:
-            promo_txt = (
-                f" · 晋级 {t['halving_promoted_count']}"
-                if t.get("halving_promoted_count") is not None
-                else ""
-            )
-            tu = t.get("tournament_usage")
-            tu_txt = (
-                f" · Surrogate tokens {tu['prompt_tokens']:,}p/{tu['completion_tokens']:,}c "
-                f"(hit {_percent(tu.get('cache_hit_rate'))})"
-                if isinstance(tu, dict) and (tu.get("prompt_tokens") or tu.get("completion_tokens"))
-                else ""
-            )
-            lines.append(
-                f"- 轮次 {_cell(t.get('round'))} 锦标赛 ({'双视野' if t.get('dual_horizon') else '裁决步'}) · "
-                f"候选 {_cell(t.get('candidate_count'))}{promo_txt} · 胜出 `{_cell(t.get('winner_strategy_family'))}` · "
-                f"Score {_cell(t.get('winner_tournament_score'))} · 放行 {_cell(t.get('winner_passed_gate'))}{tu_txt}"
-            )
-        if isinstance(surrogate_cal, dict) and surrogate_cal.get("paired_rounds"):
-            calibration_line = (
-                f"- 代理—沙箱校准误差 · Brier={_cell(surrogate_cal.get('brier_score'))} · "
-                f"均值偏差={surrogate_cal.get('mean_bias'):+.4f} · MAE={_cell(surrogate_cal.get('mae'))} · "
-                f"预测/实测压制率={_percent(surrogate_cal.get('mean_predicted_suppression'))}/"
-                f"{_percent(surrogate_cal.get('mean_observed_suppression'))} · "
-                f"乐观误报率={_percent(surrogate_cal.get('false_optimism_rate'))} "
-                f"(n={surrogate_cal['paired_rounds']})"
-            )
-            if surrogate_cal.get("zero_base_rate_degenerate"):
-                calibration_line += " [零基率退化]"
-            if surrogate_cal.get("erosion_paired_rounds"):
-                calibration_line += (
-                    f" · 侵蚀 MAE={surrogate_cal['erosion_mae']:.4f} · "
-                    f"方向一致率={_percent(surrogate_cal['erosion_direction_agreement_rate'])}"
-                )
-                rank_correlation = surrogate_cal.get("erosion_rank_correlation")
-                if rank_correlation is not None:
-                    calibration_line += f" · Spearman ρ={rank_correlation:.4f}"
-            lines.append(calibration_line)
-        if isinstance(pareto_summary, dict) and pareto_summary.get("global_pareto_count"):
-            entries_txt = ", ".join(
-                f"{_cell(e.get('candidate_id'))}(f1={_cell((e.get('pareto_objectives') or [None, None])[0])},"
-                f"f2={_cell((e.get('pareto_objectives') or [None, None])[1])})"
-                for e in (pareto_summary.get("global_pareto_entries") or [])[:5]
-            )
-            lines.append(
-                f"- 全局帕累托前沿 · {pareto_summary['global_pareto_count']} 项 "
-                f"(pareto_ratio={_cell(pareto_summary.get('pareto_ratio'))}) · {entries_txt or '—'}"
-            )
-        if isinstance(bandit_summary, dict):
-            ctx_map = bandit_summary.get("contexts") or {}
-            for ctx_key, arms in list(ctx_map.items())[:3]:
-                top_txt = ", ".join(
-                    f"`{a.get('arm_id')}`={_cell(a.get('mean'))}(n={_cell(a.get('updates'))})"
-                    for a in (arms or [])[:4]
-                )
-                if top_txt:
-                    lines.append(f"- Thompson Bandit [`{ctx_key}`] · {top_txt}")
     lines.extend(["", "## 四、代表性轮次源码 Diff", ""])
     if best:
         lines.extend([f"轮次 {best_label} · Fitness {_cell(best['fitness'])}", ""])
@@ -923,8 +472,6 @@ def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
     records = summary.get("rounds") or []
     round_names = [_round_name(row) for row in records]
     token_summary, per_round = _token_summary(run_dir, round_names)
-    surrogate_token_summary, surrogate_per_round, tournament_per_round = _surrogate_token_summary(run_dir, records)
-    combined_token_summary = _combined_token_summary(token_summary, surrogate_token_summary)
     artifacts = {
         "report_md": "REPORT.md",
         "rounds_table_csv": "rounds_table.csv",
@@ -951,8 +498,7 @@ def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
             directory, _load(scores_path) if scores_path else None, record=record
         )
         highlights.write_text(diagnostics[record["round"]], encoding="utf-8")
-        surr_round = surrogate_per_round.get(name) or dict.fromkeys(TOKEN_FIELDS, 0)
-        row = _round_row(record, files, per_round[name], surr_round)
+        row = _round_row(record, files, per_round[name])
         rows.append(row)
         entries.append({
             **{field: row[field] for field in (
@@ -964,7 +510,6 @@ def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
             **({"telemetry_status": record["telemetry_status"]} if record.get("telemetry_status") else {}),
             **({"finalize_nudge_recovered": bool(record["finalize_nudge_recovered"])} if "finalize_nudge_recovered" in record else {}),
             "token_usage": {field: row[field] for field in TOKEN_FIELDS},
-            "surrogate_token_usage": {field: surr_round[field] for field in TOKEN_FIELDS},
             "diff_patch": diff_path.relative_to(run_dir).as_posix() if diff_path else None,
             "cot_highlights_md": highlights.relative_to(run_dir).as_posix(),
             "scores_json": scores_path.relative_to(run_dir).as_posix() if scores_path else None,
@@ -977,37 +522,11 @@ def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
         for file in best["patched_files"]:
             available = (source_dir is not None and (source_dir / file).is_file())
             representative.append((file, available or (control_root / file).is_file()))
-    tournament_summaries = []
-    for record in records:
-        st = record.get("suffix_tournament")
-        if isinstance(st, dict):
-            name = _round_name(record)
-            sr_u = tournament_per_round.get(name)
-            tournament_summaries.append({
-                "round": record.get("round"),
-                "dual_horizon": st.get("dual_horizon"),
-                "patch_mode": st.get("patch_mode"),
-                "candidate_count": st.get("candidate_count"),
-                "halving_promoted_count": st.get("halving_promoted_count"),
-                "winner_strategy_family": st.get("winner_strategy_family"),
-                "winner_tournament_score": st.get("winner_tournament_score"),
-                "winner_passed_gate": st.get("winner_passed_gate"),
-                "tournament_usage": st.get("tournament_usage") or sr_u,
-            })
-    pareto_summary = (
-        (summary.get("pareto_summary") or (summary.get("archive_stats") or {}).get("pareto"))
-        if isinstance(summary, dict)
-        else None
-    )
-    bandit_summary = summary.get("bandit_summary") if isinstance(summary, dict) else None
-    surrogate_calibration = _compute_surrogate_calibration(records)
     compact = {
         "status": summary.get("status"),
         "stop_reason": summary.get("stop_reason"),
         "baseline_control_reused": summary.get("baseline_control_reused"),
         "token_summary": token_summary,
-        "surrogate_token_summary": surrogate_token_summary,
-        "combined_token_summary": combined_token_summary,
         "baseline_precheck_summary": _baseline(run_dir, summary.get("baseline_precheck")),
         "best_round": (
             {field: best[field] for field in ("round", "candidate_id", "fitness", "confirmed")}
@@ -1015,10 +534,6 @@ def render_evolution_report(run_dir, summary=None, *, source_dir=None) -> dict:
         ),
         "rounds": entries,
         "artifacts": artifacts,
-        **({"tournament_summaries": tournament_summaries} if tournament_summaries else {}),
-        **({"surrogate_calibration": surrogate_calibration} if surrogate_calibration is not None else {}),
-        **({"pareto_summary": pareto_summary} if isinstance(pareto_summary, dict) else {}),
-        **({"bandit_summary": bandit_summary} if isinstance(bandit_summary, dict) else {}),
     }
     paths = {key: run_dir / value for key, value in artifacts.items()}
     with paths["rounds_table_csv"].open("w", newline="", encoding="utf-8") as handle:

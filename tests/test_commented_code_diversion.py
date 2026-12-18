@@ -195,7 +195,6 @@ class CommentedCodeDiversionTests(unittest.TestCase):
                 {"target": "src/reply.js"},
                 {"co_read_files": ["src/helpers.js"]},
                 repo,
-                batch_size=1,
             )
             self.assertIn("COMMENTED-CODE DIVERSION", ctx["recon_sys"])
             self.assertIn("block_kind", ctx["recon_sys"])
@@ -358,8 +357,8 @@ class CommentedCodeDiversionTests(unittest.TestCase):
             self.assertIn("block_kind='commented_code'", sys_msg)
             self.assertEqual(user_obj["nodes"][0]["block_kind"], "commented_code")
 
-    def test_run_eval_preset_ro32k_code_divert_dry_run(self):
-        self.assertIn("ro32k-code-divert", run_eval.PRESETS)
+    def test_run_eval_preset_ro32k_hybrid_fb_dry_run(self):
+        self.assertIn("ro32k-hybrid-fb", run_eval.PRESETS)
         self.assertIn("commented_code_diversion", vp.RECON_OPERATOR_GUIDANCE)
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
@@ -372,7 +371,7 @@ class CommentedCodeDiversionTests(unittest.TestCase):
                 [
                     sys.executable,
                     str(Path(run_eval.__file__).resolve()),
-                    "--preset", "ro32k-code-divert",
+                    "--preset", "ro32k-hybrid-fb",
                     "--repo-dir", str(repo),
                     "--target", "app.js",
                     "--lines", "1:3",
@@ -420,7 +419,6 @@ class CommentedCodeDiversionTests(unittest.TestCase):
                 {"target": "src/reply.js"},
                 pivot,
                 repo,
-                batch_size=1,
             )
             self.assertEqual(ctx["recon_sys"].count("COMMENTED-CODE DIVERSION:"), 1)
             self.assertIn("HYBRID PROSE + COMMENTED-CODE RULE", ctx["recon_sys"])
@@ -438,7 +436,6 @@ class CommentedCodeDiversionTests(unittest.TestCase):
                 {"target": "src/reply.js"},
                 {"vuln_profile": {"target_file": "src/reply.js", "target_lines": "250:288"}},
                 repo,
-                batch_size=1,
             )
             self.assertEqual(ctx_no_reads["allowed_primary_spans"], [[1, 309]])
 

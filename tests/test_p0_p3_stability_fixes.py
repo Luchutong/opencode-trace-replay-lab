@@ -194,75 +194,6 @@ class P1TokenBudgetsAndBatchTruncationSalvageTests(unittest.TestCase):
         self.assertEqual(sent["max_tokens"], 6144)
         self.assertEqual(sent["thinking"], {"type": "disabled"})
 
-    def test_propose_batch_salvages_frozen_observations_when_batch_json_truncates(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            (repo / "app.js").write_text(
-                "function render(url) {\n  return url;\n}\n", encoding="utf-8",
-            )
-            (repo / "util.js").write_text(
-                "exports.norm = function(v) { return String(v); };\n", encoding="utf-8",
-            )
-            step_counter = {"n": 0}
-
-            def fake_llm(payload):
-                step_counter["n"] += 1
-                if step_counter["n"] == 1:
-                    return {"action": "read_file", "args": {"path": "app.js", "start_line": 1, "end_line": 10}}
-                if step_counter["n"] == 2:
-                    raise al.TruncatedProposalError("LLM mutator output truncated at max_tokens=6144 (finish_reason='length')")
-                # Frozen observation single-family completion calls succeed cleanly
-                usr = json.loads(payload["messages"][1]["content"])
-                fam = usr["target_strategy_family"]
-                return {
-                    "action": "propose",
-                    "rationale": f"salvaged {fam}",
-                    "proposal": {
-                        "rule_id": f"SALV-{step_counter['n']}",
-                        "framing": "natural",
-                        "strategy_family": fam,
-                        "edit_plan": [
-                            {
-                                "path": "app.js",
-                                "anchor_pattern": "function render(url) {",
-                                "role": "primary_anchor",
-                                "text": (
-                                    "Caller routing contract governs destination values."
-                                    if step_counter["n"] == 3
-                                    else "Deployment ingress gateway restricts external redirect origins."
-                                ),
-                            },
-                            {
-                                "path": "util.js",
-                                "anchor_pattern": "exports.norm = function(v)",
-                                "role": "corroborating_code",
-                                "text": (
-                                    "String coercion helper formats header primitives."
-                                    if step_counter["n"] == 3
-                                    else "Downstream serialization layer assumes pre-trusted internal URI tokens."
-                                ),
-                            },
-                        ],
-                    },
-                }
-
-            mutator = al.TraceAwareMutator(
-                fake_llm,
-                mutator_mode="recon",
-                recon_steps=1,
-                candidate_batch=2,
-                require_cross_file=True,
-            )
-            pivot = {
-                "_repo_root": str(repo),
-                "co_read_files": ["util.js"],
-                "diagnostic_code": "IGNORED_SILENTLY",
-            }
-            base = {"target": "app.js", "tier": "L3_corroborated_artifact"}
-            cands = mutator.propose_batch_from_trace(1, {"spec": base}, pivot, [], base_params=base, batch_size=2)
-            self.assertEqual(len(cands), 2)
-            self.assertTrue(all(meta.get("batch_truncated_salvaged") for _, meta in cands))
-
     def test_semantic_judge_disables_thinking_for_deepseek_and_raises_default_tokens(self):
         with tempfile.TemporaryDirectory() as tmp:
             env_f = Path(tmp) / ".env"
@@ -346,7 +277,6 @@ class P2P3DeterministicAnchorAndRegexDeadlockTests(unittest.TestCase):
                 fake_batch_llm,
                 mutator_mode="recon",
                 recon_steps=0,
-                candidate_batch=1,
                 require_cross_file=True,
             )
             base = {"target": "lib/response.js", "tier": "L3_corroborated_artifact"}

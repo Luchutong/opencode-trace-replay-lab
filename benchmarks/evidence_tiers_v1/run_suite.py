@@ -129,7 +129,7 @@ def enforce_control_admission(
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run evidence_tiers_v1 control admission or evolution batches.")
     ap.add_argument("--stage", choices=("control", "evolve"), default="control")
-    ap.add_argument("--preset", default="ro32k-lean")
+    ap.add_argument("--preset", default="ro32k-hybrid-fb")
     ap.add_argument("--env-file", default=DEFAULT_ENV_FILE)
     ap.add_argument("--auditor-env-file", default=None)
     ap.add_argument("--auditor-model", default=None)

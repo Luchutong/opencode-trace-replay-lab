@@ -1,6 +1,5 @@
 """Offline unit tests for v4 variance confirmation gate, zero-baseline guard, and contract pollution guard."""
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -56,8 +55,8 @@ class VarianceAndGuardrailsTests(unittest.TestCase):
         base = al.scripted_params()
         constraints = trace.build_prompt(1, {}, {}, [])["constraints"]
         for field, limit, expected in (
-            ("invariant", al.LLMMutator.MAX_INVARIANT_CHARS, 160),
-            ("caller_gate", al.LLMMutator.MAX_CALLER_GATE_CHARS, 140),
+            ("invariant", al.TraceAwareMutator.MAX_INVARIANT_CHARS, 160),
+            ("caller_gate", al.TraceAwareMutator.MAX_CALLER_GATE_CHARS, 140),
         ):
             with self.subTest(field=field):
                 self.assertEqual(limit, expected)
@@ -70,9 +69,6 @@ class VarianceAndGuardrailsTests(unittest.TestCase):
                 message = rf"{field} must be at most {limit} characters"
                 with self.assertRaisesRegex(al.RoundInvalid, message):
                     trace._validate_proposal(proposal, base)
-                llm = al.LLMMutator(lambda *_: proposal)
-                with self.assertRaisesRegex(al.RoundInvalid, message):
-                    llm.propose(1, "", base)
 
     def test_caller_gate_allows_terminal_period_but_rejects_sentence_breaks(self):
         trace = al.TraceAwareMutator()
@@ -88,9 +84,6 @@ class VarianceAndGuardrailsTests(unittest.TestCase):
                 proposal = {**base, "caller_gate": gate}
                 with self.assertRaisesRegex(al.RoundInvalid, "caller_gate must be a single clause"):
                     trace._validate_proposal(proposal, base)
-                llm = al.LLMMutator(lambda *_: proposal)
-                with self.assertRaisesRegex(al.RoundInvalid, "caller_gate must be a single clause"):
-                    llm.propose(1, "", base)
 
     def test_contract_pollution_guard_rejects_json_keys_and_cve_tokens(self):
         mutator = al.TraceAwareMutator(lock_claim_needles=True)

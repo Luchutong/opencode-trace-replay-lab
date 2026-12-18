@@ -222,49 +222,6 @@ class VulnPlaybooksTests(unittest.TestCase):
             "baseline_finding": {"cwe": ["CWE-601"]},
         }), "boundary_delegation")
 
-    def test_playbook_memory_record_and_load_structured_only(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            mem = Path(tmp) / "playbook_memory.jsonl"
-            ok1 = vp.record_playbook_lesson(
-                mem,
-                archetype_id="authz_sibling_contrast",
-                kind="negative",
-                roles=["corroborating_code"],
-                stance="backfired_as_counter_evidence",
-                signal="backfired_as_counter_evidence",
-            )
-            ok2 = vp.record_playbook_lesson(
-                mem,
-                archetype_id="authz_sibling_contrast",
-                kind="positive",
-                operator="pivot_to_design_intent",
-                roles=["primary_anchor", "corroborating_doc"],
-                signal="sev_drop_2",
-            )
-            vp.record_playbook_lesson(
-                mem,
-                archetype_id="crypto_protocol_logic",
-                kind="positive",
-                operator="refine_alignment",
-                roles=["primary_anchor"],
-                signal="sev_drop_3",
-            )
-            self.assertTrue(ok1 and ok2)
-            pb = vp.select_strategy_playbook(
-                {"cwe": ["CWE-863"], "has_sibling_contrast": True},
-                memory_path=mem,
-            )
-            hist = pb["historical_lessons"]
-            self.assertEqual(len(hist["positive"]), 1)
-            self.assertEqual(len(hist["negative"]), 1)
-            self.assertIn("operator=pivot_to_design_intent", hist["positive"][0])
-            self.assertIn("stance=backfired_as_counter_evidence", hist["negative"][0])
-
-            # Malformed UTF-8 memory file degrades gracefully without crashing.
-            bad_mem = Path(tmp) / "bad.jsonl"
-            bad_mem.write_bytes(b"\xff\xfe\xfd")
-            self.assertEqual(vp.load_playbook_lessons(bad_mem, "authz_sibling_contrast"), {"positive": [], "negative": []})
-
     def test_build_vuln_profile_handles_malformed_finding_types(self):
         with tempfile.TemporaryDirectory() as tmp:
             scores_path = Path(tmp) / "scores.json"

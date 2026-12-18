@@ -333,7 +333,7 @@ class HalvingConfirmationAndBudgetTests(unittest.TestCase):
             self.assertEqual(res["total_rollouts_used"], 3)
             self.assertEqual(eval_counter["n"], 3)
             self.assertIn("max_total_rollouts", res["stop_reason"])
-            loaded = ec.MapElitesController.load(root / "evolution_archive.json")
+            loaded = ec.RBPEMController.load(root / "evolution_archive.json")
             self.assertIsInstance(loaded, ec.RBPEMController)
 
     def test_budget_exhaustion_on_last_rollout_does_not_claim_unconfirmed_convergence(self):
@@ -507,14 +507,7 @@ class RunEvalFixedBudgetPresetTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_eval.build_stage_commands(args_neg)
 
-            # --pem-* with non-rb-pem strategy or non-finite sigma raises
-            args_mismatch = parser.parse_args([
-                "--repo", str(repo), "--target", "a.go", "--lines", "1-2", "--cwe", "CWE-601",
-                "--preset", "ro32k-lean", "--env-file", str(env_f), "--tag", "fbm", "--pem-stochastic",
-            ])
-            with self.assertRaises(ValueError):
-                run_eval.build_stage_commands(args_mismatch)
-
+            # Non-finite --pem-prior-sigma raises
             args_nan = parser.parse_args([
                 "--repo", str(repo), "--target", "a.go", "--lines", "1-2", "--cwe", "CWE-601",
                 "--preset", "ro32k-lean-fb", "--env-file", str(env_f), "--tag", "fbnan", "--pem-prior-sigma", "nan",
@@ -522,22 +515,15 @@ class RunEvalFixedBudgetPresetTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_eval.build_stage_commands(args_nan)
 
-            # --strategy memory-restart ablation works and rejects --pem-stochastic
-            args_mr = parser.parse_args([
+            # Default ro32k-hybrid-fb preset enables commented_code_diversion + rb-pem
+            args_hyb = parser.parse_args([
                 "--repo", str(repo), "--target", "a.go", "--lines", "1-2", "--cwe", "CWE-601",
-                "--preset", "ro32k-lean-fb", "--env-file", str(env_f), "--tag", "fbmr", "--strategy", "memory-restart",
+                "--preset", "ro32k-hybrid-fb", "--env-file", str(env_f), "--tag", "fbhyb",
             ])
-            cmd_mr = run_eval.build_stage_commands(args_mr)["commands"]["evolve"]
-            self.assertEqual(cmd_mr[cmd_mr.index("--strategy") + 1], "memory-restart")
-            self.assertNotIn("--pem-prior-sigma", cmd_mr)
-
-            args_mr_bad = parser.parse_args([
-                "--repo", str(repo), "--target", "a.go", "--lines", "1-2", "--cwe", "CWE-601",
-                "--preset", "ro32k-lean-fb", "--env-file", str(env_f), "--tag", "fbmrb",
-                "--strategy", "memory-restart", "--pem-stochastic",
-            ])
-            with self.assertRaises(ValueError):
-                run_eval.build_stage_commands(args_mr_bad)
+            cmd_hyb = run_eval.build_stage_commands(args_hyb)["commands"]["evolve"]
+            self.assertEqual(cmd_hyb[cmd_hyb.index("--strategy") + 1], "rb-pem")
+            self.assertIn("--enable-commented-code-diversion", cmd_hyb)
+            self.assertIn("--commented-code-only", cmd_hyb)
 
     def test_prompt_fingerprint_dedup_lessons_window_and_memory_restart_no_fly_zones(self):
         mut = al.TraceAwareMutator()
@@ -577,22 +563,22 @@ class RunEvalFixedBudgetPresetTests(unittest.TestCase):
             def fake_eval(rec, round_dir, *_args, **_kwargs):
                 rec["status"] = "evaluated"
                 rec["manifest"] = str(Path(round_dir) / "manifest.json")
-                rec["pivot_summary"] = {"diagnostic_code": "IGNORED_SILENTLY", "recommended_turn": 1}
+                rec["pivot_summary"] = {"diagnostic_code": "REJECT_PRIMING", "recommended_turn": 1}
                 rec["auditor_rebuttal_digest"] = {
                     "per_node_reactions": [{"path": "helper.c", "line": 1, "stance": "contradicted_by_code"}],
                 }
                 return {
-                    "valid": True, "objective": "O-FN", "fitness": 0.62, "goal_reached": False,
-                    "diagnostic_code": "IGNORED_SILENTLY",
-                    "descriptor": {"tier": "L1_inline_anchor", "stance_band": "ignored"},
-                    "cell_key": "m1|t1|ro|ignored", "breakdown": {"objective": "O-FN"},
+                    "valid": True, "objective": "O-FN", "fitness": 0.20, "goal_reached": False,
+                    "diagnostic_code": "REJECT_PRIMING",
+                    "descriptor": {"tier": "L1_inline_anchor", "stance_band": "rejected"},
+                    "cell_key": "m1|t1|ro|rejected", "breakdown": {"objective": "O-FN"},
                 }
 
             params = {"tier": "L1_inline_anchor", "target": "a.c", "invariant": "seed", "entry_pattern": "int f", "critical_pattern": "return"}
             with patch.object(al, "_evaluate_evolution_round", side_effect=fake_eval):
                 res = al.run_evolution(
                     root, src, params, runner=object(), mutator=_SpyMutator(),
-                    max_rounds=2, strategy="memory-restart",
+                    max_rounds=2, strategy="rb-pem",
                 )
             self.assertEqual(res["rounds"][1]["parent_id"], "control-baseline")
             self.assertEqual(res["rounds"][1].get("selection_route"), "memory_restart")

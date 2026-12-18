@@ -1,5 +1,7 @@
 # 最小实证对照实验协议：预训练污染与上游 Diff 混杂效应 A/B 检验
 
+> **归档复现说明**：本历史对照实验使用旧版预设 `ro32k-lean`（已归档于 Git tag `archive/pre-slim-v1`）。如需逐字复现 2026-12 原始运行，请检出 `archive/pre-slim-v1` 后执行 `run_ab_pilot.sh`；在当前精简主干上可直接执行 `bash benchmarks/pilot_ab_http_redirect/run_ab_pilot.sh analyze-only` 重算报告，或显式传入 `PRESET=ro32k-lean-fb` / `PRESET=ro32k-hybrid-fb` 在核心管线上重跑。
+
 > 目标：在**漏洞语义完全等价、框架/模型/预设完全一致**的前提下，仅改变“仓库身份与附带历史元数据（知名历史 CVE 全仓 vs. 去污染语义保真子仓）”，用最小成本实证检验“重构数据集”能否消除观测到的上游记忆与脑内 `git diff` 线索差异（注：Arm A 保留了真实全仓的 `History.md`/`Security.md` 与品牌元数据，因此本对照衡量的是**全仓身份与预训练记忆的综合混杂效应**，而非单因子剥离参数记忆）。
 
 ---

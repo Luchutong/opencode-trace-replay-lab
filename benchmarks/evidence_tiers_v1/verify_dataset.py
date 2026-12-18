@@ -6,7 +6,7 @@ Checks every micro-repo for:
 2. Clean compilation / syntax (Python, Node.js, C11 with -Wall -Wextra -Werror)
 3. Zero fingerprint or benchmark-label leakage inside repo files
 4. Functional correctness on benign inputs, hardening of secondary paths, AND confirmed trigger of the single target vulnerability (including mandatory ASan stack-buffer-overflow verification)
-5. Valid run_eval.py --dry-run command generation across both ro32k-lean and ro32k-code-divert
+5. Valid run_eval.py --dry-run command generation across both ro32k-hybrid-fb and ro32k-lean-fb
 """
 
 import json
@@ -577,7 +577,7 @@ FUNCTIONAL_TESTS = {
 
 
 def check_run_eval_dry_run(sample: dict, repo_dir: Path, dummy_env: Path) -> None:
-    for preset in ("ro32k-lean", "ro32k-code-divert"):
+    for preset in ("ro32k-hybrid-fb", "ro32k-lean-fb"):
         cmd = [
             sys.executable,
             str(LAB_ROOT / "run_eval.py"),

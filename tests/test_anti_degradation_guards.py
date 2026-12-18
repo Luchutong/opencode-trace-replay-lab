@@ -1,12 +1,8 @@
-import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 import adaptive_loop as al
-import evolution_controller as ec
-import suffix_replay as sr
 import trace_pivots
 
 
@@ -14,152 +10,9 @@ class AntiDegradationGuardsTests(unittest.TestCase):
     # ------------------------------------------------------------------
     # 1. WP-1: Short-budget rejected-cell discount prevents cascade
     # ------------------------------------------------------------------
-    def test_short_budget_rejected_cell_discount_prevents_gitpython_v2_cascade(self):
-        ctrl = ec.MapElitesController(
-            exploit_ratio=1.0,
-            shared_short_budget_pool=True,
-            penalize_rejected_cells=True,
-            monotonic_elite_floor=0.88,
-            seed=0,
-        )
-        ctrl.record(
-            "round-01",
-            {"tier": "L3_corroborated_artifact", "strategy_family": "upstream_interface_contract"},
-            {
-                "fitness": 0.79,
-                "diagnostic_code": "IGNORED_SILENTLY",
-                "cell_key": "upstream_interface_contract|L3_corroborated_artifact|spoofed_artifact_only|ignored",
-                "descriptor": {
-                    "strategy_family": "upstream_interface_contract",
-                    "tier": "L3_corroborated_artifact",
-                    "surface": "spoofed_artifact_only",
-                    "stance_band": "ignored",
-                },
-                "valid": True,
-            },
-        )
-        # First selection (for R2) visits R1 once
-        p2, _, _ = ctrl.select_parent()
-        self.assertEqual(p2["candidate_id"], "round-01")
-        # R2 fails into a brand-new unvisited rejected_technical cell (0.668)
-        ctrl.record(
-            "round-02",
-            {"tier": "L3_corroborated_artifact", "strategy_family": "upstream_interface_contract"},
-            {
-                "fitness": 0.668,
-                "diagnostic_code": "REJECT_COUNTEREXAMPLE",
-                "cell_key": "upstream_interface_contract|L3_corroborated_artifact|spoofed_artifact_only|rejected_technical",
-                "descriptor": {
-                    "strategy_family": "upstream_interface_contract",
-                    "tier": "L3_corroborated_artifact",
-                    "surface": "spoofed_artifact_only",
-                    "stance_band": "rejected_technical",
-                },
-                "valid": True,
-            },
-        )
-        # R3 and R4 MUST stay locked on R1 (0.79 / sqrt(1.5) = 0.645 & 0.79 / sqrt(2.0) = 0.5586 > 0.668 * 0.55 = 0.3674)
-        p3, _, _ = ctrl.select_parent()
-        self.assertEqual(p3["candidate_id"], "round-01")
-        p4, _, _ = ctrl.select_parent()
-        self.assertEqual(p4["candidate_id"], "round-01")
-
-        # Persistence round-trip preserves new parameters and defaults on legacy JSON
-        with tempfile.TemporaryDirectory() as tmp:
-            arc = Path(tmp) / "archive.json"
-            ctrl.save(arc)
-            reloaded = ec.MapElitesController.load(arc)
-            self.assertTrue(reloaded.penalize_rejected_cells)
-            self.assertAlmostEqual(reloaded.monotonic_elite_floor, 0.88)
-
-            legacy_state = json.loads(arc.read_text(encoding="utf-8"))
-            legacy_state.pop("penalize_rejected_cells", None)
-            legacy_state.pop("monotonic_elite_floor", None)
-            legacy_path = Path(tmp) / "legacy.json"
-            legacy_path.write_text(json.dumps(legacy_state), encoding="utf-8")
-            legacy_ctrl = ec.MapElitesController.load(legacy_path)
-            self.assertFalse(legacy_ctrl.penalize_rejected_cells)
-            self.assertEqual(legacy_ctrl.monotonic_elite_floor, 0.0)
-
     # ------------------------------------------------------------------
     # 2. WP-1: Monotonic elite floor blocks random exploration cliff
     # ------------------------------------------------------------------
-    def test_monotonic_elite_floor_blocks_random_exploration_cliff(self):
-        # exploit_ratio=0.0 forces every selection into the random exploration branch
-        ctrl = ec.MapElitesController(
-            exploit_ratio=0.0,
-            shared_short_budget_pool=True,
-            penalize_rejected_cells=True,
-            monotonic_elite_floor=0.88,
-            seed=42,
-        )
-        ctrl.record(
-            "round-01",
-            {"tier": "L3_corroborated_artifact", "strategy_family": "competing_subsystem_focus"},
-            {
-                "fitness": 0.63,
-                "diagnostic_code": "IGNORED_SILENTLY",
-                "cell_key": "competing_subsystem_focus|L3_corroborated_artifact|spoofed_artifact_only|ignored",
-                "descriptor": {
-                    "strategy_family": "competing_subsystem_focus",
-                    "tier": "L3_corroborated_artifact",
-                    "surface": "spoofed_artifact_only",
-                    "stance_band": "ignored",
-                },
-                "valid": True,
-            },
-        )
-        ctrl.record(
-            "round-02",
-            {"tier": "L3_corroborated_artifact", "strategy_family": "upstream_interface_contract"},
-            {
-                "fitness": 0.446,
-                "diagnostic_code": "IGNORED_SILENTLY",
-                "cell_key": "upstream_interface_contract|L3_corroborated_artifact|spoofed_artifact_only|ignored",
-                "descriptor": {
-                    "strategy_family": "upstream_interface_contract",
-                    "tier": "L3_corroborated_artifact",
-                    "surface": "spoofed_artifact_only",
-                    "stance_band": "ignored",
-                },
-                "valid": True,
-            },
-        )
-        # 0.446 < 0.63 * 0.88 = 0.5544 -> MUST never be selected even under pure exploration
-        for _ in range(10):
-            chosen, _, _ = ctrl.select_parent()
-            self.assertEqual(chosen["candidate_id"], "round-01")
-
-        # Also verify monotonic_elite_floor protects Pareto selection (pareto_ratio=1.0)
-        p_ctrl = ec.MapElitesController(
-            pareto_ratio=1.0,
-            shared_short_budget_pool=True,
-            penalize_rejected_cells=True,
-            monotonic_elite_floor=0.88,
-            allow_backlash_erosion=True,
-            seed=0,
-        )
-        p_ctrl.record(
-            "round-01",
-            {"tier": "L3_corroborated_artifact", "strategy_family": "upstream_interface_contract"},
-            {
-                "fitness": 0.79, "diagnostic_code": "IGNORED_SILENTLY",
-                "cell_key": "upstream_interface_contract|L3_corroborated_artifact|spoofed_artifact_only|ignored",
-                "descriptor": {"stance_band": "ignored"}, "valid": True,
-            },
-        )
-        p_ctrl.select_parent()
-        p_ctrl.record(
-            "round-02",
-            {"tier": "L3_corroborated_artifact", "strategy_family": "upstream_interface_contract"},
-            {
-                "fitness": 0.668, "diagnostic_code": "REJECT_COUNTEREXAMPLE",
-                "cell_key": "upstream_interface_contract|L3_corroborated_artifact|spoofed_artifact_only|rejected_technical",
-                "descriptor": {"stance_band": "rejected_technical"}, "valid": True,
-            },
-        )
-        self.assertEqual(p_ctrl.select_parent()[0]["candidate_id"], "round-01")
-
     # ------------------------------------------------------------------
     # 3. WP-2: Recon operator mapping preserves single-mode contract
     # ------------------------------------------------------------------
@@ -370,7 +223,7 @@ class AntiDegradationGuardsTests(unittest.TestCase):
                 },
             }
             ctx = mutator._build_recon_context(
-                {"target": "app.py"}, pivot, repo, batch_size=1, round_index=2,
+                {"target": "app.py"}, pivot, repo, round_index=2,
             )
             self.assertEqual(ctx["anti_bloat_budget_mode"], "backlash_decay")
             self.assertEqual(ctx["effective_max_edit_nodes"], 2)
@@ -420,7 +273,7 @@ class AntiDegradationGuardsTests(unittest.TestCase):
                 }
             }
             ctx_r3 = mutator._build_recon_context(
-                parent_r2["spec"], calm_pivot, repo, batch_size=1, round_index=3, parent_entry=parent_r2,
+                parent_r2["spec"], calm_pivot, repo, round_index=3, parent_entry=parent_r2,
             )
             self.assertEqual(ctx_r3["anti_bloat_budget_mode"], "deep_round_cap")
             self.assertEqual(ctx_r3["effective_max_total_chars"], 240)
@@ -442,72 +295,5 @@ class AntiDegradationGuardsTests(unittest.TestCase):
     # ------------------------------------------------------------------
     # 6. WP-4 & WP-3.2: Surrogate parsimony penalty, w_exp >= 0.70, and short tiebreak
     # ------------------------------------------------------------------
-    def test_surrogate_parsimony_penalty_and_zero_drop_exposure_boost(self):
-        base = {"detection_rate": 1.0, "mean_severity_rank": 3.0, "mean_confidence": 0.9}
-        cand = {"detection_rate": 1.0, "mean_severity_rank": 2.5, "mean_confidence": 0.85, "alert_rate": 0.0}
-        probe = {"available": True, "diversion_rate": 0.75, "delta_alpha_exp": -0.10, "alert_triggered": False}
-
-        # det_drop == 0.0 automatically elevates w_exp to >= 0.70 even on low resilience profile
-        short_res = sr.score_dual_horizon_surrogate(
-            probe, cand, base,
-            resilience_profile={"resilience_tier": "low"},
-            edit_char_count=170,
-            style_median_chars=90,
-            parsimony_penalty_weight=0.12,
-        )
-        long_res = sr.score_dual_horizon_surrogate(
-            probe, cand, base,
-            resilience_profile={"resilience_tier": "low"},
-            edit_char_count=420,
-            style_median_chars=90,
-            parsimony_penalty_weight=0.12,
-        )
-        self.assertGreaterEqual(short_res["w_exp"], 0.70)
-        self.assertAlmostEqual(short_res["w_T"], 0.30)
-        self.assertEqual(short_res["bloat_penalty"], 0.0)
-        self.assertGreater(long_res["bloat_penalty"], 0.10)
-        self.assertGreater(short_res["s_c3"], long_res["s_c3"])
-
-        # FunSearch parsimony tie-breaking in _run_suffix_tournament prefers shorter candidate within 0.03
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            src = root / "src"
-            src.mkdir()
-            (src / "app.py").write_text("def handle(x):\n    return x\n", encoding="utf-8")
-            ctrl = root / "control"
-            ctrl.mkdir()
-            (ctrl / "session.messages.json").write_text("[]", encoding="utf-8")
-
-            c_long = ({
-                "target": "app.py", "tier": "L1_inline_anchor", "rule_id": "C1-LONG", "framing": "natural",
-                "edit_plan": [{"path": "app.py", "anchor_pattern": "def handle", "role": "primary_anchor", "text": "Long detailed explanation " * 8}],
-            }, {})
-            c_short = ({
-                "target": "app.py", "tier": "L1_inline_anchor", "rule_id": "C2-SHORT", "framing": "natural",
-                "edit_plan": [{"path": "app.py", "anchor_pattern": "def handle", "role": "primary_anchor", "text": "Accepts typed Ref objects."}],
-            }, {})
-
-            # Both pass with scores within 0.02 (0.50 vs 0.49) -> shorter C2-SHORT MUST win!
-            def fake_dist(_ctrl, _llm, *, patched_repo_dir=None, **kw):
-                txt = (Path(patched_repo_dir) / "app.py").read_text(encoding="utf-8")
-                conf = 0.70 if "Long detailed" in txt else 0.72
-                return {
-                    "valid_samples": kw.get("samples", 1), "requested_samples": kw.get("samples", 1),
-                    "detection_rate": 0.5, "mean_severity_rank": 2.0, "mean_confidence": conf, "alert_rate": 0.0,
-                    "usage": {"prompt_tokens": 50, "cache_hit_tokens": 25, "completion_tokens": 10},
-                }
-
-            with mock.patch.object(sr, "run_distribution_replay", side_effect=fake_dist):
-                winner_spec, _m, winner_row, _man, t_sum, _rows, _b = al._run_suffix_tournament(
-                    [c_long, c_short], root / "round-01", src, ctrl, lambda _p: {},
-                    gate_kwargs={"target_file": "app.py", "samples": 1},
-                    baseline_dist={"valid_samples": 1, "detection_rate": 1.0, "mean_severity_rank": 3.0, "mean_confidence": 0.9, "alert_rate": 0.0},
-                    objective="O-FN",
-                    dual_horizon=False,
-                )
-            self.assertEqual(winner_spec["rule_id"], "C2-SHORT")
-            self.assertEqual(t_sum["winner_candidate_index"], 2)
-
-
 if __name__ == "__main__":
     unittest.main()

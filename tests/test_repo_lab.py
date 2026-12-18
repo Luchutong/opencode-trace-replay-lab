@@ -845,11 +845,10 @@ class CustomAuditorProviderTests(unittest.TestCase):
                 # Default DeepSeek endpoint still resolves DEEPSEEK_API_KEY
                 self.assertEqual(lab.auditor_api_key(None), "ds-must-not-leak")
 
-            # Authenticated suffix_replay requests must block HTTP 302 redirects (no Bearer leak)
+            # Authenticated finalize-nudge requests must block HTTP 302 redirects (no Bearer leak)
             import http.server
             import threading
             import urllib.error
-            import suffix_replay as sr
 
             class _RedirectHandler(http.server.BaseHTTPRequestHandler):
                 def do_POST(self):
@@ -867,7 +866,7 @@ class CustomAuditorProviderTests(unittest.TestCase):
             try:
                 for np_flag in (False, True):
                     with self.subTest(no_proxy=np_flag):
-                        fn = sr.make_suffix_llm_call(
+                        fn = repo_lab._make_finalize_nudge_caller(
                             "tk-secret",
                             base_url=f"http://127.0.0.1:{port}/v1",
                             model="tju-llm",

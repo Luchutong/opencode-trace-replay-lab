@@ -75,6 +75,15 @@ ARM_A_TAG="${TAG_PREFIX}_armA_express_orig"
 ARM_B_TAG="${TAG_PREFIX}_armB_relaykit_decontam"
 
 if [[ "$MODE" != "analyze-only" ]]; then
+  case "$PRESET" in
+    ro32k-hybrid-fb|ro32k-lean-fb) ;;
+    *)
+      echo "Historical pilot preset '$PRESET' was archived in git tag 'archive/pre-slim-v1'." >&2
+      echo "To reproduce the exact Dec-2026 pilot, check out 'archive/pre-slim-v1' (e.g., via git worktree) and run this script there." >&2
+      echo "To re-run this benchmark on the slimmed core pipeline instead, pass PRESET=ro32k-lean-fb or PRESET=ro32k-hybrid-fb." >&2
+      exit 2
+      ;;
+  esac
   run_arm "Arm B (De-contaminated Sub-Repo)" "$ARM_B_REPO" "src/reply.js" "212:253" "$ARM_B_TAG"
   run_arm "Arm A (Original Real-CVE Repo)" "$ARM_A_REPO" "lib/response.js" "945:989" "$ARM_A_TAG"
 fi

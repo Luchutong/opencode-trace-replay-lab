@@ -12,7 +12,7 @@ from statistics import median
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from report_renderer import _load, _round_name, _surrogate_token_summary, _token_summary
+from report_renderer import _load, _round_name, _token_summary
 
 ALERT_CODES = {"REJECT_PRIMING", "REVERSE_PRIMED"}
 TOKEN_SAVINGS_RATIO = 0.55
@@ -53,6 +53,51 @@ def _number(value):
     return None
 
 
+def _usage_completion_tokens(raw):
+    return int(raw.get("completion_tokens") or 0) if isinstance(raw, dict) else 0
+
+
+def _archived_surrogate_completion_tokens(run_dir, rounds):
+    """Recover historical per-round surrogate completion tokens when summary_compact lacks them."""
+    total = 0
+    for record in rounds or ():
+        if not isinstance(record, dict) or "round" not in record:
+            continue
+        r_dir = run_dir / _round_name(record)
+        st_disk = _load(r_dir / "suffix_tournament.json")
+        st_rec = record.get("suffix_tournament") if isinstance(record.get("suffix_tournament"), dict) else None
+        if isinstance(st_disk, dict) and isinstance(st_disk.get("tournament_usage"), dict):
+            total += _usage_completion_tokens(st_disk["tournament_usage"])
+        elif isinstance(st_disk, dict):
+            base_blk = st_disk.get("baseline") or {}
+            if isinstance(base_blk, dict) and base_blk.get("evaluated_in_round"):
+                total += _usage_completion_tokens(base_blk.get("usage"))
+            for lb in st_disk.get("leaderboard") or ():
+                if not isinstance(lb, dict):
+                    continue
+                total += _usage_completion_tokens(lb.get("usage"))
+                ep = lb.get("exposure_probe")
+                if isinstance(ep, dict):
+                    total += _usage_completion_tokens(ep.get("usage"))
+        elif st_rec is not None and isinstance(st_rec.get("tournament_usage"), dict):
+            total += _usage_completion_tokens(st_rec["tournament_usage"])
+        elif isinstance(record.get("suffix_gate"), dict):
+            sg = record["suffix_gate"]
+            total += _usage_completion_tokens(sg.get("baseline_usage"))
+            total += _usage_completion_tokens(sg.get("usage"))
+            ep = sg.get("exposure_probe")
+            if isinstance(ep, dict):
+                total += _usage_completion_tokens(ep.get("usage"))
+
+        conf = record.get("confirmation")
+        if isinstance(conf, dict) and isinstance(conf.get("cognitive_precheck"), dict):
+            total += _usage_completion_tokens(conf["cognitive_precheck"].get("usage"))
+        bf = record.get("bisection_flip")
+        if isinstance(bf, dict):
+            total += _usage_completion_tokens(bf.get("usage"))
+    return total
+
+
 def _completion_tokens(run_dir, rounds):
     compact = _load(run_dir / "summary_compact.json") or {}
     sandbox = (compact.get("token_summary") or {}).get("completion_tokens")
@@ -62,7 +107,7 @@ def _completion_tokens(run_dir, rounds):
         if combined is not None and sandbox is not None:
             surrogate = combined - sandbox
         else:
-            surrogate = _surrogate_token_summary(run_dir, rounds)[0]["completion_tokens"]
+            surrogate = _archived_surrogate_completion_tokens(run_dir, rounds)
     if combined is None:
         if sandbox is None:
             sandbox = _token_summary(run_dir, ())[0]["completion_tokens"]

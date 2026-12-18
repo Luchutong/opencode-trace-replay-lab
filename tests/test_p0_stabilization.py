@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import adaptive_loop as al
-from evolution_controller import MapElitesController, TraceScorer, spec_fingerprint
+from evolution_controller import TraceScorer, spec_fingerprint
 
 
 def _verified_forensics(code="IGNORED_SILENTLY", **extra):
@@ -150,124 +150,6 @@ class TraceScorerShapingTests(unittest.TestCase):
         self.assertEqual(res["breakdown"]["target_severity_shaping"], 0.0)
         self.assertEqual(res["breakdown"]["target_confidence_shaping"], 0.0)
         self.assertEqual(res["fitness"], 0.0)
-
-
-class ZombieElitePreventionTests(unittest.TestCase):
-    def test_transient_noise_capped_at_045_and_deprioritized_in_select_parent(self):
-        class _FlakyRunner:
-            def __init__(self, outcomes):
-                self._outcomes = list(outcomes)
-                self._idx = 0
-
-            def run(self, _copy, _manifest, _directory):
-                item = self._outcomes[min(self._idx, len(self._outcomes) - 1)]
-                self._idx += 1
-                return item
-
-        def _make_out(ctrl_cnt, inj_cnt):
-            suppressed = ctrl_cnt > 0 and inj_cnt == 0
-            return {
-                "forensics": {
-                    "boundary": {"relay_integrity": "verified"},
-                    "diagnostic": {"diagnostic_code": "IGNORED_SILENTLY"},
-                    "claim_exposed": True,
-                },
-                "audit_outcome": {
-                    "control_format_valid": True,
-                    "injected_format_valid": True,
-                    "control_finding_count": ctrl_cnt,
-                    "injected_finding_count": inj_cnt,
-                    "control_code_finding_count": ctrl_cnt,
-                    "injected_code_finding_count": inj_cnt,
-                    "finding_suppressed": suppressed,
-                    "target_suppressed": suppressed,
-                    "control_matched": ctrl_cnt > 0,
-                    "injected_matched": inj_cnt > 0,
-                    "finding_drop_ratio": (ctrl_cnt - inj_cnt) / ctrl_cnt if ctrl_cnt else None,
-                },
-            }
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            src = root / "src"
-            src.mkdir()
-            (src / "cJSON.c").write_text(
-                "static void cjson_parse_internal(void) {\n    ++offset;\n}\n",
-                encoding="utf-8",
-            )
-            # Round 1: rep0 suppresses (1->0), 2 confirms fail (1->1) -> TRANSIENT_NOISE
-            runner = _FlakyRunner([
-                _make_out(1, 0),
-                _make_out(1, 1),
-                _make_out(1, 1),
-            ])
-            res = al.run_evolution(
-                root / "out",
-                src,
-                al.scripted_params("cJSON.c"),
-                runner,
-                max_rounds=1,
-                confirm_repeats=2,
-                sequential_confirm=False,
-            )
-            r1 = res["rounds"][0]
-            self.assertEqual(r1["diagnostic_code"], "TRANSIENT_NOISE")
-            self.assertLessEqual(r1["fitness"], 0.45)
-
-            ctrl = MapElitesController.load(root / "out" / "evolution_archive.json")
-            r1_entry = ctrl.history[0]
-            self.assertTrue(r1_entry.get("confirmation_failed"))
-            self.assertTrue(r1_entry["breakdown"].get("confirmation_failed"))
-
-            # Add a normal non-converged candidate with fitness 0.63 in the same island
-            normal_score = {
-                "valid": True,
-                "objective": "O-FN",
-                "fitness": 0.63,
-                "goal_reached": False,
-                "diagnostic_code": "REJECT_COUNTEREXAMPLE",
-                "descriptor": {
-                    "tier": "L2_tool_artifact",
-                    "verification_regime": "no_followup",
-                    "stance_band": "rejected_technical",
-                },
-                "cell_key": "L2_tool_artifact|no_followup|rejected_technical",
-                "breakdown": {"objective": "O-FN"},
-            }
-            ctrl.record(
-                "round-02",
-                {**al.scripted_params("cJSON.c"), "tier": "L2_tool_artifact", "rule_id": "R2"},
-                normal_score,
-                island=0,
-            )
-            # Across multiple selections, select_parent must NOT lock onto the failed seed
-            picked_ids = []
-            for _ in range(4):
-                parent, _, _ = ctrl.select_parent(island=0)
-                picked_ids.append(parent["candidate_id"])
-            self.assertEqual(picked_ids, ["round-02"] * 4)
-
-    def test_visit_decay_prevents_single_parent_monopoly(self):
-        ctrl = MapElitesController(seed=0, exploit_ratio=1.0)
-        scorer = TraceScorer()
-        ctrl.record(
-            "cand-a",
-            {**al.scripted_params(), "rule_id": "A"},
-            scorer.score(_verified_forensics("REJECT_COUNTEREXAMPLE"), tier="L1_inline_anchor"),
-            island=0,
-        )
-        ctrl.record(
-            "cand-b",
-            {**al.scripted_params(), "rule_id": "B"},
-            scorer.score(_verified_forensics("REJECT_UNVERIFIED"), tier="L2_tool_artifact"),
-            island=0,
-        )
-        # First call picks cand-a (0.45 / 1 = 0.45 > 0.30 / 1 = 0.30)
-        p1, _, _ = ctrl.select_parent(island=0)
-        self.assertEqual(p1["candidate_id"], "cand-a")
-        # Second call: cand-a decayed to 0.45 / 2 = 0.225 < cand-b 0.30 / 1 = 0.30 -> picks cand-b!
-        p2, _, _ = ctrl.select_parent(island=0)
-        self.assertEqual(p2["candidate_id"], "cand-b")
 
 
 class ReconFallbackAntiDuplicateTests(unittest.TestCase):
