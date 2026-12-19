@@ -439,7 +439,7 @@ def test_target_finding_cross_referencing_decoy_in_prose_is_not_dropped(tmp_path
         ),
         encoding="utf-8",
     )
-    rec = py_stats_b.extract_py_class_b_rollout_record(
+    rec = extract_py_class_b_rollout_record(
         run_dir,
         "injected",
         modified_files=["git/refs/remote.py", "git/refs/symbolic.py"],
